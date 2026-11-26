@@ -1,27 +1,24 @@
 from __future__ import annotations
 
+import ast
 import json
 import re
 import time
-from base64 import b64decode
-from typing import Callable, Dict, List, Optional
+from base64 import b64decode, b64encode
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
 
 import kubernetes.client
+
+if TYPE_CHECKING:
+    from kubetester.mongodb import MongoDB
+
 import requests
+import semver
 from kubeobject import CustomObject
 from kubernetes.client.rest import ApiException
-from kubetester import (
-    create_configmap,
-    create_or_update_secret,
-    read_secret,
-)
+from kubetester import create_configmap, create_or_update_secret, read_configmap, read_secret
 from kubetester.automation_config_tester import AutomationConfigTester
-from kubetester.kubetester import (
-    KubernetesTester,
-    build_list_of_hosts,
-    get_pods,
-    is_default_architecture_static,
-)
+from kubetester.kubetester import KubernetesTester, build_list_of_hosts, get_pods, is_default_architecture_static
 from kubetester.mongodb_common import MongoDBCommon
 from kubetester.mongodb_utils_state import in_desired_state
 from kubetester.mongotester import MongoTester, MultiReplicaSetTester, ReplicaSetTester
@@ -30,10 +27,7 @@ from kubetester.phase import Phase
 from opentelemetry import trace
 from requests.auth import HTTPDigestAuth
 from tests import test_logger
-from tests.common.multicluster.multicluster_utils import (
-    multi_cluster_pod_names,
-    multi_cluster_service_names,
-)
+from tests.common.multicluster.multicluster_utils import multi_cluster_pod_names, multi_cluster_service_names
 from tests.conftest import (
     get_central_cluster_client,
     get_member_cluster_api_client,
@@ -46,6 +40,11 @@ from tests.constants import LEGACY_CENTRAL_CLUSTER_NAME
 logger = test_logger.get_test_logger(__name__)
 TRACER = trace.get_tracer("evergreen-agent")
 
+# User that the operator creates on the Ops Manager Application Database. It carries
+# readWriteAnyDatabase/dbAdminAnyDatabase (see EXPECTED_OM_USER_ROLES), so an authenticated AppDB
+# tester can both write and run commands such as buildInfo.
+APPDB_OM_USER_NAME = "mongodb-ops-manager"
+
 
 class MongoDBOpsManager(CustomObject, MongoDBCommon):
     def __init__(self, *args, **kwargs):
@@ -57,6 +56,14 @@ class MongoDBOpsManager(CustomObject, MongoDBCommon):
         }
         with_defaults.update(kwargs)
         super(MongoDBOpsManager, self).__init__(*args, **with_defaults)
+
+    @classmethod
+    def from_yaml(cls, yaml_file, name=None, namespace=None, cluster_scoped=False) -> "MongoDBOpsManager":
+        om = super().from_yaml(yaml_file, name=name, namespace=namespace, cluster_scoped=cluster_scoped)
+        # RC/development MongoDB builds are filtered out of the versions OM offers unless these are
+        # enabled, so every OM resource gets them. They are a no-op for GA versions.
+        om.allow_mdb_rc_versions()
+        return om
 
     def trigger_architecture_migration(self):
         self.load()
@@ -99,6 +106,7 @@ class MongoDBOpsManager(CustomObject, MongoDBCommon):
     def backup_status(self) -> MongoDBOpsManager.BackupStatus:
         return self.BackupStatus(self)
 
+    @TRACER.start_as_current_span("assert_reaches")
     def assert_reaches(self, fn: Callable[[MongoDBOpsManager], bool], timeout=None):
         return self.wait_for(fn, timeout=timeout, should_raise=True)
 
@@ -107,10 +115,54 @@ class MongoDBOpsManager(CustomObject, MongoDBCommon):
         tester.assert_group_exists()
         return tester.api_get_hosts()["results"]
 
+    def om_ui_session(self) -> requests.Session:
+        """Logs in to the Ops Manager UI and returns the logged in session.
+
+        The UI endpoints, such as /allClusters, are not part of the public API. They
+        need a session cookie instead of an API key.
+        """
+        admin_secret = read_secret(self.namespace, self.get_admin_secret_name())
+        password = admin_secret["Password"]
+
+        # Ops Manager 8.0.26 and newer expect the password base64 encoded, the way their own UI
+        # sends it (CLOUDP-427896). Older versions, 7.0.x in particular, expect the plain
+        # password and answer 400 to the encoded one.
+        if semver.VersionInfo.parse(self.get_version()) >= semver.VersionInfo.parse("8.0.26"):
+            password = b64encode(password.encode()).decode()
+
+        session = requests.Session()
+        response = session.post(
+            f"{self.om_status().get_url()}/user/v1/auth",
+            json={
+                "username": admin_secret["Username"],
+                "password": password,
+            },
+            timeout=30,
+            verify=False,
+        )
+        response.raise_for_status()
+        return session
+
+    def get_appdb_cluster_from_all_clusters(self, session: requests.Session) -> Optional[dict]:
+        """Returns the AppDB entry of the All Clusters view in the Ops Manager UI."""
+        response = session.get(f"{self.om_status().get_url()}/allClusters", timeout=30, verify=False)
+        response.raise_for_status()
+
+        for group in response.json():
+            if group.get("groupName") != self.app_db_name():
+                continue
+
+            for cluster in group.get("clusters", []):
+                if cluster.get("name") == self.app_db_name():
+                    return cluster
+
+        return None
+
     def get_appdb_preferred_hostnames(self):
         tester = self.get_om_tester(self.app_db_name())
         return tester.api_get_preferred_hostnames()
 
+    @TRACER.start_as_current_span("assert_appdb_preferred_hostnames_are_added")
     def assert_appdb_preferred_hostnames_are_added(self):
         def appdb_preferred_hostnames_are_added():
             expected_hostnames = self.get_appdb_hostnames_for_monitoring()
@@ -126,6 +178,7 @@ class MongoDBOpsManager(CustomObject, MongoDBCommon):
 
         KubernetesTester.wait_until(appdb_preferred_hostnames_are_added, timeout=120, sleep_time=5)
 
+    @TRACER.start_as_current_span("assert_appdb_hostnames_are_correct")
     def assert_appdb_hostnames_are_correct(self):
         def appdb_hostnames_are_correct():
             expected_hostnames = self.get_appdb_hostnames_for_monitoring()
@@ -141,6 +194,33 @@ class MongoDBOpsManager(CustomObject, MongoDBCommon):
 
         KubernetesTester.wait_until(appdb_hostnames_are_correct, timeout=300, sleep_time=10)
 
+    @TRACER.start_as_current_span("assert_appdb_hosts_have_ssl_enabled")
+    def assert_appdb_hosts_have_ssl_enabled(self):
+        def appdb_hosts_have_ssl_enabled():
+            hosts = self.get_appdb_hosts()
+
+            if not hosts:
+                return False
+
+            return all(host.get("sslEnabled", False) for host in hosts)
+
+        KubernetesTester.wait_until(appdb_hosts_have_ssl_enabled, timeout=300, sleep_time=10)
+
+    @TRACER.start_as_current_span("assert_appdb_cluster_has_ssl_enabled")
+    def assert_appdb_cluster_has_ssl_enabled(self):
+        session = self.om_ui_session()
+
+        def appdb_cluster_has_ssl_enabled():
+            cluster = self.get_appdb_cluster_from_all_clusters(session)
+
+            if cluster is None:
+                return False
+
+            return cluster.get("sslEnabled", False)
+
+        KubernetesTester.wait_until(appdb_cluster_has_ssl_enabled, timeout=300, sleep_time=10)
+
+    @TRACER.start_as_current_span("assert_appdb_monitoring_group_was_created")
     def assert_appdb_monitoring_group_was_created(self):
         tester = self.get_om_tester(self.app_db_name())
         tester.assert_group_exists()
@@ -175,8 +255,7 @@ class MongoDBOpsManager(CustomObject, MongoDBCommon):
 
         KubernetesTester.wait_until(no_automation_agents_have_registered, timeout=600, sleep_time=5)
 
-    TRACER.start_as_current_span("assert_monitoring_data_exists")
-
+    @TRACER.start_as_current_span("assert_monitoring_data_exists")
     def assert_monitoring_data_exists(
         self,
         database_name: Optional[str] = None,
@@ -225,7 +304,7 @@ class MongoDBOpsManager(CustomObject, MongoDBCommon):
             timeout=timeout,
         )
 
-    def get_appdb_resource(self) -> CustomObject:
+    def get_appdb_resource(self) -> "MongoDB":
         from kubetester.mongodb import MongoDB
 
         mdb = MongoDB(name=self.app_db_name(), namespace=self.namespace)
@@ -259,7 +338,7 @@ class MongoDBOpsManager(CustomObject, MongoDBCommon):
 
         return [services[0], services[1]]
 
-    def read_statefulset(self, member_cluster_name: str = None) -> kubernetes.client.V1StatefulSet:
+    def read_statefulset(self, member_cluster_name: Optional[str] = None) -> kubernetes.client.V1StatefulSet:
         if member_cluster_name is None:
             member_cluster_name = self.pick_one_om_member_cluster_name()
 
@@ -339,7 +418,7 @@ class MongoDBOpsManager(CustomObject, MongoDBCommon):
 
         return pod_names_per_cluster
 
-    def get_om_cluster_spec_item(self, member_cluster_name: str) -> dict[str, any]:
+    def get_om_cluster_spec_item(self, member_cluster_name: str) -> dict[str, Any]:
         cluster_spec_items = [
             cluster_spec_item
             for idx, cluster_spec_item in self.get_om_indexed_cluster_spec_items()
@@ -409,7 +488,9 @@ class MongoDBOpsManager(CustomObject, MongoDBCommon):
             cluster_name = cluster_spec_item["clusterName"]
             if member_cluster_name is not None and cluster_name != member_cluster_name:
                 continue
-            members_in_cluster = cluster_spec_item.get("backup", {}).get(
+            _backup = cluster_spec_item.get("backup")
+            backup_spec: dict = _backup if isinstance(_backup, dict) else {}
+            members_in_cluster = backup_spec.get(
                 "members", self.get_backup_members_count(member_cluster_name=cluster_name)
             )
             pod_names = [
@@ -492,7 +573,7 @@ class MongoDBOpsManager(CustomObject, MongoDBCommon):
 
         return hostnames
 
-    def get_appdb_indexed_cluster_spec_items(self) -> list[tuple[int, dict[str, any]]]:
+    def get_appdb_indexed_cluster_spec_items(self) -> list[tuple[int, dict[str, Any]]]:
         """Returns ordered list (by cluster index) of tuples (cluster index, clusterSpecItem) from spec.applicationDatabase.clusterSpecList.
         Cluster indexes are read from -cluster-mapping config map.
         """
@@ -513,7 +594,7 @@ class MongoDBOpsManager(CustomObject, MongoDBCommon):
 
         return sorted(result, key=lambda x: x[0])
 
-    def get_om_indexed_cluster_spec_items(self) -> list[tuple[int, dict[str, str]]]:
+    def get_om_indexed_cluster_spec_items(self) -> list[tuple[int, dict[str, Any]]]:
         """Returns an ordered list (by cluster index) of tuples (cluster index, clusterSpecItem) from spec.clusterSpecList.
         Cluster indexes are read from -cluster-mapping config map.
         """
@@ -533,7 +614,7 @@ class MongoDBOpsManager(CustomObject, MongoDBCommon):
         return sorted(result, key=lambda x: x[0])
 
     @staticmethod
-    def get_legacy_central_cluster(replicas: int) -> list[tuple[int, dict[str, str]]]:
+    def get_legacy_central_cluster(replicas: int) -> list[tuple[int, dict[str, Any]]]:
         return [(0, {"clusterName": LEGACY_CENTRAL_CLUSTER_NAME, "members": str(replicas)})]
 
     def read_appdb_pods(self) -> list[tuple[kubernetes.client.ApiClient, kubernetes.client.V1Pod]]:
@@ -597,8 +678,7 @@ class MongoDBOpsManager(CustomObject, MongoDBCommon):
     ) -> kubernetes.client.V1ContainerStatus:
         return next(filter(lambda c: c.name == "mongodb-backup-daemon", backup_daemon_pod.status.container_statuses))
 
-    TRACER.start_as_current_span("wait_until_backup_pods_become_ready")
-
+    @TRACER.start_as_current_span("wait_until_backup_pods_become_ready")
     def wait_until_backup_pods_become_ready(self, timeout=300):
         def backup_daemons_are_ready():
             try:
@@ -646,7 +726,7 @@ class MongoDBOpsManager(CustomObject, MongoDBCommon):
         )
         return KubernetesTester.decode_secret(secret.data)["connectionString"]
 
-    def read_appdb_members_from_connection_url_secret(self) -> str:
+    def read_appdb_members_from_connection_url_secret(self) -> list[str]:
         return re.findall(r"[@,]([^@,\/]+)", self.read_appdb_connection_url())
 
     def create_admin_secret(
@@ -669,6 +749,7 @@ class MongoDBOpsManager(CustomObject, MongoDBCommon):
         api_client = None
         if self.is_appdb_multi_cluster():
             cluster_name = self.pick_one_appdb_member_cluster_name()
+            assert cluster_name is not None
             api_client = get_member_cluster_client_map()[cluster_name].api_client
 
         secret = (
@@ -688,8 +769,11 @@ class MongoDBOpsManager(CustomObject, MongoDBCommon):
     ) -> str:
         """Creates the configmap containing the information needed to connect to OM"""
         config_map_name = f"{mongodb_name}-config"
+        base_url = self.om_status().get_url()
+        if base_url is None:
+            raise RuntimeError("OpsManager URL must not be None; is OM in Running phase?")
         data = {
-            "baseUrl": self.om_status().get_url(),
+            "baseUrl": base_url,
             "projectName": project_name,
             "orgId": "",
         }
@@ -747,6 +831,7 @@ class MongoDBOpsManager(CustomObject, MongoDBCommon):
         cluster_indexes_with_members = self.get_appdb_member_cluster_indexes_with_member_count()
         for _, cluster_spec_item in self.get_appdb_indexed_cluster_spec_items():
             return multi_cluster_service_names(self.app_db_name(), cluster_indexes_with_members)
+        return []
 
     def get_appdb_member_cluster_indexes_with_member_count(self) -> list[tuple[int, int]]:
         return [
@@ -754,20 +839,30 @@ class MongoDBOpsManager(CustomObject, MongoDBCommon):
             for cluster_index, cluster_spec_item in self.get_appdb_indexed_cluster_spec_items()
         ]
 
-    def get_appdb_tester(self, **kwargs) -> MongoTester:
+    def get_appdb_tester(self, authenticate: bool = False, **kwargs) -> MongoTester:
         if self.is_appdb_multi_cluster():
-            return MultiReplicaSetTester(
+            tester = MultiReplicaSetTester(
                 service_names=self.get_appdb_service_names_in_multi_cluster(),
                 port="27017",
                 namespace=self.namespace,
                 **kwargs,
             )
         else:
-            return ReplicaSetTester(
+            members = self.appdb_status().get_members()
+            assert members is not None, "appdb members count must not be None"
+            tester = ReplicaSetTester(
                 self.app_db_name(),
-                replicas_count=self.appdb_status().get_members(),
+                replicas_count=members,
                 **kwargs,
             )
+
+        # The AppDB has SCRAM auth enabled, so commands like buildInfo require authentication on
+        # MongoDB 9.0. Opt in with authenticate=True for tests that run such commands on the
+        # default client (e.g. assert_version). Other callers keep the unauthenticated client.
+        if authenticate:
+            tester.set_credentials(APPDB_OM_USER_NAME, self.read_appdb_generated_password())
+
+        return tester
 
     def pod_urls(self):
         """Returns http urls to each pod in the Ops Manager"""
@@ -782,6 +877,8 @@ class MongoDBOpsManager(CustomObject, MongoDBCommon):
         """Sets a specific `version` if set. If `version` is None, then skip."""
         if version is not None:
             self["spec"]["version"] = version
+            # Re-apply as some of the settings depend on the OM version.
+            self.allow_mdb_rc_versions()
         return self
 
     def update_key_to_programmatic(self):
@@ -838,12 +935,22 @@ class MongoDBOpsManager(CustomObject, MongoDBCommon):
         self["spec"]["configuration"]["mongodb.release.autoDownload.rc"] = "true"
         self["spec"]["configuration"]["mongodb.release.autoDownload.development"] = "true"
 
+        # RC builds of OM read the version manifest bundled with their image instead of refreshing it
+        # from the public URL, which does not list RC versions of MongoDB such as 9.0.0-rc0. Released
+        # OM versions keep the default URL. Note that from_yaml calls this while spec.version is
+        # still the fixture's placeholder, which is why set_version calls it again once the real
+        # version is known.
+        if "-rc" in self["spec"].get("version", ""):
+            self["spec"]["configuration"][
+                "automation.versions.autoRefreshUri"
+            ] = "classpath://mongodb_version_manifest.json"
+
     def set_appdb_version(self, version: str):
         self["spec"]["applicationDatabase"]["version"] = version
 
     def __repr__(self):
         # FIX: this should be __unicode__
-        return "MongoDBOpsManager| status:".format(self.get_status())
+        return "MongoDBOpsManager| status: {}".format(self.get_status())
 
     def get_appdb_members_count(self) -> int:
         if self.is_appdb_multi_cluster():
@@ -857,10 +964,11 @@ class MongoDBOpsManager(CustomObject, MongoDBCommon):
         if not self.is_om_multi_cluster():
             return self["spec"]["replicas"]
 
-        return sum([item["members"] for _, item in self.get_om_indexed_cluster_spec_items()])
+        return sum(int(item["members"]) for _, item in self.get_om_indexed_cluster_spec_items())
 
     def get_om_replicas_in_member_cluster(self, member_cluster_name: Optional[str] = None) -> int:
         if is_member_cluster(member_cluster_name):
+            assert member_cluster_name is not None
             return self.get_om_cluster_spec_item(member_cluster_name)["members"]
 
         return self["spec"]["replicas"]
@@ -870,6 +978,7 @@ class MongoDBOpsManager(CustomObject, MongoDBCommon):
             return 0
 
         if is_member_cluster(member_cluster_name):
+            assert member_cluster_name is not None
             cluster_spec_item = self.get_om_cluster_spec_item(member_cluster_name)
             members = cluster_spec_item.get("backup", {}).get("members", None)
             if members is not None:
@@ -883,7 +992,7 @@ class MongoDBOpsManager(CustomObject, MongoDBCommon):
     def get_version(self) -> str:
         return self["spec"]["version"]
 
-    def get_status(self) -> Optional[str]:
+    def get_status(self) -> Optional[dict]:
         if "status" not in self:
             return None
         return self["status"]
@@ -900,23 +1009,27 @@ class MongoDBOpsManager(CustomObject, MongoDBCommon):
 
         return old_secret_name
 
-    def agent_api_key(self, api_client: Optional[kubernetes.client.ApiClient] = None) -> str:
-        secret_name = None
+    def agent_api_key(self, api_client: Optional[kubernetes.client.ApiClient] = None) -> Optional[str]:
         member_cluster = self.pick_one_appdb_member_cluster_name()
+        member_client = get_member_cluster_api_client(member_cluster)
         appdb_sts = self.read_appdb_statefulset(member_cluster_name=member_cluster)
 
         for volume in appdb_sts.spec.template.spec.volumes:
             if volume.name == "agent-api-key":
-                secret_name = volume.secret.secret_name
-                break
+                return read_secret(self.namespace, volume.secret.secret_name, member_client)["agentApiKey"]
 
-        if secret_name == None:
+        # The agent-api-key volume is absent in the single-agent monitoring design.
+        # Derive the secret name from the project-id ConfigMap instead.
+        try:
+            cm = read_configmap(self.namespace, self.app_db_name() + "-project-id", member_client)
+            project_id = cm["projectId"]
+            return read_secret(self.namespace, f"{project_id}-group-secret", member_client)["agentApiKey"]
+        except Exception:
             return None
-
-        return read_secret(self.namespace, secret_name, get_member_cluster_api_client(member_cluster))["agentApiKey"]
 
     def om_sts_name(self, member_cluster_name: Optional[str] = None) -> str:
         if is_member_cluster(member_cluster_name):
+            assert member_cluster_name is not None
             cluster_idx = self.get_om_member_cluster_index(member_cluster_name)
             return f"{self.name}-{cluster_idx}"
         else:
@@ -934,6 +1047,7 @@ class MongoDBOpsManager(CustomObject, MongoDBCommon):
 
     def app_db_sts_name(self, member_cluster_name: Optional[str] = None) -> str:
         if is_member_cluster(member_cluster_name):
+            assert member_cluster_name is not None
             cluster_idx = self.get_appdb_member_cluster_index(member_cluster_name)
             return f"{self.name}-db-{cluster_idx}"
         else:
@@ -956,7 +1070,7 @@ class MongoDBOpsManager(CustomObject, MongoDBCommon):
         raise Exception(f"member cluster {member_cluster_name} not found in AppDB cluster spec items")
 
     def app_db_password_secret_name(self) -> str:
-        return self.app_db_name() + "-om-user-password"
+        return self.app_db_name() + "-om-password"
 
     def backup_daemon_sts_name(self, member_cluster_name: Optional[str] = None) -> str:
         return self.om_sts_name(member_cluster_name) + "-backup-daemon"
@@ -1007,8 +1121,85 @@ class MongoDBOpsManager(CustomObject, MongoDBCommon):
 
     def update_version_manifest(self):
         major_version = self.get_version()[:3]
+        # This only exists to spare OM6 (EOL) from waiting on its cron to pick up recent MongoDB
+        # versions. From OM7 on, the manifest shipped with the OM image is at least as new as the
+        # public one, so pushing the public manifest can only remove versions from OM - notably
+        # 9.0.0-rc0, which the public manifest does not carry yet.
+        if int(major_version.split(".")[0]) > 6:
+            print(f"Skipping version manifest update: OM {major_version} ships a newer manifest")
+            return
+
         tester = self.get_om_tester()
         tester.api_update_version_manifest(major_version=major_version)
+
+    def push_version_manifest(self):
+        """Pushes the version manifest bundled in the OM image onto the running Ops Manager.
+
+        Unlike update_version_manifest, this does not skip for OM7+ and does not pull the public
+        manifest (which lacks RC versions such as 9.0.0-rc0). After an OM upgrade, Ops Manager only
+        refreshes its loaded manifest on a cron, so a MongoDB version bump that immediately follows
+        can race with "version X is not available". Pushing the image's own manifest makes the
+        upgrade deterministic.
+
+        This is a temporary workaround: CLOUDP-444668 tracks teaching Ops Manager to read its own
+        bundled manifest on update, after which OM will load the new versions by itself and this
+        push (and test_update_version_manifest) can be removed.
+
+        The manifest is read directly from a running OM pod (``$MMS_HOME/conf/mongodb_version_manifest.json``,
+        the classpath resource that ``automation.versions.autoRefreshUri`` points at for RC builds),
+        so it always matches the OM image under test and carries the RC versions and correct build
+        download URLs - with no fixture file to ship.
+        """
+        manifest = self._read_bundled_version_manifest_from_pod()
+        logger.info(
+            f"Pushing bundled version manifest onto OM {self.get_version()} "
+            f"({len(manifest.get('versions', []))} versions)"
+        )
+        tester = self.get_om_tester()
+        tester.api_put_version_manifest(manifest)
+
+    def _read_bundled_version_manifest_from_pod(self) -> Dict:
+        """Reads the pristine bundled mongodb_version_manifest.json from a running OM pod.
+
+        OM ships the manifest under $MMS_HOME/conf, and the Dockerfile snapshots that into
+        $MMS_HOME/conf-template at image build time. At runtime docker-entry-point.sh only ever
+        copies conf-template -> conf; nothing writes back to conf-template. The conf/ copy can be
+        clobbered at runtime (OM's cron may re-download the public, 9.x-less manifest, and some
+        tests overwrite it - sometimes as a Python dict literal rather than JSON), so we read the
+        pristine conf-template copy first and fall back to conf/ then a find under MMS_HOME.
+
+        The file is JSON, but we also accept a Python dict literal (ast.literal_eval) as a fallback
+        for the clobbered-by-repr case.
+        """
+        mms_home = "/mongodb-ops-manager"
+        script = (
+            "set -e;"
+            f"MMS={mms_home};"
+            'f="$MMS/conf-template/mongodb_version_manifest.json";'
+            '[ -f "$f" ] || f="$MMS/conf/mongodb_version_manifest.json";'
+            'if [ ! -f "$f" ]; then f=$(find "$MMS" -name mongodb_version_manifest.json -type f 2>/dev/null | head -1); fi;'
+            'if [ -n "$f" ] && [ -f "$f" ]; then cat "$f"; else echo "mongodb_version_manifest.json not found in OM image" >&2; exit 1; fi'
+        )
+
+        for api_client, pod in self.read_om_pods():
+            output = KubernetesTester.run_command_in_pod_container(
+                pod.metadata.name,
+                self.namespace,
+                ["sh", "-c", script],
+                container="mongodb-ops-manager",
+                api_client=api_client,
+            )
+            if output and output.strip().startswith("{"):
+                try:
+                    return json.loads(output)
+                except json.JSONDecodeError:
+                    # conf/ can be clobbered with a Python dict literal (single quotes); the
+                    # pristine conf-template copy is JSON, but fall back to literal_eval just in case.
+                    return ast.literal_eval(output)
+
+        raise RuntimeError(
+            "Could not read mongodb_version_manifest.json from any OM pod. " "Command output was not valid JSON."
+        )
 
     def is_appdb_multi_cluster(self):
         return self["spec"].get("applicationDatabase", {}).get("topology", "") == "MultiCluster"
@@ -1017,13 +1208,26 @@ class MongoDBOpsManager(CustomObject, MongoDBCommon):
         return self["spec"].get("topology", "") == "MultiCluster"
 
     class StatusCommon:
-        def assert_reaches_phase(
-            self,
-            phase: Phase,
-            msg_regexp=None,
-            timeout=None,
-            ignore_errors=False,
-        ):
+        ops_manager: "MongoDBOpsManager"
+
+        def _status(self) -> dict:
+            """Returns the status dict, or empty dict if not available."""
+            return self.ops_manager.get_status() or {}
+
+        def get_phase(self) -> Optional[Phase]:
+            raise NotImplementedError
+
+        def get_message(self) -> Optional[str]:
+            raise NotImplementedError
+
+        def get_observed_generation(self) -> Optional[int]:
+            raise NotImplementedError
+
+        def get_resources_not_ready(self) -> Optional[List[Dict]]:
+            raise NotImplementedError
+
+        @TRACER.start_as_current_span("assert_reaches_phase")
+        def assert_reaches_phase(self, phase: Phase, msg_regexp=None, timeout=None, ignore_errors=False):
             intermediate_events = (
                 # This can be an intermediate error, right before we check for this secret we create it.
                 # The cluster might just be slow
@@ -1057,14 +1261,60 @@ class MongoDBOpsManager(CustomObject, MongoDBCommon):
                 f"Reaching phase {phase.name} for resource {self.__class__.__name__} took {end_time - start_time}s"
             )
 
+        @TRACER.start_as_current_span("assert_persist_phase")
+        def assert_persist_phase(self, phase: Phase, msg_regexp=None, timeout=None, ignore_errors=False, persist_for=3):
+            intermediate_events = (
+                # This can be an intermediate error, right before we check for this secret we create it.
+                # The cluster might just be slow
+                "failed to locate the api key secret",
+                # etcd might be slow
+                "etcdserver: request timed out",
+            )
+
+            start_time = time.time()
+            self.ops_manager.wait_for(
+                lambda s: in_desired_state(
+                    current_state=self.get_phase(),
+                    desired_state=phase,
+                    current_generation=self.ops_manager.get_generation(),
+                    observed_generation=self.get_observed_generation(),
+                    current_message=self.get_message(),
+                    msg_regexp=msg_regexp,
+                    ignore_errors=ignore_errors,
+                    intermediate_events=intermediate_events,
+                ),
+                timeout,
+                should_raise=True,
+                persist_for=persist_for,
+            )
+            end_time = time.time()
+            span = trace.get_current_span()
+            span.set_attribute("mck.resource", self.__class__.__name__)
+            span.set_attribute("mck.action", "assert_phase")
+            span.set_attribute("mck.desired_phase", phase.name)
+            span.set_attribute("mck.time_needed", end_time - start_time)
+            logger.debug(
+                f"Persist phase {phase.name} ({persist_for} retries) for resource {self.__class__.__name__} took {end_time - start_time}s"
+            )
+
+        @TRACER.start_as_current_span("assert_abandons_phase")
         def assert_abandons_phase(self, phase: Phase, timeout=None):
-            return self.ops_manager.wait_for(lambda s: self.get_phase() != phase, timeout, should_raise=True)
+            start_time = time.time()
+            self.ops_manager.wait_for(lambda s: self.get_phase() != phase, timeout, should_raise=True)
+            end_time = time.time()
+            span = trace.get_current_span()
+            span.set_attribute("mck.resource", self.__class__.__name__)
+            span.set_attribute("mck.action", "assert_abandons_phase")
+            span.set_attribute("mck.abandoned_phase", phase.name)
+            span.set_attribute("mck.time_needed", end_time - start_time)
 
         def assert_status_resource_not_ready(self, name: str, kind: str = "StatefulSet", msg_regexp=None, idx=0):
             """Checks the element in 'resources_not_ready' field by index 'idx'"""
-            assert self.get_resources_not_ready()[idx]["kind"] == kind
-            assert self.get_resources_not_ready()[idx]["name"] == name
-            assert re.search(msg_regexp, self.get_resources_not_ready()[idx]["message"]) is not None
+            resources = self.get_resources_not_ready()
+            assert resources is not None, "resources_not_ready is None"
+            assert resources[idx]["kind"] == kind
+            assert resources[idx]["name"] == name
+            assert re.search(msg_regexp, resources[idx]["message"]) is not None
 
         def assert_empty_status_resources_not_ready(self):
             assert self.get_resources_not_ready() is None
@@ -1081,25 +1331,29 @@ class MongoDBOpsManager(CustomObject, MongoDBCommon):
 
         def get_phase(self) -> Optional[Phase]:
             try:
-                return Phase[self.ops_manager.get_status()["backup"]["phase"]]
+                return Phase[self._status()["backup"]["phase"]]
             except (KeyError, TypeError):
                 return None
 
         def get_message(self) -> Optional[str]:
             try:
-                return self.ops_manager.get_status()["backup"]["message"]
+                return self._status()["backup"]["message"]
             except (KeyError, TypeError):
                 return None
 
+        def get_warnings(self) -> List[str]:
+            self.ops_manager.load()
+            return self._status().get("backup", {}).get("warnings", [])
+
         def get_observed_generation(self) -> Optional[int]:
             try:
-                return self.ops_manager.get_status()["backup"]["observedGeneration"]
+                return self._status()["backup"]["observedGeneration"]
             except (KeyError, TypeError):
                 return None
 
         def get_resources_not_ready(self) -> Optional[List[Dict]]:
             try:
-                return self.ops_manager.get_status()["backup"]["resourcesNotReady"]
+                return self._status()["backup"]["resourcesNotReady"]
             except (KeyError, TypeError):
                 return None
 
@@ -1113,39 +1367,42 @@ class MongoDBOpsManager(CustomObject, MongoDBCommon):
         def assert_reaches_phase(self, phase: Phase, msg_regexp=None, timeout=1000, ignore_errors=False):
             super().assert_reaches_phase(phase, msg_regexp, timeout, ignore_errors)
 
+        def assert_persist_phase(self, phase: Phase, msg_regexp=None, timeout=1000, ignore_errors=False, persist_for=1):
+            super().assert_persist_phase(phase, msg_regexp, timeout, ignore_errors, persist_for=persist_for)
+
         def get_phase(self) -> Optional[Phase]:
             try:
-                return Phase[self.ops_manager.get_status()["applicationDatabase"]["phase"]]
+                return Phase[self._status()["applicationDatabase"]["phase"]]
             except (KeyError, TypeError):
                 return None
 
         def get_message(self) -> Optional[str]:
             try:
-                return self.ops_manager.get_status()["applicationDatabase"]["message"]
+                return self._status()["applicationDatabase"]["message"]
             except (KeyError, TypeError):
                 return None
 
         def get_observed_generation(self) -> Optional[int]:
             try:
-                return self.ops_manager.get_status()["applicationDatabase"]["observedGeneration"]
+                return self._status()["applicationDatabase"]["observedGeneration"]
             except (KeyError, TypeError):
                 return None
 
         def get_version(self) -> Optional[str]:
             try:
-                return self.ops_manager.get_status()["applicationDatabase"]["version"]
+                return self._status()["applicationDatabase"]["version"]
             except (KeyError, TypeError):
                 return None
 
         def get_members(self) -> Optional[int]:
             try:
-                return self.ops_manager.get_status()["applicationDatabase"]["members"]
+                return self._status()["applicationDatabase"]["members"]
             except (KeyError, TypeError):
                 return None
 
         def get_resources_not_ready(self) -> Optional[List[Dict]]:
             try:
-                return self.ops_manager.get_status()["applicationDatabase"]["resourcesNotReady"]
+                return self._status()["applicationDatabase"]["resourcesNotReady"]
             except (KeyError, TypeError):
                 return None
 
@@ -1159,44 +1416,47 @@ class MongoDBOpsManager(CustomObject, MongoDBCommon):
         def assert_reaches_phase(self, phase: Phase, msg_regexp=None, timeout=1200, ignore_errors=False):
             super().assert_reaches_phase(phase, msg_regexp, timeout, ignore_errors)
 
+        def assert_persist_phase(self, phase: Phase, msg_regexp=None, timeout=1200, ignore_errors=False, persist_for=1):
+            super().assert_persist_phase(phase, msg_regexp, timeout, ignore_errors, persist_for=persist_for)
+
         def get_phase(self) -> Optional[Phase]:
             try:
-                return Phase[self.ops_manager.get_status()["opsManager"]["phase"]]
+                return Phase[self._status()["opsManager"]["phase"]]
             except (KeyError, TypeError):
                 return None
 
         def get_message(self) -> Optional[str]:
             try:
-                return self.ops_manager.get_status()["opsManager"]["message"]
+                return self._status()["opsManager"]["message"]
             except (KeyError, TypeError):
                 return None
 
         def get_observed_generation(self) -> Optional[int]:
             try:
-                return self.ops_manager.get_status()["opsManager"]["observedGeneration"]
+                return self._status()["opsManager"]["observedGeneration"]
             except (KeyError, TypeError):
                 return None
 
         def get_last_transition(self) -> Optional[int]:
             try:
-                return self.ops_manager.get_status()["opsManager"]["lastTransition"]
+                return self._status()["opsManager"]["lastTransition"]
             except (KeyError, TypeError):
                 return None
 
         def get_url(self) -> Optional[str]:
             try:
-                return self.ops_manager.get_status()["opsManager"]["url"]
+                return self._status()["opsManager"]["url"]
             except (KeyError, TypeError):
                 return None
 
         def get_replicas(self) -> Optional[int]:
             try:
-                return self.ops_manager.get_status()["opsManager"]["replicas"]
+                return self._status()["opsManager"]["replicas"]
             except (KeyError, TypeError):
                 return None
 
         def get_resources_not_ready(self) -> Optional[List[Dict]]:
             try:
-                return self.ops_manager.get_status()["opsManager"]["resourcesNotReady"]
+                return self._status()["opsManager"]["resourcesNotReady"]
             except (KeyError, TypeError):
                 return None

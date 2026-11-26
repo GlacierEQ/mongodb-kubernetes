@@ -16,6 +16,39 @@ source scripts/funcs/operator_deployment
 check_env_var "TEST_NAME" "The 'TEST_NAME' must be specified to run the Operator single e2e test"
 
 
+# Create a kubeconfig secret so the test pod can use kubectl / kubectl-mongodb.
+# Multi-cluster tests already do this in configure_multi_cluster_environment;
+# this covers single-cluster tests (e.g. VM migration) that also need it.
+create_test_pod_kubeconfig_secret() {
+    local context="${1}"
+
+    local secret_kubeconfig
+    secret_kubeconfig=$(mktemp)
+    kubectl config view --raw > "${secret_kubeconfig}"
+
+    # Kind clusters expose the API server on 127.0.0.1 which is unreachable
+    # from inside a pod.  Replace it with the kubernetes service cluster IP.
+    local current_ctx
+    current_ctx=$(kubectl config current-context)
+    local cluster_name
+    cluster_name=$(kubectl config view -o jsonpath="{.contexts[?(@.name==\"${current_ctx}\")].context.cluster}")
+    local server
+    server=$(kubectl config view -o jsonpath="{.clusters[?(@.name==\"${cluster_name}\")].cluster.server}")
+
+    if echo "${server}" | grep -qE '(127\.0\.0\.1|localhost)'; then
+        local api_server_url
+        api_server_url="https://$(kubectl get svc -n default kubernetes -o=jsonpath='{.spec.clusterIP}')"
+        echo "Overriding api_server for ${cluster_name} from ${server} to ${api_server_url}"
+        kubectl config --kubeconfig "${secret_kubeconfig}" set "clusters.${cluster_name}.server" "${api_server_url}"
+    fi
+
+    kubectl --context "${context}" delete secret test-pod-kubeconfig -n "${NAMESPACE}" --ignore-not-found
+    kubectl --context "${context}" create secret generic test-pod-kubeconfig \
+        --from-file=kubeconfig="${secret_kubeconfig}" --namespace "${NAMESPACE}" || true
+
+    rm -f "${secret_kubeconfig}"
+}
+
 deploy_test_app() {
     printenv
     title "Deploying test application"
@@ -48,14 +81,11 @@ deploy_test_app() {
     BUILD_ID="${BUILD_ID:-default_build_id}"
     BUILD_VARIANT="${BUILD_VARIANT:-default_build_variant}"
 
-    if ! chart_info=$(scripts/dev/run_python.sh scripts/release/oci_chart_info.py --build-scenario "${BUILD_SCENARIO}" 2>&1); then
-        echo "${chart_info}"
-        exit 1
-    fi
-    helm_oci_registry=$(echo "${chart_info}" | jq -r '.registry' )
-    helm_oci_repository=$(echo "${chart_info}" | jq -r '.repository' )
-    helm_oci_registry_region=$(echo "${chart_info}" | jq -r '.region' )
-    helm_oci_version_prefix=$(echo "${chart_info}" | jq -r '.version_prefix // empty' )
+    chart_info=$(scripts/dev/run_python.sh scripts/release/oci_chart_info.py --build-scenario "${BUILD_SCENARIO}") || { echo "Failed to generate chart_info" ; exit 1; }
+
+    helm_oci_repository=$(echo "${chart_info}" | jq -r '.repository') || { echo "Failed to parse repository from chart_info"; exit 1; }
+    helm_oci_registry="${helm_oci_repository%%/*}"
+    helm_oci_version_prefix=$(echo "${chart_info}" | jq -r '.version_prefix // empty') || { echo "Failed to parse version_prefix from chart_info"; exit 1; }
     helm_oci_version="${helm_oci_version_prefix:-}${OPERATOR_VERSION}"
 
     # note, that the 4 last parameters are used only for Mongodb resource testing - not for Ops Manager
@@ -76,9 +106,9 @@ deploy_test_app() {
         "--set" "imagePullSecrets=image-registries-secret"
         "--set" "managedSecurityContext=${MANAGED_SECURITY_CONTEXT:-false}"
         "--set" "registry=${REGISTRY}"
-        "--set" "mdbDefaultArchitecture=${MDB_DEFAULT_ARCHITECTURE:-'non-static'}"
-        "--set" "mdbImageType=${MDB_IMAGE_TYPE:-'ubi8'}"
-        "--set" "clusterDomain=${CLUSTER_DOMAIN:-'cluster.local'}"
+        "--set" "mdbDefaultArchitecture=${MDB_DEFAULT_ARCHITECTURE:-non-static}"
+        "--set" "mdbDefaultImageType=${MDB_DEFAULT_IMAGE_TYPE:-}"
+        "--set" "clusterDomain=${CLUSTER_DOMAIN:-cluster.local}"
         "--set" "cognito_user_pool_id=${cognito_user_pool_id}"
         "--set" "cognito_workload_federation_client_id=${cognito_workload_federation_client_id}"
         "--set" "cognito_user_name=${cognito_user_name}"
@@ -86,10 +116,16 @@ deploy_test_app() {
         "--set" "cognito_user_password=${cognito_user_password}"
         "--set" "cognito_workload_url=${cognito_workload_url}"
         "--set" "cognito_workload_user_id=${cognito_workload_user_id}"
+        "--set" "oidc_provider=${oidc_provider:-cognito}"
+        "--set" "auth0_issuer=${auth0_issuer:-}"
+        "--set" "auth0_client_id=${auth0_client_id:-}"
+        "--set" "auth0_client_secret=${auth0_client_secret:-}"
+        "--set" "auth0_audience=${auth0_audience:-}"
         "--set" "helm.oci.version=${helm_oci_version}"
         "--set" "helm.oci.registry=${helm_oci_registry}"
         "--set" "helm.oci.repository=${helm_oci_repository}"
-        "--set" "helm.oci.region=${helm_oci_registry_region}"
+        "--set" "autoEmbedding.providerMongoDB.indexingKey=${AI_MONGODB_EMBEDDING_INDEXING_KEY}"
+        "--set" "autoEmbedding.providerMongoDB.queryKey=${AI_MONGODB_EMBEDDING_QUERY_KEY}"
     )
 
     # shellcheck disable=SC2154
@@ -98,6 +134,7 @@ deploy_test_app() {
         helm_params+=("--set" "multiCluster.centralCluster=${CENTRAL_CLUSTER}")
         helm_params+=("--set" "multiCluster.testPodCluster=${test_pod_cluster}")
     fi
+
 
     if [[ -n "${CUSTOM_OM_VERSION:-}" ]]; then
         # The test needs to create an OM resource with specific version
@@ -110,6 +147,9 @@ deploy_test_app() {
     # As soon as we are having one OTEL expansion it means we want to trace and send everything to our trace provider.
     # otel_parent_id is a special case (hence lower cased) since it is directly coming from evergreen and not via our
     # make switch mechanism. We need the "freshest" parent_id otherwise we are attaching to the wrong parent span.
+    # PYTEST_OTEL_ENABLED is set to false on s390x (via root-context) where pytest-opentelemetry is unavailable.
+    helm_params+=("--set" "pytestOtelEnabled=${PYTEST_OTEL_ENABLED:-true}")
+
     if [[ -n "${otel_parent_id:-}" ]]; then
         otel_resource_attributes="evergreen.version.id=${VERSION_ID:-},evergreen.version.requester=${requester:-},mck.git_branch=${branch_name:-},evergreen.version.pr_num=${github_pr_number:-},mck.git_commit=${github_commit:-},mck.revision=${revision:-},is_patch=${IS_PATCH},evergreen.task.name=${TASK_NAME},evergreen.task.execution=${EXECUTION},evergreen.build.id=${BUILD_ID},evergreen.build.name=${BUILD_VARIANT},evergreen.task.id=${task_id},evergreen.project.id=${project_identifier:-}"
         # shellcheck disable=SC2001
@@ -169,20 +209,22 @@ deploy_test_app() {
 
 wait_until_pod_is_running_or_failed_or_succeeded() {
     local context=${1}
+    local startup_timeout=${TEST_APP_STARTUP_TIMEOUT:-2m}
     # Do wait while the Pod is not yet running or failed (can be in Pending or ContainerCreating state)
     # Note that the pod may jump to Failed/Completed state quickly - so we need to give up waiting on this as well
     echo "Waiting until the test application gets to Running state..."
 
     is_running_cmd="kubectl --context '${context}' -n ${NAMESPACE} get pod ${TEST_APP_PODNAME} -o jsonpath={.status.phase} | grep -q 'Running'"
 
-    # test app usually starts instantly but sometimes (quite rarely though) may require more than a min to start
-    # in Evergreen so let's wait for 2m
-    timeout --foreground "2m" bash -c "while ! ${is_running_cmd}; do printf .; sleep 1; done;"
+    # test app usually starts quickly; some environments can need longer image pulls.
+    timeout --foreground "${startup_timeout}" bash -c "while ! ${is_running_cmd}; do printf .; sleep 1; done;"
     echo
 
     if ! eval "${is_running_cmd}"; then
-        error "Test application failed to start on time!"
+        error "Test application failed to start on time after ${startup_timeout}!"
         kubectl --context "${context}" -n "${NAMESPACE}"  describe pod "${TEST_APP_PODNAME}"
+        kubectl --context "${context}" -n "${NAMESPACE}" get pod "${TEST_APP_PODNAME}" -o jsonpath='{range .status.containerStatuses[*]}{.name}{": waiting="}{.state.waiting.reason}{"; message="}{.state.waiting.message}{"\n"}{end}' || true
+        kubectl --context "${context}" -n "${NAMESPACE}" get events --field-selector "involvedObject.name=${TEST_APP_PODNAME}" --sort-by='.metadata.creationTimestamp' || true
         fatal "Failed to run test application - exiting"
     fi
 }
@@ -215,6 +257,8 @@ run_tests() {
 
     if [[ "${KUBE_ENVIRONMENT_NAME}" = "multi" ]]; then
         configure_multi_cluster_environment
+    else
+        create_test_pod_kubeconfig_secret "${test_pod_context}"
     fi
 
     prepare_operator_config_map "${operator_context}"
@@ -243,7 +287,15 @@ run_tests() {
     echo
 
     # We need to make sure to access this file after the test has finished
-    kubectl --context "${test_pod_context}" -n "${NAMESPACE}" -c keepalive cp "${TEST_APP_PODNAME}":/tmp/results/myreport.xml logs/myreport.xml
+    kubectl --context "${test_pod_context}" -n "${NAMESPACE}" -c keepalive cp "${TEST_APP_PODNAME}":/tmp/results/myreport.xml logs/myreport.xml || true
+    if ! kubectl --context "${test_pod_context}" -n "${NAMESPACE}" -c keepalive cp "${TEST_APP_PODNAME}":/tmp/results/pytest-debug.log logs/pytest-debug.log; then
+        echo "WARN: kubectl cp pytest-debug.log failed (exit=$?); attempting fallback via kubectl logs"
+        kubectl --context "${test_pod_context}" -n "${NAMESPACE}" logs "${TEST_APP_PODNAME}" -c keepalive > logs/pytest-debug.log 2>&1 \
+            || echo "WARN: kubectl logs keepalive fallback also failed (exit=$?)"
+    fi
+    if [[ ! -s logs/pytest-debug.log ]]; then
+        echo "WARN: logs/pytest-debug.log is missing or empty — pytest debug output will not be archived"
+    fi
     kubectl --context "${test_pod_context}" -n "${NAMESPACE}" -c keepalive cp "${TEST_APP_PODNAME}":/tmp/diagnostics logs
 
     status="$(kubectl --context "${test_pod_context}" get pod "${TEST_APP_PODNAME}" -n "${NAMESPACE}" -o jsonpath="{ .status }" | jq -r '.containerStatuses[] | select(.name == "mongodb-enterprise-operator-tests")'.state.terminated.reason)"

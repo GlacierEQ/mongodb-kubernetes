@@ -3,6 +3,7 @@ package multicluster
 import (
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"strconv"
 	"strings"
@@ -18,7 +19,7 @@ import (
 	restclient "k8s.io/client-go/rest"
 
 	"github.com/mongodb/mongodb-kubernetes/controllers/operator/secrets"
-	kubernetesClient "github.com/mongodb/mongodb-kubernetes/mongodb-community-operator/pkg/kube/client"
+	kubernetesClient "github.com/mongodb/mongodb-kubernetes/pkg/kube/client"
 	"github.com/mongodb/mongodb-kubernetes/pkg/util/env"
 	intp "github.com/mongodb/mongodb-kubernetes/pkg/util/int"
 )
@@ -224,9 +225,7 @@ func GetLegacyCentralMemberCluster(replicas int, index int, client kubernetesCli
 // It maintains previously existing mappings and assigns new indexes for new cluster names.
 func AssignIndexesForMemberClusterNames(existingMapping map[string]int, memberClusterNames []string) map[string]int {
 	newMapping := map[string]int{}
-	for k, v := range existingMapping {
-		newMapping[k] = v
-	}
+	maps.Copy(newMapping, existingMapping)
 
 	for _, clusterName := range memberClusterNames {
 		if _, ok := newMapping[clusterName]; !ok {

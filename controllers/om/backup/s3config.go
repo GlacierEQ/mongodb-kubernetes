@@ -1,11 +1,9 @@
 package backup
 
 import (
-	"fmt"
-
 	"go.uber.org/zap"
 
-	omv1 "github.com/mongodb/mongodb-kubernetes/api/v1/om"
+	omv1 "github.com/mongodb/mongodb-kubernetes/api/mongodb/v1/om"
 	"github.com/mongodb/mongodb-kubernetes/pkg/util"
 	"github.com/mongodb/mongodb-kubernetes/pkg/util/versionutil"
 )
@@ -72,6 +70,22 @@ type S3Config struct {
 
 	// CustomCertificates is a list of valid Certificate Authority certificates that apply to the associated S3 bucket.
 	CustomCertificates []S3CustomCertificate `json:"customCertificates,omitempty"`
+
+	// ObjectLockEnabled indicates whether S3 Object Lock is enabled for the bucket.
+	// This should be enabled for Immutable Backups.
+	ObjectLockEnabled *bool `json:"objectLockEnabled,omitempty"`
+
+	// ObjectRetentionDays is the number of days backup objects must be retained in S3
+	// before deletion is allowed. Only meaningful when ObjectLockEnabled is true.
+	ObjectRetentionDays *int `json:"objectRetentionDays,omitempty"`
+
+	// ObjectRetentionMode is the S3 Object Lock retention mode (GOVERNANCE or COMPLIANCE).
+	// Only meaningful when ObjectLockEnabled is true.
+	ObjectRetentionMode *string `json:"objectRetentionMode,omitempty"`
+
+	// PortableBackupEnabled opts this store into portable backups. Only sent to Ops Manager
+	// versions that read the Object Lock settings from the bucket.
+	PortableBackupEnabled *bool `json:"portableBackupEnabled,omitempty"`
 }
 
 // S3CustomCertificate stores the filename or contents of a custom certificate PEM file.
@@ -123,8 +137,23 @@ func NewS3Config(opsManager *omv1.MongoDBOpsManager, s3Config omv1.S3Config, uri
 		S3RegionOverride:       &s3Config.S3RegionOverride,
 	}
 
+	// Newer OM versions read the Object Lock settings from the bucket and accept
+	// portableBackupEnabled instead; older versions reject it with INVALID_ATTRIBUTE.
+	if versionutil.OpsManagerUsesBucketDerivedObjectLockSettings(opsManager.Spec.Version) {
+		config.PortableBackupEnabled = s3Config.PortableBackupEnabled
+	} else {
+		config.ObjectLockEnabled = s3Config.ObjectLockEnabled
+
+		// OM versions older than 8.0.27 reject the retention attributes with
+		// INVALID_ATTRIBUTE, so they must not be sent there.
+		if objectLockRetentionSupported(opsManager) {
+			config.ObjectRetentionDays = s3Config.ObjectRetentionDays
+			config.ObjectRetentionMode = s3Config.ObjectRetentionMode
+		}
+	}
+
 	if _, err := versionutil.StringToSemverVersion(opsManager.Spec.Version); err == nil {
-		config.DisableProxyS3 = util.BooleanRef(false)
+		config.DisableProxyS3 = new(false)
 
 		for _, certificate := range s3CustomCertificates {
 
@@ -150,8 +179,20 @@ func NewS3Config(opsManager *omv1.MongoDBOpsManager, s3Config omv1.S3Config, uri
 	return config
 }
 
-func (s S3Config) Identifier() interface{} {
+func (s S3Config) Identifier() any {
 	return s.Id
+}
+
+// objectLockRetentionSupported reports whether this Ops Manager version accepts the
+// S3 object lock retention attributes (introduced in 8.0.27; older versions reject
+// them with INVALID_ATTRIBUTE). Unparseable versions are treated as unsupported.
+func objectLockRetentionSupported(opsManager *omv1.MongoDBOpsManager) bool {
+	v, err := versionutil.StringToSemverVersion(opsManager.Spec.Version)
+	if err != nil {
+		return false
+	}
+	minVersion, _ := versionutil.StringToSemverVersion(util.MinimumVersionS3ObjectLockRetention)
+	return !v.LT(minVersion)
 }
 
 // MergeIntoOpsManagerConfig performs the merge operation of the Operator config view ('s') into the OM owned one
@@ -165,10 +206,11 @@ func (s S3Config) MergeIntoOpsManagerConfig(opsManagerS3Config S3Config) S3Confi
 	opsManagerS3Config.S3RegionOverride = s.S3RegionOverride
 	opsManagerS3Config.Labels = s.Labels
 	opsManagerS3Config.CustomCertificates = s.CustomCertificates
+	opsManagerS3Config.ObjectLockEnabled = s.ObjectLockEnabled
+	opsManagerS3Config.ObjectRetentionDays = s.ObjectRetentionDays
+	opsManagerS3Config.ObjectRetentionMode = s.ObjectRetentionMode
+	if s.PortableBackupEnabled != nil {
+		opsManagerS3Config.PortableBackupEnabled = s.PortableBackupEnabled
+	}
 	return opsManagerS3Config
-}
-
-func (s S3Config) String() string {
-	return fmt.Sprintf("id %s, uri: %s, enabled: %t, awsAccessKey: %s, awsSecretKey: %s, bucketEndpoint: %s, bucketName: %s, pathStyleAccessEnabled: %t",
-		s.Id, util.RedactMongoURI(s.Uri), s.AssignmentEnabled, util.Redact(s.AccessKey), util.Redact(s.SecretKey), s.Endpoint, s.Name, s.PathStyleAccessEnabled)
 }

@@ -1,9 +1,10 @@
 package operator
 
 import (
-	mdbv1 "github.com/mongodb/mongodb-kubernetes/api/v1/mdb"
+	mdbv1 "github.com/mongodb/mongodb-kubernetes/api/mongodb/v1/mdb"
 	"github.com/mongodb/mongodb-kubernetes/controllers/operator/construct"
 	"github.com/mongodb/mongodb-kubernetes/pkg/util"
+	"github.com/mongodb/mongodb-kubernetes/pkg/util/architectures"
 	"github.com/mongodb/mongodb-kubernetes/pkg/util/env"
 	"github.com/mongodb/mongodb-kubernetes/pkg/vault"
 )
@@ -22,16 +23,38 @@ func PodEnvVars(vars *env.PodEnvVars) func(options *construct.DatabaseStatefulSe
 	}
 }
 
+// WithExternalAgentVersion sets MDB_AGENT_VERSION for non-static database pods when non-empty
+func WithExternalAgentVersion(version string) func(options *construct.DatabaseStatefulSetOptions) {
+	return func(options *construct.DatabaseStatefulSetOptions) {
+		options.ExternalAgentVersion = version
+	}
+}
+
+// WithAgentCertPath sets the absolute path to the agent PEM (Ops Manager autoPEMKeyFilePath and volume layout).
+func WithAgentCertPath(path string) func(options *construct.DatabaseStatefulSetOptions) {
+	return func(options *construct.DatabaseStatefulSetOptions) {
+		options.AgentCertPath = path
+	}
+}
+
+// WithAgentCredentialHash sets the hash of the key the agent reads at startup, so rotating it rolls the pods.
+func WithAgentCredentialHash(hash string) func(options *construct.DatabaseStatefulSetOptions) {
+	return func(options *construct.DatabaseStatefulSetOptions) {
+		options.AgentCredentialHash = hash
+	}
+}
+
+// WithVaultInjectedAgentAPIKey leaves out the Kubernetes key Secret volume when a Vault client injects the key.
+func WithVaultInjectedAgentAPIKey(injected bool) func(options *construct.DatabaseStatefulSetOptions) {
+	return func(options *construct.DatabaseStatefulSetOptions) {
+		options.VaultInjectsAgentAPIKey = injected
+	}
+}
+
 // Replicas will set the given number of replicas when building a StatefulSet.
 func Replicas(replicas int) func(options *construct.DatabaseStatefulSetOptions) {
 	return func(options *construct.DatabaseStatefulSetOptions) {
 		options.Replicas = replicas
-	}
-}
-
-func Name(name string) func(options *construct.DatabaseStatefulSetOptions) {
-	return func(options *construct.DatabaseStatefulSetOptions) {
-		options.Name = name
 	}
 }
 
@@ -132,5 +155,36 @@ func WithMongodbImage(image string) func(*construct.DatabaseStatefulSetOptions) 
 func WithAgentImage(image string) func(*construct.DatabaseStatefulSetOptions) {
 	return func(opts *construct.DatabaseStatefulSetOptions) {
 		opts.AgentImage = image
+	}
+}
+
+// WithCustomAgentURL sets the CustomAgentURL field.
+func WithCustomAgentURL(url string) func(*construct.DatabaseStatefulSetOptions) {
+	return func(opts *construct.DatabaseStatefulSetOptions) {
+		opts.CustomAgentURL = url
+	}
+}
+
+func WithAgentDebug(debug bool) func(options *construct.DatabaseStatefulSetOptions) {
+	return func(options *construct.DatabaseStatefulSetOptions) {
+		options.AgentDebug = debug
+	}
+}
+
+func WithAgentDebugImage(debugImage string) func(options *construct.DatabaseStatefulSetOptions) {
+	return func(options *construct.DatabaseStatefulSetOptions) {
+		options.AgentDebugImage = debugImage
+	}
+}
+
+func WithDefaultArchitecture(defaultArchitecture architectures.DefaultArchitecture) func(options *construct.DatabaseStatefulSetOptions) {
+	return func(options *construct.DatabaseStatefulSetOptions) {
+		options.DefaultArchitecture = defaultArchitecture
+	}
+}
+
+func WithStsAnnotations(annotations map[string]string) func(options *construct.DatabaseStatefulSetOptions) {
+	return func(options *construct.DatabaseStatefulSetOptions) {
+		options.Annotations = annotations
 	}
 }

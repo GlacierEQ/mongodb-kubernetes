@@ -24,19 +24,19 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	k8sClient "sigs.k8s.io/controller-runtime/pkg/client"
 
+	v1 "github.com/mongodb/mongodb-kubernetes/api/mongodb/v1"
 	mdbv1 "github.com/mongodb/mongodb-kubernetes/mongodb-community-operator/api/v1"
-	"github.com/mongodb/mongodb-kubernetes/mongodb-community-operator/api/v1/common"
 	"github.com/mongodb/mongodb-kubernetes/mongodb-community-operator/controllers/construct"
 	"github.com/mongodb/mongodb-kubernetes/mongodb-community-operator/pkg/authentication/x509"
-	"github.com/mongodb/mongodb-kubernetes/mongodb-community-operator/pkg/automationconfig"
-	"github.com/mongodb/mongodb-kubernetes/mongodb-community-operator/pkg/kube/annotations"
-	"github.com/mongodb/mongodb-kubernetes/mongodb-community-operator/pkg/kube/client"
-	"github.com/mongodb/mongodb-kubernetes/mongodb-community-operator/pkg/kube/container"
-	"github.com/mongodb/mongodb-kubernetes/mongodb-community-operator/pkg/kube/probes"
-	"github.com/mongodb/mongodb-kubernetes/mongodb-community-operator/pkg/kube/resourcerequirements"
-	"github.com/mongodb/mongodb-kubernetes/mongodb-community-operator/pkg/kube/secret"
-	"github.com/mongodb/mongodb-kubernetes/mongodb-community-operator/pkg/util/constants"
+	"github.com/mongodb/mongodb-kubernetes/pkg/automationconfig"
+	"github.com/mongodb/mongodb-kubernetes/pkg/kube/annotations"
+	"github.com/mongodb/mongodb-kubernetes/pkg/kube/client"
+	"github.com/mongodb/mongodb-kubernetes/pkg/kube/container"
+	"github.com/mongodb/mongodb-kubernetes/pkg/kube/probes"
+	"github.com/mongodb/mongodb-kubernetes/pkg/kube/resourcerequirements"
+	"github.com/mongodb/mongodb-kubernetes/pkg/kube/secret"
 	"github.com/mongodb/mongodb-kubernetes/pkg/statefulset"
+	"github.com/mongodb/mongodb-kubernetes/pkg/util/constants"
 )
 
 const (
@@ -244,8 +244,8 @@ func TestGuessEnterprise(t *testing.T) {
 			setArgs: func(t *testing.T) {},
 			mdb: mdbv1.MongoDBCommunity{
 				Spec: mdbv1.MongoDBCommunitySpec{
-					StatefulSetConfiguration: common.StatefulSetConfiguration{
-						SpecWrapper: common.StatefulSetSpecWrapper{
+					StatefulSetConfiguration: v1.StatefulSetConfiguration{
+						SpecWrapper: v1.StatefulSetSpecWrapper{
 							Spec: appsv1.StatefulSetSpec{
 								Template: corev1.PodTemplateSpec{
 									Spec: corev1.PodSpec{
@@ -269,8 +269,8 @@ func TestGuessEnterprise(t *testing.T) {
 			setArgs: func(t *testing.T) {},
 			mdb: mdbv1.MongoDBCommunity{
 				Spec: mdbv1.MongoDBCommunitySpec{
-					StatefulSetConfiguration: common.StatefulSetConfiguration{
-						SpecWrapper: common.StatefulSetSpecWrapper{
+					StatefulSetConfiguration: v1.StatefulSetConfiguration{
+						SpecWrapper: v1.StatefulSetSpecWrapper{
 							Spec: appsv1.StatefulSetSpec{
 								Template: corev1.PodTemplateSpec{
 									Spec: corev1.PodSpec{
@@ -412,7 +412,7 @@ func TestService_usesCustomMongodPortWhenSpecified(t *testing.T) {
 	ctx := context.Background()
 	mdb := newTestReplicaSet()
 
-	mongodConfig := objx.New(map[string]interface{}{})
+	mongodConfig := objx.New(map[string]any{})
 	mongodConfig.Set("net.port", 1000.)
 	mdb.Spec.AdditionalMongodConfig.Object = mongodConfig
 
@@ -467,7 +467,7 @@ func TestService_changesMongodPortOnRunningClusterWithArbiters(t *testing.T) {
 	ctx := context.Background()
 	mdb := newScramReplicaSet(mdbv1.MongoDBUser{
 		Name: "testuser",
-		PasswordSecretRef: mdbv1.SecretKeyReference{
+		PasswordSecretRef: v1.SecretKeyReference{
 			Name: "password-secret-name",
 		},
 		ScramCredentialsSecretName: "scram-credentials",
@@ -509,7 +509,7 @@ func TestService_changesMongodPortOnRunningClusterWithArbiters(t *testing.T) {
 		assertStatefulsetReady(ctx, t, mgr, namespacedName, 3)
 		assertStatefulsetReady(ctx, t, mgr, arbiterNamespacedName, 1)
 
-		mdb.Spec.AdditionalMongodConfig = mdbv1.NewMongodConfiguration()
+		mdb.Spec.AdditionalMongodConfig = v1.NewMongodConfiguration()
 		mdb.Spec.AdditionalMongodConfig.SetDBPort(newPort)
 
 		err = mgr.GetClient().Update(ctx, &mdb)
@@ -523,7 +523,7 @@ func TestService_changesMongodPortOnRunningClusterWithArbiters(t *testing.T) {
 		// should set port #0 to new one
 		res, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: namespacedName})
 		require.NoError(t, err)
-		assert.True(t, res.Requeue)
+		assert.True(t, res.RequeueAfter > 0)
 
 		currentAc := assertAutomationConfigVersion(ctx, t, mgr.Client, mdb, 2)
 		require.Len(t, currentAc.Processes, 4)
@@ -549,7 +549,7 @@ func TestService_changesMongodPortOnRunningClusterWithArbiters(t *testing.T) {
 
 		res, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: namespacedName})
 		require.NoError(t, err)
-		assert.True(t, res.Requeue)
+		assert.True(t, res.RequeueAfter > 0)
 		currentAc := assertAutomationConfigVersion(ctx, t, mgr.Client, mdb, 3)
 		require.Len(t, currentAc.Processes, 4)
 		assert.Equal(t, newPort, currentAc.Processes[0].GetPort())
@@ -574,7 +574,7 @@ func TestService_changesMongodPortOnRunningClusterWithArbiters(t *testing.T) {
 
 		res, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: namespacedName})
 		require.NoError(t, err)
-		assert.True(t, res.Requeue)
+		assert.True(t, res.RequeueAfter > 0)
 		currentAc := assertAutomationConfigVersion(ctx, t, mgr.Client, mdb, 4)
 		require.Len(t, currentAc.Processes, 4)
 		assert.Equal(t, newPort, currentAc.Processes[0].GetPort())
@@ -599,7 +599,7 @@ func TestService_changesMongodPortOnRunningClusterWithArbiters(t *testing.T) {
 
 		res, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Namespace: mdb.Namespace, Name: mdb.Name}})
 		assert.NoError(t, err)
-		assert.True(t, res.Requeue)
+		assert.True(t, res.RequeueAfter > 0)
 		currentAc := assertAutomationConfigVersion(ctx, t, mgr.Client, mdb, 5)
 		require.Len(t, currentAc.Processes, 4)
 		assert.Equal(t, newPort, currentAc.Processes[0].GetPort())
@@ -622,10 +622,9 @@ func TestService_changesMongodPortOnRunningClusterWithArbiters(t *testing.T) {
 		createOrUpdatePodsWithVersions(ctx, t, mgr.GetClient(), namespacedName, []string{"5", "5", "5"})
 		createOrUpdatePodsWithVersions(ctx, t, mgr.GetClient(), arbiterNamespacedName, []string{"5"})
 
-		res, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: namespacedName})
+		_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: namespacedName})
 		assert.NoError(t, err)
 		// no need to requeue, port change is finished
-		assert.False(t, res.Requeue)
 		// there should not be any changes in config anymore
 		currentAc := assertAutomationConfigVersion(ctx, t, mgr.Client, mdb, 5)
 		require.Len(t, currentAc.Processes, 4)
@@ -696,7 +695,7 @@ func TestService_connectionStringSecretAnnotationsAreApplied(t *testing.T) {
 
 	mdb := newScramReplicaSet(mdbv1.MongoDBUser{
 		Name: "testuser",
-		PasswordSecretRef: mdbv1.SecretKeyReference{
+		PasswordSecretRef: v1.SecretKeyReference{
 			Name: "password-secret-name",
 		},
 		ScramCredentialsSecretName:        "scram-credentials",
@@ -714,6 +713,151 @@ func TestService_connectionStringSecretAnnotationsAreApplied(t *testing.T) {
 	assertConnectionStringSecretAnnotations(ctx, t, mgr.Client, mdb, secretAnnotations)
 }
 
+func TestConnectionStringSecret_ForeignSecretFailsReconcileAndIsNotDeleted(t *testing.T) {
+	ctx := context.Background()
+	const victimSecretName = "victim-app-secret"
+
+	newUser := func(connectionStringSecretName string) mdbv1.MongoDBUser {
+		return mdbv1.MongoDBUser{
+			Name: "testuser",
+			PasswordSecretRef: v1.SecretKeyReference{
+				Name: "password-secret-name",
+			},
+			ScramCredentialsSecretName: "scram-credentials",
+			ConnectionStringSecretName: connectionStringSecretName,
+		}
+	}
+	mdb := newScramReplicaSet(newUser(victimSecretName))
+	mdb.UID = "mdb-uid"
+
+	mgr := client.NewManager(ctx, &mdb)
+	require.NoError(t, createUserPasswordSecret(ctx, mgr.Client, mdb, "password-secret-name", "pass"))
+
+	// a Secret that belongs to someone else, not managed by this MongoDBCommunity
+	victim := corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: victimSecretName, Namespace: mdb.Namespace},
+		Data:       map[string][]byte{"original-data": []byte("do-not-touch")},
+	}
+	require.NoError(t, mgr.Client.Create(ctx, &victim))
+
+	assertVictimIntact := func(t *testing.T) {
+		s, err := mgr.Client.GetSecret(ctx, types.NamespacedName{Name: victimSecretName, Namespace: mdb.Namespace})
+		require.NoError(t, err, "foreign secret must not be deleted")
+		assert.Equal(t, []byte("do-not-touch"), s.Data["original-data"], "foreign secret must not be overwritten")
+	}
+
+	r := NewReconciler(mgr, "fake-mongodbRepoUrl", "fake-mongodbImage", "ubi8", AgentImage, "fake-versionUpgradeHookImage", "fake-readinessProbeImage")
+
+	t.Run("reconcile fails and does not record the foreign secret name", func(t *testing.T) {
+		res, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: mdb.NamespacedName()})
+		require.NoError(t, err)
+		assert.True(t, res.RequeueAfter > 0, "expected requeue after failure")
+
+		require.NoError(t, mgr.Client.Get(ctx, mdb.NamespacedName(), &mdb))
+		assert.Equal(t, mdbv1.Failed, mdb.Status.Phase)
+		assert.Contains(t, mdb.Status.Message, "not managed by the operator")
+		assert.NotContains(t, mdb.Annotations[lastSuccessfulConfiguration], victimSecretName)
+		assertVictimIntact(t)
+	})
+
+	t.Run("removing the foreign name from the spec does not delete the secret", func(t *testing.T) {
+		mdb.Spec.Users = []mdbv1.MongoDBUser{newUser("")}
+		require.NoError(t, mgr.Client.Update(ctx, &mdb))
+
+		res, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: mdb.NamespacedName()})
+		assertReconciliationSuccessful(t, res, err)
+		assertVictimIntact(t)
+	})
+
+	t.Run("a foreign name already recorded as applied is still not deleted", func(t *testing.T) {
+		// simulates an annotation written by an operator version that recorded the rejected name
+		recorded := newScramReplicaSet(newUser(victimSecretName))
+		recordedSpec, err := json.Marshal(recorded.Spec)
+		require.NoError(t, err)
+		require.NoError(t, mgr.Client.Get(ctx, mdb.NamespacedName(), &mdb))
+		mdb.Annotations[lastSuccessfulConfiguration] = string(recordedSpec)
+		require.NoError(t, mgr.Client.Update(ctx, &mdb))
+
+		res, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: mdb.NamespacedName()})
+		assertReconciliationSuccessful(t, res, err)
+		assertVictimIntact(t)
+	})
+}
+
+func TestConnectionStringSecret_ForeignSecretForOneUserPreventsWritesForAllUsers(t *testing.T) {
+	ctx := context.Background()
+	const firstUserSecretName = "first-user-connection-string"
+	const victimSecretName = "victim-app-secret"
+
+	newUser := func(name, connectionStringSecretName string) mdbv1.MongoDBUser {
+		return mdbv1.MongoDBUser{
+			Name: name,
+			PasswordSecretRef: v1.SecretKeyReference{
+				Name: "password-secret-name",
+			},
+			ScramCredentialsSecretName: name + "-scram-credentials",
+			ConnectionStringSecretName: connectionStringSecretName,
+		}
+	}
+	mdb := newScramReplicaSet(newUser("first-user", firstUserSecretName), newUser("second-user", victimSecretName))
+	mdb.UID = "mdb-uid"
+
+	mgr := client.NewManager(ctx, &mdb)
+	require.NoError(t, createUserPasswordSecret(ctx, mgr.Client, mdb, "password-secret-name", "pass"))
+
+	// the second user's target belongs to someone else
+	victim := corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: victimSecretName, Namespace: mdb.Namespace},
+		Data:       map[string][]byte{"original-data": []byte("do-not-touch")},
+	}
+	require.NoError(t, mgr.Client.Create(ctx, &victim))
+
+	r := NewReconciler(mgr, "fake-mongodbRepoUrl", "fake-mongodbImage", "ubi8", AgentImage, "fake-versionUpgradeHookImage", "fake-readinessProbeImage")
+
+	err := r.updateConnectionStringSecrets(ctx, mdb)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "not managed by the operator")
+
+	// the reconcile failure skips secret cleanup, so the first user's secret must never
+	// have been written: it would be orphaned if the spec is reverted
+	_, err = mgr.Client.GetSecret(ctx, types.NamespacedName{Name: firstUserSecretName, Namespace: mdb.Namespace})
+	assert.True(t, apiErrors.IsNotFound(err), "no secret should be written when any user's target is a foreign secret")
+}
+
+func TestConnectionStringSecret_DeletedPasswordSecretSkipsUserWithoutFailing(t *testing.T) {
+	ctx := context.Background()
+
+	newUser := func(name, connectionStringSecretName string) mdbv1.MongoDBUser {
+		return mdbv1.MongoDBUser{
+			Name: name,
+			PasswordSecretRef: v1.SecretKeyReference{
+				Name: name + "-password-secret",
+			},
+			ScramCredentialsSecretName: name + "-scram-credentials",
+			ConnectionStringSecretName: connectionStringSecretName,
+		}
+	}
+	mdb := newScramReplicaSet(newUser("first-user", "first-user-connection-string"), newUser("second-user", "second-user-connection-string"))
+	mdb.UID = "mdb-uid"
+
+	mgr := client.NewManager(ctx, &mdb)
+	// only the first user's password secret exists. users are told they can delete the
+	// password secret once the resource is running (docs/mongodbcommunity/users.md)
+	require.NoError(t, createUserPasswordSecret(ctx, mgr.Client, mdb, "first-user-password-secret", "pass"))
+
+	r := NewReconciler(mgr, "fake-mongodbRepoUrl", "fake-mongodbImage", "ubi8", AgentImage, "fake-versionUpgradeHookImage", "fake-readinessProbeImage")
+
+	// master only logged this error, so the resource must not go Failed over a deleted password secret
+	require.NoError(t, r.updateConnectionStringSecrets(ctx, mdb))
+
+	s, err := mgr.Client.GetSecret(ctx, types.NamespacedName{Name: "first-user-connection-string", Namespace: mdb.Namespace})
+	require.NoError(t, err, "users with a readable password secret must still be written")
+	assert.Equal(t, "pass", string(s.Data["password"]))
+
+	_, err = mgr.Client.GetSecret(ctx, types.NamespacedName{Name: "second-user-connection-string", Namespace: mdb.Namespace})
+	assert.True(t, apiErrors.IsNotFound(err), "the user with a deleted password secret must be skipped")
+}
+
 func assertConnectionStringSecretAnnotations(ctx context.Context, t *testing.T, c k8sClient.Client, mdb mdbv1.MongoDBCommunity, expectedAnnotations map[string]string) {
 	connectionStringSecret := corev1.Secret{}
 	scramUsers := mdb.GetAuthUsers()
@@ -727,15 +871,15 @@ func assertConnectionStringSecretAnnotations(ctx context.Context, t *testing.T, 
 func TestService_configuresPrometheusCustomPorts(t *testing.T) {
 	ctx := context.Background()
 	mdb := newTestReplicaSet()
-	mdb.Spec.Prometheus = &mdbv1.Prometheus{
+	mdb.Spec.Prometheus = &v1.Prometheus{
 		Username: "username",
-		PasswordSecretRef: mdbv1.SecretKeyReference{
+		PasswordSecretRef: v1.SecretKeyReference{
 			Name: "secret",
 		},
 		Port: 4321,
 	}
 
-	mongodConfig := objx.New(map[string]interface{}{})
+	mongodConfig := objx.New(map[string]any{})
 	mongodConfig.Set("net.port", 1000.)
 	mdb.Spec.AdditionalMongodConfig.Object = mongodConfig
 
@@ -769,9 +913,9 @@ func TestService_configuresPrometheusCustomPorts(t *testing.T) {
 func TestService_configuresPrometheus(t *testing.T) {
 	ctx := context.Background()
 	mdb := newTestReplicaSet()
-	mdb.Spec.Prometheus = &mdbv1.Prometheus{
+	mdb.Spec.Prometheus = &v1.Prometheus{
 		Username: "username",
-		PasswordSecretRef: mdbv1.SecretKeyReference{
+		PasswordSecretRef: v1.SecretKeyReference{
 			Name: "secret",
 		},
 	}
@@ -882,7 +1026,7 @@ func TestAutomationConfig_CustomMongodConfig(t *testing.T) {
 	ctx := context.Background()
 	mdb := newTestReplicaSet()
 
-	mongodConfig := objx.New(map[string]interface{}{})
+	mongodConfig := objx.New(map[string]any{})
 	mongodConfig.Set("net.port", float64(1000))
 	mongodConfig.Set("storage.other", "value")
 	mongodConfig.Set("arbitrary.config.path", "value")
@@ -988,7 +1132,7 @@ func TestReplicaSet_IsScaledDown_OneMember_AtATime_WhenItAlreadyExists(t *testin
 	err = mgr.GetClient().Get(ctx, mdb.NamespacedName(), &mdb)
 	assert.NoError(t, err)
 
-	assert.Equal(t, true, res.Requeue)
+	assert.True(t, res.RequeueAfter > 0)
 	assert.Equal(t, 4, mdb.Status.CurrentMongoDBMembers)
 
 	makeStatefulSetReady(ctx, t, mgr.GetClient(), mdb)
@@ -999,7 +1143,6 @@ func TestReplicaSet_IsScaledDown_OneMember_AtATime_WhenItAlreadyExists(t *testin
 
 	err = mgr.GetClient().Get(ctx, mdb.NamespacedName(), &mdb)
 	assert.NoError(t, err)
-	assert.Equal(t, false, res.Requeue)
 	assert.Equal(t, 3, mdb.Status.CurrentMongoDBMembers)
 }
 
@@ -1031,7 +1174,7 @@ func TestReplicaSet_IsScaledUp_OneMember_AtATime_WhenItAlreadyExists(t *testing.
 	err = mgr.GetClient().Get(ctx, mdb.NamespacedName(), &mdb)
 
 	assert.NoError(t, err)
-	assert.Equal(t, true, res.Requeue)
+	assert.True(t, res.RequeueAfter > 0)
 	assert.Equal(t, 4, mdb.Status.CurrentMongoDBMembers)
 
 	makeStatefulSetReady(ctx, t, mgr.GetClient(), mdb)
@@ -1045,7 +1188,6 @@ func TestReplicaSet_IsScaledUp_OneMember_AtATime_WhenItAlreadyExists(t *testing.
 	err = mgr.GetClient().Get(ctx, mdb.NamespacedName(), &mdb)
 	assert.NoError(t, err)
 
-	assert.Equal(t, false, res.Requeue)
 	assert.Equal(t, 5, mdb.Status.CurrentMongoDBMembers)
 }
 
@@ -1413,7 +1555,6 @@ func generatePasswordsForAllUsers(ctx context.Context, mdb mdbv1.MongoDBCommunit
 
 func assertReconciliationSuccessful(t *testing.T, result reconcile.Result, err error) {
 	assert.NoError(t, err)
-	assert.Equal(t, false, result.Requeue)
 	assert.Equal(t, time.Duration(0), result.RequeueAfter)
 }
 

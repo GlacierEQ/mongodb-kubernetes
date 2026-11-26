@@ -1,18 +1,21 @@
 #!/usr/bin/env python3
 
 import os
-from pathlib import Path
-from typing import Dict, Optional
+import time
+from typing import List, Optional, Set
 
+import boto3
+from botocore.exceptions import ClientError
 from kubernetes import client
 from kubetester import get_pod_when_ready
-from kubetester.helm import helm_install_from_chart
+from kubetester.create_or_replace_from_yaml import create_or_replace_from_yaml as apply_yaml
+from kubetester.kubetester import fixture as _fixture
 from kubetester.opsmanager import MongoDBOpsManager
 from pytest import fixture
+from tests import test_logger
 from tests.conftest import is_multi_cluster
 
-MINIO_OPERATOR = "minio-operator"
-MINIO_TENANT = "minio-tenant"
+logger = test_logger.get_test_logger(__name__)
 
 
 def pytest_runtest_setup(item):
@@ -59,91 +62,74 @@ def admin_key_resource_version(ops_manager: MongoDBOpsManager) -> str:
     return secret.metadata.resource_version
 
 
-def mino_operator_install(
+def _ensure_s3_buckets(
+    endpoint: str,
+    bucket_names: List[str],
+    access_key: str = "rustfsadmin",
+    secret_key: str = "rustfsadmin123",
+    timeout: int = 120,
+    interval: int = 5,
+    issuer_ca_filepath: Optional[str] = None,
+) -> None:
+    """Ensure the S3 buckets exist via the S3 API (create each; already-exists is treated as success). Uses the test CA when the endpoint has custom TLS."""
+    s3 = boto3.client(
+        "s3",
+        endpoint_url=f"https://{endpoint}",
+        aws_access_key_id=access_key,
+        aws_secret_access_key=secret_key,
+        verify=issuer_ca_filepath,
+    )
+    target: Set[str] = set(bucket_names)
+    ready: Set[str] = set()
+    deadline = time.time() + timeout
+
+    while time.time() < deadline:
+        for bucket in bucket_names:
+            if bucket in ready:
+                continue
+            try:
+                s3.create_bucket(Bucket=bucket)
+                ready.add(bucket)
+            except ClientError as ce:
+                # boto3 ClientError.response: ResponseMetadata.HTTPStatusCode, Error.Code
+                # https://boto3.amazonaws.com/v1/documentation/api/latest/guide/error-handling.html
+                # S3 servers use HTTP 409 for bucket-already-exists.
+                status_code = ce.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+                message_code = ce.response.get("Error", {}).get("Code", "")
+                logger.debug(
+                    "S3 bucket %s create: HTTP %s, Code=%s, %s",
+                    bucket,
+                    status_code,
+                    message_code,
+                    ce,
+                )
+                if status_code == 409:
+                    ready.add(bucket)
+            except Exception as e:
+                logger.debug("S3 bucket create failed for %s (will retry): %s", bucket, e)
+        if ready >= target:
+            return
+        time.sleep(interval)
+
+    raise TimeoutError(f"Could not create S3 buckets within {timeout}s: missing {target - ready}")
+
+
+RUSTFS_SERVICE_NAME = "rustfs"
+
+
+def rustfs_install(
     namespace: str,
-    operator_name: str = MINIO_OPERATOR,
-    cluster_client: Optional[client.ApiClient] = None,
-    cluster_name: Optional[str] = None,
-    helm_args: Dict[str, str] = None,
-    version="5.0.6",
-):
-    if cluster_name is not None:
-        os.environ["HELM_KUBECONTEXT"] = cluster_name
-
-    if helm_args is None:
-        helm_args = {}
-    helm_args.update(
-        {
-            "namespace": namespace,
-            "fullnameOverride": operator_name,
-            "nameOverride": operator_name,
-        }
+    issuer_ca_filepath: Optional[str] = None,
+    timeout: int = 120,
+) -> None:
+    apply_yaml(client.ApiClient(), _fixture("rustfs.yaml"), namespace=namespace)
+    get_pod_when_ready(namespace, f"app={RUSTFS_SERVICE_NAME}")
+    _ensure_s3_buckets(
+        endpoint=f"{RUSTFS_SERVICE_NAME}.{namespace}.svc.cluster.local",
+        bucket_names=["s3-store-bucket", "oplog-s3-bucket"],
+        issuer_ca_filepath=issuer_ca_filepath,
+        timeout=timeout,
     )
-
-    # check if the pod exists, if not do a helm upgrade
-    operator_pod = client.CoreV1Api(api_client=cluster_client).list_namespaced_pod(
-        namespace, label_selector=f"app.kubernetes.io/instance={operator_name}"
-    )
-    # check if the console exists, if not do a helm upgrade
-    console_pod = client.CoreV1Api(api_client=cluster_client).list_namespaced_pod(
-        namespace, label_selector=f"app.kubernetes.io/instance=minio-operator-console"
-    )
-    if not operator_pod.items or not console_pod:
-        print(f"Performing helm upgrade of minio-operator")
-
-        helm_install_from_chart(
-            release=operator_name,
-            namespace=namespace,
-            helm_args=helm_args,
-            version=version,
-            custom_repo=("minio", "https://operator.min.io/"),
-            chart=f"minio/operator",
-        )
-    else:
-        print(f"Minio operator already installed, skipping helm installation!")
-
-    get_pod_when_ready(
-        namespace,
-        f"app.kubernetes.io/instance={operator_name}",
-        api_client=cluster_client,
-    )
-    get_pod_when_ready(
-        namespace,
-        f"app.kubernetes.io/instance=minio-operator-console",
-        api_client=cluster_client,
-    )
-
-
-def mino_tenant_install(
-    namespace: str,
-    tenant_name: str = MINIO_TENANT,
-    cluster_client: Optional[client.ApiClient] = None,
-    cluster_name: Optional[str] = None,
-    helm_args: Dict[str, str] = None,
-    version="5.0.6",
-):
-    if cluster_name is not None:
-        os.environ["HELM_KUBECONTEXT"] = cluster_name
-
-    # check if the minio pod exists, if not do a helm upgrade
-    pods = client.CoreV1Api(api_client=cluster_client).list_namespaced_pod(namespace, label_selector=f"app=minio")
-    if not pods.items:
-        print(f"Performing helm upgrade of minio-tenant")
-
-        path = f"{Path(__file__).parent}/fixtures/minio/values-tenant.yaml"
-        helm_install_from_chart(
-            release=tenant_name,
-            namespace=namespace,
-            helm_args=helm_args,
-            version=version,
-            custom_repo=("minio", "https://operator.min.io/"),
-            chart=f"minio/tenant",
-            override_path=path,
-        )
-    else:
-        print(f"Minio tenant already installed, skipping helm installation!")
-
-    get_pod_when_ready(namespace, f"app=minio", api_client=cluster_client)
 
 
 def get_appdb_member_cluster_names():

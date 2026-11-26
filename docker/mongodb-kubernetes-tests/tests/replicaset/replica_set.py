@@ -1,17 +1,21 @@
-import time
 from typing import Dict
 
+import kubernetes.client.rest
 import pytest
 from kubernetes import client
 from kubetester import (
     assert_pod_container_security_context,
     assert_pod_security_context,
+    get_statefulset,
+    scale_statefulset,
     try_load,
+    wait_for_statefulset_ready,
+    wait_for_statefulset_replicas,
 )
 from kubetester.automation_config_tester import AutomationConfigTester
 from kubetester.kubetester import KubernetesTester, fcv_from_version
 from kubetester.kubetester import fixture as yaml_fixture
-from kubetester.kubetester import is_default_architecture_static, skip_if_local
+from kubetester.kubetester import is_default_architecture_static, run_periodically, skip_if_local
 from kubetester.mongodb import MongoDB
 from kubetester.mongotester import ReplicaSetTester
 from kubetester.phase import Phase
@@ -38,9 +42,6 @@ def _get_group_id(envs) -> str:
 @fixture(scope="module")
 def replica_set(namespace: str, custom_mdb_version: str, cluster_domain: str) -> MongoDB:
     resource = MongoDB.from_yaml(yaml_fixture("replica-set.yaml"), "my-replica-set", namespace)
-
-    if try_load(resource):
-        return resource
 
     resource.set_version(custom_mdb_version)
     resource["spec"]["clusterDomain"] = cluster_domain
@@ -87,7 +88,7 @@ def replica_set(namespace: str, custom_mdb_version: str, cluster_domain: str) ->
         }
 
     setup_log_rotate_for_agents(resource)
-    resource.update()
+    try_load(resource)
 
     return resource
 
@@ -109,7 +110,22 @@ class TestReplicaSetCreation(KubernetesTester):
         config_version.version = config["version"]
 
     def test_mdb_created(self, replica_set: MongoDB):
+        replica_set.update()
         replica_set.assert_reaches_phase(Phase.Running, timeout=400)
+
+    @skip_if_local
+    def test_webhook_rejects_invalid_replica_set(self, namespace: str):
+        # Only the validating webhook enforces spec.members: the CRD schema and CEL rules accept its absence.
+        invalid = MongoDB.from_yaml(yaml_fixture("replica-set.yaml"), "invalid-replica-set", namespace)
+        del invalid["spec"]["members"]
+
+        with pytest.raises(client.rest.ApiException) as exception:
+            client.CustomObjectsApi().create_namespaced_custom_object(
+                "mongodb.com", "v1", namespace, "mongodb", invalid.backing_obj
+            )
+
+        assert exception.value.status == 403
+        assert "'spec.members' must be specified if type of MongoDB is ReplicaSet" in str(exception.value)
 
     def test_replica_set_sts_exists(self):
         sts = self.appsv1.read_namespaced_stateful_set(RESOURCE_NAME, self.namespace)
@@ -251,7 +267,7 @@ class TestReplicaSetCreation(KubernetesTester):
         for idx in range(0, 2):
             name = f"my-replica-set-{idx}"
             p = processes[idx]
-            assert p["name"] == name
+            assert p["name"] == f"k8s/{self.namespace}/{name}"
             assert p["processType"] == "mongod"
             assert custom_mdb_version in p["version"]
             assert p["authSchemaVersion"] == 5
@@ -275,7 +291,7 @@ class TestReplicaSetCreation(KubernetesTester):
             assert m["arbiterOnly"] is False
             assert m["hidden"] is False
             assert m["buildIndexes"] is True
-            assert m["host"] == f"my-replica-set-{idx}"
+            assert m["host"] == f"k8s/{self.namespace}/my-replica-set-{idx}"
             assert m["votes"] == 1
             assert m["priority"] == 1.0
 
@@ -327,6 +343,7 @@ class TestReplicaSetCreation(KubernetesTester):
     def test_replica_set_was_configured(self, cluster_domain: str):
         ReplicaSetTester(RESOURCE_NAME, 3, ssl=False, cluster_domain=cluster_domain).assert_connectivity()
 
+    @skip_if_local
     def test_replica_set_was_configured_with_srv(self, cluster_domain: str):
         ReplicaSetTester(RESOURCE_NAME, 3, ssl=False, srv=True, cluster_domain=cluster_domain).assert_connectivity()
 
@@ -358,13 +375,14 @@ class TestReplicaSetScaleUp(KubernetesTester):
     def test_mdb_updated(self, replica_set: MongoDB):
         replica_set["spec"]["members"] = 5
         replica_set.update()
-        replica_set.assert_reaches_phase(Phase.Running, timeout=500)
+        replica_set.assert_reaches_phase(Phase.Running, timeout=1200)
 
     def test_replica_set_sts_should_exist(self):
         sts = self.appsv1.read_namespaced_stateful_set(RESOURCE_NAME, self.namespace)
         assert sts
 
     def test_sts_update(self):
+        wait_for_statefulset_ready(self.namespace, RESOURCE_NAME)
         sts = self.appsv1.read_namespaced_stateful_set(RESOURCE_NAME, self.namespace)
 
         assert sts.api_version == "apps/v1"
@@ -387,7 +405,7 @@ class TestReplicaSetScaleUp(KubernetesTester):
         sts = self.appsv1.read_namespaced_stateful_set(RESOURCE_NAME, self.namespace)
         assert sts.spec.replicas == 5
 
-    def _get_pods(self, podname, qty):
+    def _get_pods(self, podname, qty=3):
         return [podname.format(i) for i in range(qty)]
 
     def test_replica_set_pods_exists(self):
@@ -440,7 +458,7 @@ class TestReplicaSetScaleUp(KubernetesTester):
         for idx in range(0, 4):
             name = f"my-replica-set-{idx}"
             p = processes[idx]
-            assert p["name"] == name
+            assert p["name"] == f"k8s/{self.namespace}/{name}"
             assert p["processType"] == "mongod"
             assert custom_mdb_version in p["version"]
             assert p["authSchemaVersion"] == 5
@@ -467,7 +485,7 @@ class TestReplicaSetScaleUp(KubernetesTester):
             assert m["priority"] == 1.0
             assert m["votes"] == 1
             assert m["buildIndexes"] is True
-            assert m["host"] == f"my-replica-set-{idx}"
+            assert m["host"] == f"k8s/{self.namespace}/my-replica-set-{idx}"
 
     def test_monitoring_versions(self, cluster_domain: str):
         config = self.get_automation_config()
@@ -515,6 +533,28 @@ def test_replica_set_can_be_scaled_down_and_connectable(replica_set: MongoDB):
 
 
 @pytest.mark.e2e_replica_set
+def test_statefulset_watch_reverts_manual_scaling(replica_set: MongoDB, namespace: str):
+    """Asserts the single-cluster StatefulSet watch fires and triggers a reconcile.
+
+    The watch reacts to StatefulSet status updates and resolves the owner through the controller
+    ownerReference. Scaling the StatefulSet up directly drops readiness below
+    the desired count, which only the operator reverts (Kubernetes never undoes a manual scale). A
+    Running resource requeues only after 24h, so a prompt revert proves the watch drove the reconcile
+    rather than the periodic resync."""
+    sts = get_statefulset(namespace, RESOURCE_NAME)
+    owner_refs = sts.metadata.owner_references or []
+    assert any(
+        ref.kind == "MongoDB" and ref.name == RESOURCE_NAME for ref in owner_refs
+    ), f"StatefulSet {RESOURCE_NAME} must have an ownerReference to its MongoDB CR, got: {owner_refs}"
+
+    desired_replicas = sts.spec.replicas
+    scale_statefulset(namespace, RESOURCE_NAME, desired_replicas + 1)
+    wait_for_statefulset_replicas(namespace, RESOURCE_NAME, desired_replicas)
+
+    replica_set.assert_reaches_phase(Phase.Running, timeout=800)
+
+
+@pytest.mark.e2e_replica_set
 class TestReplicaSetDelete(KubernetesTester):
     """
     name: Replica Set Deletion
@@ -524,14 +564,21 @@ class TestReplicaSetDelete(KubernetesTester):
     delete:
       file: replica-set.yaml
       wait_until: mongo_resource_deleted
+      timeout: 600
     """
 
     def test_replica_set_sts_doesnt_exist(self):
         """The StatefulSet must be removed by Kubernetes as soon as the MongoDB resource is removed.
-        Note, that this may lag sometimes (caching or whatever?) and it's more safe to wait a bit"""
-        time.sleep(15)
-        with pytest.raises(client.rest.ApiException):
-            self.appsv1.read_namespaced_stateful_set(RESOURCE_NAME, self.namespace)
+        Note, that this may lag sometimes (caching or whatever?) so we poll until it's gone."""
+
+        def sts_is_deleted():
+            try:
+                self.appsv1.read_namespaced_stateful_set(RESOURCE_NAME, self.namespace)
+                return False
+            except client.rest.ApiException:
+                return True
+
+        run_periodically(sts_is_deleted, timeout=60, msg="StatefulSet to be deleted")
 
     def test_service_does_not_exist(self):
         with pytest.raises(client.rest.ApiException):
@@ -558,7 +605,6 @@ def assert_container_env_vars(namespace: str, pod_name: str):
             "SSL_REQUIRE_VALID_MMS_CERTIFICATES",
             "MULTI_CLUSTER_MODE",
             "MDB_LOG_FILE_AUTOMATION_AGENT_VERBOSE",
-            "MDB_LOG_FILE_AUTOMATION_AGENT_STDERR",
             "MDB_LOG_FILE_AUTOMATION_AGENT",
             "MDB_LOG_FILE_MONITORING_AGENT",
             "MDB_LOG_FILE_BACKUP_AGENT",

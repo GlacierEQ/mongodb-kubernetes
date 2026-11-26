@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path"
+	"slices"
 	"strconv"
 	"testing"
 	"time"
@@ -20,31 +21,36 @@ import (
 	"golang.org/x/exp/constraints"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
-	"k8s.io/utils/ptr"
+	"k8s.io/client-go/util/workqueue"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-	mdbv1 "github.com/mongodb/mongodb-kubernetes/api/v1/mdb"
-	"github.com/mongodb/mongodb-kubernetes/api/v1/status"
+	v1 "github.com/mongodb/mongodb-kubernetes/api/mongodb/v1"
+	mdbv1 "github.com/mongodb/mongodb-kubernetes/api/mongodb/v1/mdb"
+	"github.com/mongodb/mongodb-kubernetes/api/mongodb/v1/status"
 	"github.com/mongodb/mongodb-kubernetes/controllers/om"
 	"github.com/mongodb/mongodb-kubernetes/controllers/operator/agents"
+	"github.com/mongodb/mongodb-kubernetes/controllers/operator/construct"
 	"github.com/mongodb/mongodb-kubernetes/controllers/operator/create"
 	"github.com/mongodb/mongodb-kubernetes/controllers/operator/mock"
-	"github.com/mongodb/mongodb-kubernetes/mongodb-community-operator/api/v1/common"
-	kubernetesClient "github.com/mongodb/mongodb-kubernetes/mongodb-community-operator/pkg/kube/client"
-	"github.com/mongodb/mongodb-kubernetes/mongodb-community-operator/pkg/kube/configmap"
+	"github.com/mongodb/mongodb-kubernetes/controllers/operator/watch"
+	"github.com/mongodb/mongodb-kubernetes/pkg/kube"
+	kubernetesClient "github.com/mongodb/mongodb-kubernetes/pkg/kube/client"
+	"github.com/mongodb/mongodb-kubernetes/pkg/kube/configmap"
 	"github.com/mongodb/mongodb-kubernetes/pkg/multicluster"
 	"github.com/mongodb/mongodb-kubernetes/pkg/test"
 	"github.com/mongodb/mongodb-kubernetes/pkg/util"
+	"github.com/mongodb/mongodb-kubernetes/pkg/util/architectures"
 )
 
 func newShardedClusterReconcilerForMultiCluster(ctx context.Context, forceEnterprise bool, sc *mdbv1.MongoDB, globalMemberClustersMap map[string]client.Client, kubeClient kubernetesClient.Client, omConnectionFactory *om.CachedOMConnectionFactory) (*ReconcileMongoDbShardedCluster, *ShardedClusterReconcileHelper, error) {
-	r := newShardedClusterReconciler(ctx, kubeClient, nil, "fake-initDatabaseNonStaticImageVersion", "fake-databaseNonStaticImageVersion", false, false, globalMemberClustersMap, omConnectionFactory.GetConnectionFunc)
-	reconcileHelper, err := NewShardedClusterReconcilerHelper(ctx, r.ReconcileCommonController, nil, "fake-initDatabaseNonStaticImageVersion", "fake-databaseNonStaticImageVersion", forceEnterprise, false, sc, globalMemberClustersMap, omConnectionFactory.GetConnectionFunc, zap.S())
+	r := newShardedClusterReconciler(ctx, kubeClient, nil, "fake-initDatabaseNonStaticImageVersion", "fake-databaseNonStaticImageVersion", false, false, false, "", architectures.NonStatic, architectures.ImageTypeUBI9, globalMemberClustersMap, omConnectionFactory.GetConnectionFunc, testBackupEnableDelay, nil)
+	reconcileHelper, err := NewShardedClusterReconcilerHelper(ctx, r.ReconcileCommonController, nil, "fake-initDatabaseNonStaticImageVersion", "fake-databaseNonStaticImageVersion", forceEnterprise, false, false, "", architectures.NonStatic, r.defaultImageType, sc, globalMemberClustersMap, omConnectionFactory.GetConnectionFunc, zap.S(), testBackupEnableDelay)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -65,12 +71,12 @@ func createMockStateConfigMap(kubeClient client.Client, namespace, scName string
 	configServerSum := sumMap(state.configServerDistribution)
 	mongosSum := sumMap(state.mongosDistribution)
 
-	sizeStatus := map[string]interface{}{
-		"status": map[string]interface{}{
+	sizeStatus := map[string]any{
+		"status": map[string]any{
 			"shardCount":        state.shardCount,
 			"configServerCount": configServerSum,
 			"mongosCount":       mongosSum,
-			"sizeStatusInClusters": map[string]interface{}{
+			"sizeStatusInClusters": map[string]any{
 				"shardMongodsInClusters":        state.shardDistribution,
 				"mongosCountInClusters":         state.mongosDistribution,
 				"configServerMongodsInClusters": state.configServerDistribution,
@@ -725,6 +731,83 @@ func TestReconcileCreateMultiClusterShardedClusterWithExternalDomain(t *testing.
 	}
 }
 
+// TestReconcileCreateMultiClusterShardedClusterWithPerTierExternalDomain pins the multi-cluster service
+// path to the same resolution the hostname path uses. Only the per-tier spec.<tier>.externalAccess is
+// set here - no clusterSpecList[i].externalAccess and no top-level spec.externalAccess. The hostname
+// functions honour the per-tier field, so members advertise <sts>-<clusterIdx>-<pod>.<domain>; before
+// reconcile{ConfigServer,Shard,Mongos}Services were taught to call
+// EffectiveExternalAccessConfiguration they saw nil, created no external LoadBalancer service and
+// created internal per-pod services instead, leaving every member advertising a name that resolves to
+// nothing with no error surfaced anywhere.
+func TestReconcileCreateMultiClusterShardedClusterWithPerTierExternalDomain(t *testing.T) {
+	memberClusters := test.NewMemberClusters(
+		test.MemberClusterDetails{
+			ClusterName:           "member-cluster-1",
+			ShardMap:              []int{2, 3},
+			NumberOfConfigServers: 2,
+			NumberOfMongoses:      2,
+		},
+		test.MemberClusterDetails{
+			ClusterName:           "member-cluster-2",
+			ShardMap:              []int{2, 3},
+			NumberOfConfigServers: 1,
+			NumberOfMongoses:      1,
+		},
+	)
+
+	ctx := context.Background()
+	sc := test.DefaultClusterBuilder().
+		WithMultiClusterSetup(memberClusters).
+		SetPerTierExternalAccessDomains(test.ExampleExternalClusterDomains).
+		Build()
+
+	// Guard the premise: nothing but the per-tier field is configured.
+	require.Nil(t, sc.Spec.ExternalAccessConfiguration)
+	for _, component := range []*mdbv1.ShardedClusterComponentSpec{sc.Spec.ConfigSrvSpec, sc.Spec.ShardSpec, sc.Spec.MongosSpec} {
+		require.NotNil(t, component.ExternalAccessConfiguration)
+		for _, clusterSpecItem := range component.ClusterSpecList {
+			require.Nil(t, clusterSpecItem.ExternalAccessConfiguration)
+		}
+	}
+
+	omConnectionFactory := om.NewDefaultCachedOMConnectionFactory()
+
+	fakeClient := mock.NewEmptyFakeClientBuilder().WithObjects(sc).WithObjects(mock.GetDefaultResources()...).Build()
+	kubeClient := kubernetesClient.NewClient(fakeClient)
+	memberClusterMap := getFakeMultiClusterMapWithConfiguredInterceptor(memberClusters.ClusterNames, omConnectionFactory, true, true)
+
+	reconciler, reconcilerHelper, err := newShardedClusterReconcilerForMultiCluster(ctx, false, sc, memberClusterMap, kubeClient, omConnectionFactory)
+	require.NoError(t, err)
+	clusterMapping := reconcilerHelper.deploymentState.ClusterMapping
+	omConnectionFactory.SetPostCreateHook(func(connection om.Connection) {
+		allHostnames, _ := generateAllHosts(sc, memberClusters.MongosDistribution, clusterMapping, memberClusters.ConfigServerDistribution, memberClusters.ShardDistribution, test.ClusterLocalDomains, test.ExampleExternalClusterDomains)
+		connection.(*om.MockedOmConnection).AddHosts(allHostnames)
+	})
+
+	checkReconcileSuccessful(ctx, t, reconciler, sc, kubeClient)
+
+	for clusterIdx, clusterSpecItem := range sc.Spec.ShardSpec.ClusterSpecList {
+		memberClusterChecks := newClusterChecks(t, clusterSpecItem.ClusterName, clusterIdx, sc.Namespace, memberClusterMap[clusterSpecItem.ClusterName])
+
+		configSrvStsName := fmt.Sprintf("%s-config-%d", sc.Name, clusterIdx)
+		configMembers := memberClusters.ConfigServerDistribution[clusterSpecItem.ClusterName]
+		memberClusterChecks.checkExternalServices(ctx, configSrvStsName, configMembers)
+		memberClusterChecks.checkPerPodServicesDontExist(ctx, configSrvStsName, configMembers)
+
+		mongosStsName := fmt.Sprintf("%s-mongos-%d", sc.Name, clusterIdx)
+		mongosMembers := memberClusters.MongosDistribution[clusterSpecItem.ClusterName]
+		memberClusterChecks.checkExternalServices(ctx, mongosStsName, mongosMembers)
+		memberClusterChecks.checkPerPodServicesDontExist(ctx, mongosStsName, mongosMembers)
+
+		for shardIdx := 0; shardIdx < memberClusters.ShardCount(); shardIdx++ {
+			shardStsName := fmt.Sprintf("%s-%d-%d", sc.Name, shardIdx, clusterIdx)
+			shardMembers := memberClusters.ShardDistribution[shardIdx][clusterSpecItem.ClusterName]
+			memberClusterChecks.checkExternalServices(ctx, shardStsName, shardMembers)
+			memberClusterChecks.checkPerPodServicesDontExist(ctx, shardStsName, shardMembers)
+		}
+	}
+}
+
 // TestReconcileCreateMultiClusterShardedClusterWithExternalAccessAndOnlyTopLevelExternalDomain checks if all components
 // have been exposed.
 func TestReconcileCreateMultiClusterShardedClusterWithExternalAccessAndOnlyTopLevelExternalDomain(t *testing.T) {
@@ -929,6 +1012,142 @@ func TestReconcileCreateMultiClusterShardedCluster(t *testing.T) {
 	}
 }
 
+func TestMultiClusterShardedShardRemovalCleansUpOpsManagerAndClearsRecord(t *testing.T) {
+	memberClusters := test.NewMemberClusters(
+		test.MemberClusterDetails{
+			ClusterName:           "member-cluster-1",
+			ShardMap:              []int{2, 3},
+			NumberOfConfigServers: 2,
+			NumberOfMongoses:      2,
+		},
+		test.MemberClusterDetails{
+			ClusterName:           "member-cluster-2",
+			ShardMap:              []int{2, 3},
+			NumberOfConfigServers: 1,
+			NumberOfMongoses:      1,
+		},
+	)
+
+	ctx := context.Background()
+	sc := test.DefaultClusterBuilder().
+		WithMultiClusterSetup(memberClusters).
+		Build()
+
+	omConnectionFactory := om.NewDefaultCachedOMConnectionFactory()
+	fakeClient := mock.NewEmptyFakeClientBuilder().WithObjects(sc).WithObjects(mock.GetDefaultResources()...).Build()
+	kubeClient := kubernetesClient.NewClient(fakeClient)
+	memberClusterMap := getFakeMultiClusterMapWithConfiguredInterceptor(memberClusters.ClusterNames, omConnectionFactory, true, true)
+
+	reconciler, reconcilerHelper, err := newShardedClusterReconcilerForMultiCluster(ctx, false, sc, memberClusterMap, kubeClient, omConnectionFactory)
+	require.NoError(t, err)
+	clusterMapping := reconcilerHelper.deploymentState.ClusterMapping
+	omConnectionFactory.SetPostCreateHook(func(connection om.Connection) {
+		allHostnames, _ := generateAllHosts(sc, memberClusters.MongosDistribution, clusterMapping, memberClusters.ConfigServerDistribution, memberClusters.ShardDistribution, test.ClusterLocalDomains, test.NoneExternalClusterDomains)
+		connection.(*om.MockedOmConnection).AddHosts(allHostnames)
+	})
+	checkReconcileSuccessful(ctx, t, reconciler, sc, kubeClient)
+
+	removedShardRs := sc.ShardACRsName(1)
+	mockedConn := omConnectionFactory.GetConnection().(*om.MockedOmConnection)
+	require.NotNil(t, mockedConn.GetDeployment().GetReplicaSetByName(removedShardRs))
+
+	sc.Spec.ShardCount = 1
+	require.NoError(t, kubeClient.Update(ctx, sc))
+	for range 5 {
+		_, err = reconciler.Reconcile(ctx, requestFromObject(sc))
+		require.NoError(t, err)
+		require.NoError(t, kubeClient.Get(ctx, sc.ObjectKey(), sc))
+		if sc.Status.Phase == status.PhaseRunning && sc.Status.ShardCount == 1 {
+			break
+		}
+	}
+	require.Equal(t, status.PhaseRunning, sc.Status.Phase, sc.Status.Message)
+
+	assert.Nil(t, mockedConn.GetDeployment().GetReplicaSetByName(removedShardRs))
+	assert.Equal(t, 0, mockedConn.GetDeployment().GetNumberOfExcessProcesses(sc.GetShardedClusterName(), nil))
+	_, helper, err := newShardedClusterReconcilerForMultiCluster(ctx, false, sc, memberClusterMap, kubeClient, omConnectionFactory)
+	require.NoError(t, err)
+	assert.Empty(t, helper.deploymentState.ShardsInRemoval)
+}
+
+func TestMultiClusterShardedFinishesShardRemovalWhenOpsManagerClearedDraining(t *testing.T) {
+	for name, tc := range map[string]struct {
+		recordShardInRemoval bool
+		expectedPhase        status.Phase
+	}{
+		"removal recorded in state": {recordShardInRemoval: true, expectedPhase: status.PhaseRunning},
+		"removal not recorded":      {recordShardInRemoval: false, expectedPhase: status.PhasePending},
+	} {
+		t.Run(name, func(t *testing.T) {
+			memberClusters := test.NewMemberClusters(
+				test.MemberClusterDetails{
+					ClusterName:           "member-cluster-1",
+					ShardMap:              []int{2, 3},
+					NumberOfConfigServers: 2,
+					NumberOfMongoses:      2,
+				},
+				test.MemberClusterDetails{
+					ClusterName:           "member-cluster-2",
+					ShardMap:              []int{2, 3},
+					NumberOfConfigServers: 1,
+					NumberOfMongoses:      1,
+				},
+			)
+
+			ctx := context.Background()
+			sc := test.DefaultClusterBuilder().
+				WithMultiClusterSetup(memberClusters).
+				Build()
+
+			omConnectionFactory := om.NewDefaultCachedOMConnectionFactory()
+			fakeClient := mock.NewEmptyFakeClientBuilder().WithObjects(sc).WithObjects(mock.GetDefaultResources()...).Build()
+			kubeClient := kubernetesClient.NewClient(fakeClient)
+			memberClusterMap := getFakeMultiClusterMapWithConfiguredInterceptor(memberClusters.ClusterNames, omConnectionFactory, true, true)
+
+			reconciler, helper, err := newShardedClusterReconcilerForMultiCluster(ctx, false, sc, memberClusterMap, kubeClient, omConnectionFactory)
+			require.NoError(t, err)
+			clusterMapping := helper.deploymentState.ClusterMapping
+			omConnectionFactory.SetPostCreateHook(func(connection om.Connection) {
+				allHostnames, _ := generateAllHosts(sc, memberClusters.MongosDistribution, clusterMapping, memberClusters.ConfigServerDistribution, memberClusters.ShardDistribution, test.ClusterLocalDomains, test.NoneExternalClusterDomains)
+				connection.(*om.MockedOmConnection).AddHosts(allHostnames)
+			})
+			checkReconcileSuccessful(ctx, t, reconciler, sc, kubeClient)
+
+			conn := omConnectionFactory.GetConnection().(*om.MockedOmConnection)
+			removedShardRs := sc.ShardACRsName(1)
+
+			dep := conn.GetDeployment()
+			dropLastShardFromShardingSection(t, dep)
+
+			if tc.recordShardInRemoval {
+				state, err := helper.stateStore.ReadState(ctx)
+				require.NoError(t, err)
+				state.ShardsInRemoval = []string{removedShardRs}
+				require.NoError(t, helper.stateStore.WriteState(ctx, state, zap.S()))
+			}
+
+			sc.Spec.ShardCount = 1
+			require.NoError(t, kubeClient.Update(ctx, sc))
+			for range 5 {
+				_, err = reconciler.Reconcile(ctx, requestFromObject(sc))
+				require.NoError(t, err)
+				require.NoError(t, kubeClient.Get(ctx, sc.ObjectKey(), sc))
+				if sc.Status.Phase == status.PhaseRunning {
+					break
+				}
+			}
+
+			assert.Equal(t, tc.expectedPhase, sc.Status.Phase, sc.Status.Message)
+			if tc.recordShardInRemoval {
+				assert.Nil(t, dep.GetReplicaSetByName(removedShardRs))
+				assert.Equal(t, 0, dep.GetNumberOfExcessProcesses(sc.GetShardedClusterName(), nil))
+			} else {
+				assert.NotNil(t, dep.GetReplicaSetByName(removedShardRs))
+			}
+		})
+	}
+}
+
 func createExpectedHostnameOverrideMap(sc *mdbv1.MongoDB, clusterMapping map[string]int, mongosDistribution map[string]int, configSrvDistribution map[string]int, shardDistribution []map[string]int, clusterDomains test.ClusterDomains, externalClusterDomains test.ClusterDomains) map[string]string {
 	expectedHostnameOverrideMap := map[string]string{}
 	allHostnames, allPodNames := generateAllHosts(sc, mongosDistribution, clusterMapping, configSrvDistribution, shardDistribution, clusterDomains, externalClusterDomains)
@@ -965,34 +1184,6 @@ func (r *MultiClusterShardedClusterConfigList) GetNames() []string {
 	}
 
 	return clusterNames
-}
-
-func (r *MultiClusterShardedClusterConfigList) GenerateAllHosts(sc *mdbv1.MongoDB, clusterMapping map[string]int) ([]string, []string) {
-	var allHosts []string
-	var allPodNames []string
-	for _, clusterSpec := range *r {
-		memberClusterName := clusterSpec.Name
-		clusterIdx := clusterMapping[memberClusterName]
-
-		for podIdx := range clusterSpec.MongosMembers {
-			allHosts = append(allHosts, getMultiClusterFQDN(sc.MongosRsName(), sc.Namespace, clusterIdx, podIdx, "cluster.local", ""))
-			allPodNames = append(allPodNames, getPodName(sc.MongosRsName(), clusterIdx, podIdx))
-		}
-
-		for podIdx := range clusterSpec.ConfigSrvMembers {
-			allHosts = append(allHosts, getMultiClusterFQDN(sc.ConfigRsName(), sc.Namespace, clusterIdx, podIdx, "cluster.local", ""))
-			allPodNames = append(allPodNames, getPodName(sc.ConfigRsName(), clusterIdx, podIdx))
-		}
-
-		for shardIdx := 0; shardIdx < len(clusterSpec.ShardsMembersArray); shardIdx++ {
-			for podIdx := 0; podIdx < clusterSpec.ShardsMembersArray[shardIdx]; podIdx++ {
-				allHosts = append(allHosts, getMultiClusterFQDN(sc.ShardRsName(shardIdx), sc.Namespace, clusterIdx, podIdx, "cluster.local", ""))
-				allPodNames = append(allPodNames, getPodName(sc.ShardRsName(shardIdx), clusterIdx, podIdx))
-			}
-		}
-	}
-
-	return allHosts, allPodNames
 }
 
 func TestReconcileMultiClusterShardedClusterCertsAndSecretsReplication(t *testing.T) {
@@ -1114,11 +1305,68 @@ func TestReconcileMultiClusterShardedClusterCertsAndSecretsReplication(t *testin
 			memberClusterChecks.checkMemberCertSecret(ctx, certificatesSecretsPrefix, sc.Name, shardIdx, shardMembers > 0)
 		}
 	}
+
+	snapshotHashes := func() map[string]map[string]string {
+		hashes := make(map[string]map[string]string)
+		for name, memberClient := range memberClusterMap {
+			sets := &appsv1.StatefulSetList{}
+			require.NoError(t, memberClient.List(ctx, sets))
+			hashes[name] = make(map[string]string)
+			for _, sts := range sets.Items {
+				hash := sts.Spec.Template.Annotations[construct.AgentSettingsHash]
+				require.NotEmpty(t, hash)
+				hashes[name][sts.Name] = hash
+			}
+		}
+		return hashes
+	}
+	before := snapshotHashes()
+	memberClient := memberClusterMap[memberClusterNames[0]]
+	oldKey := &corev1.Secret{}
+	keyName := kube.ObjectKey(sc.Namespace, mdbv1.AgentAPIKeySecretName(om.TestGroupID))
+	require.NoError(t, memberClient.Get(ctx, keyName, oldKey))
+	newKey := oldKey.DeepCopy()
+	newKey.Data[util.OmAgentApiKey] = []byte("member-only-key")
+	require.NoError(t, memberClient.Update(ctx, newKey))
+
+	queue := workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[reconcile.Request]())
+	defer queue.ShutDown()
+	keyHandler := watch.ResourcesHandler{ResourceType: watch.Secret, ResourceWatcher: reconciler.resourceWatcher}
+	metadataOnly := oldKey.DeepCopy()
+	metadataOnly.ResourceVersion = "metadata-only"
+	keyHandler.Update(ctx, event.UpdateEvent{ObjectOld: oldKey, ObjectNew: metadataOnly}, queue)
+	assert.Zero(t, queue.Len())
+	keyHandler.Update(ctx, event.UpdateEvent{ObjectOld: oldKey, ObjectNew: newKey}, queue)
+	require.Equal(t, 1, queue.Len())
+	request, _ := queue.Get()
+	assert.Equal(t, sc.ObjectKey(), request.NamespacedName)
+	queue.Done(request)
+	checkReconcileSuccessful(ctx, t, reconciler, sc, kubeClient)
+	after := snapshotHashes()
+	for name, oldHashes := range before {
+		if name == memberClusterNames[0] {
+			require.NotEmpty(t, oldHashes)
+			for stsName, hash := range oldHashes {
+				assert.NotEqual(t, hash, after[name][stsName], stsName)
+			}
+		} else {
+			assert.Equal(t, oldHashes, after[name])
+		}
+	}
+
+	centralKey := &corev1.Secret{}
+	require.NoError(t, kubeClient.Get(ctx, keyName, centralKey))
+	centralKey.Data[util.OmAgentApiKey] = []byte("central-only-key")
+	require.NoError(t, kubeClient.Update(ctx, centralKey))
+	checkReconcileSuccessful(ctx, t, reconciler, sc, kubeClient)
+	assert.Equal(t, after, snapshotHashes(), "central rotation must not overwrite existing member keys")
+	require.NoError(t, memberClient.Get(ctx, keyName, newKey))
+	assert.Equal(t, "member-only-key", string(newKey.Data[util.OmAgentApiKey]))
 }
 
 func createSecretsForShards(resourceName string, shardCount int, certificatesSecretsPrefix string) []client.Object {
 	var shardSecrets []client.Object
-	for i := 0; i < shardCount; i++ {
+	for i := range shardCount {
 		shardData := make(map[string][]byte)
 		shardData["tls.crt"], shardData["tls.key"] = createMockCertAndKeyBytes()
 
@@ -1274,9 +1522,9 @@ func TestReconcileForComplexMultiClusterYaml(t *testing.T) {
 	require.NoError(t, err)
 	normalizedExpectedReplicaSets, err := normalizeObjectToInterfaceMap(expectedReplicaSets)
 	require.NoError(t, err)
-	automationConfig, err := omConnectionFactory.GetConnection().ReadAutomationConfig()
+	automationConfig, err := omConnectionFactory.GetConnection().ReadAutomationConfig(ctx)
 	require.NoError(t, err)
-	normalizedActualReplicaSets, err := normalizeObjectToInterfaceMap(map[string]any{"replicaSets": automationConfig.Deployment.ReplicaSets()})
+	normalizedActualReplicaSets, err := normalizeObjectToInterfaceMap(map[string]any{"replicaSets": automationConfig.Deployment.GetReplicaSets()})
 	require.NoError(t, err)
 	if !assert.Equal(t, normalizedExpectedReplicaSets, normalizedActualReplicaSets) {
 		visualDiff, err := getVisualJsonDiff(normalizedExpectedReplicaSets, normalizedActualReplicaSets)
@@ -1328,7 +1576,7 @@ func generateAllHosts(sc *mdbv1.MongoDB, mongosDistribution map[string]int, clus
 	allPodNames = append(allPodNames, podNames...)
 
 	for shardIdx := 0; shardIdx < sc.Spec.ShardCount; shardIdx++ {
-		podNames, hosts = generateHostsWithDistribution(sc.ShardRsName(shardIdx), sc.Namespace, shardDistribution[shardIdx], clusterMapping, clusterDomain.ShardsExternalDomain, externalClusterDomain.ShardsExternalDomain)
+		podNames, hosts = generateHostsWithDistribution(sc.ShardName(shardIdx), sc.Namespace, shardDistribution[shardIdx], clusterMapping, clusterDomain.ShardsExternalDomain, externalClusterDomain.ShardsExternalDomain)
 		allHosts = append(allHosts, hosts...)
 		allPodNames = append(allPodNames, podNames...)
 	}
@@ -1348,7 +1596,7 @@ func TestMigrateToNewDeploymentState(t *testing.T) {
 		Build()
 
 	kubeClient, omConnectionFactory := mock.NewDefaultFakeClient(sc)
-	memberClusterMap := getFakeMultiClusterMapWithClusters([]string{multicluster.LegacyCentralClusterName}, omConnectionFactory)
+	memberClusterMap := map[string]client.Client{multicluster.LegacyCentralClusterName: kubeClient}
 
 	reconciler, _, err := newShardedClusterReconcilerForMultiCluster(ctx, false, sc, memberClusterMap, kubeClient, omConnectionFactory)
 	require.NoError(t, err)
@@ -1362,7 +1610,7 @@ func TestMigrateToNewDeploymentState(t *testing.T) {
 	err = kubeClient.Get(ctx, types.NamespacedName{Name: configMapName, Namespace: sc.Namespace}, stateConfigMap)
 	require.NoError(t, err)
 
-	expectedDeploymentState := generateExpectedDeploymentState(t, sc)
+	expectedDeploymentState := generateExpectedDeploymentState(ctx, t, sc, reconciler.ReconcileCommonController)
 	require.Contains(t, stateConfigMap.Data, stateKey)
 	require.JSONEq(t, expectedDeploymentState, stateConfigMap.Data[stateKey])
 
@@ -1379,7 +1627,7 @@ func TestMigrateToNewDeploymentState(t *testing.T) {
 	require.Contains(t, updatedSc.Annotations, util.LastAchievedSpec)
 	actualLastAchievedSpec := updatedSc.Annotations[util.LastAchievedSpec]
 
-	var configMapData, actualLastAchievedSpecData map[string]interface{}
+	var configMapData, actualLastAchievedSpecData map[string]any
 	// Deserialize the JSON data from the  annotation
 	err = json.Unmarshal([]byte(actualLastAchievedSpec), &actualLastAchievedSpecData)
 	require.NoError(t, err)
@@ -1387,7 +1635,7 @@ func TestMigrateToNewDeploymentState(t *testing.T) {
 	// Extract lastAchievedSpec from the state Config Map
 	err = json.Unmarshal([]byte(stateConfigMap.Data[stateKey]), &configMapData)
 	require.NoError(t, err)
-	expectedLastAchievedSpec, ok := configMapData["lastAchievedSpec"].(map[string]interface{})
+	expectedLastAchievedSpec, ok := configMapData["lastAchievedSpec"].(map[string]any)
 	require.True(t, ok, "Expected lastAchievedSpec field is missing or invalid")
 
 	require.Equal(t, expectedLastAchievedSpec, actualLastAchievedSpecData)
@@ -1407,7 +1655,7 @@ func testDesiredConfigurationFromYAML[T *mdbv1.ShardedClusterComponentSpec | map
 	_, reconcilerHelper, err := newShardedClusterReconcilerForMultiCluster(ctx, false, sc, memberClusterMap, kubeClient, omConnectionFactory)
 	require.NoError(t, err)
 
-	var actual interface{}
+	var actual any
 	// no reconcile here, we just test prepareDesiredConfiguration
 	switch shardedComponentType {
 	case "shard":
@@ -1477,6 +1725,51 @@ func TestMongosExpectedConfigFromSingleClusterYaml(t *testing.T) {
 	testDesiredConfigurationFromYAML[*mdbv1.ShardedClusterComponentSpec](t, "testdata/mdb-sharded-single-cluster-configsrv-mongos.yaml", "testdata/mdb-sharded-single-cluster-configsrv-mongos-expected-config.yaml", "mongos")
 }
 
+// TestMultiClusterShardedStatefulSetStatus is the multi-cluster counterpart of TestShardedClusterStatefulSetStatus: the
+// StatefulSets of all member clusters of a component are reported together, and their names carry the cluster index.
+func TestMultiClusterShardedStatefulSetStatus(t *testing.T) {
+	ctx := context.Background()
+	cluster1, cluster2, cluster3 := "member-cluster-1", "member-cluster-2", "member-cluster-3"
+	clusterNames := []string{cluster1, cluster2, cluster3}
+	shardCount := 2
+	shardDistribution := map[string]int{cluster1: 1, cluster2: 1, cluster3: 1}
+	configServerDistribution := map[string]int{cluster2: 1, cluster3: 1}
+	mongosDistribution := map[string]int{cluster1: 1, cluster2: 1}
+	sc := test.DefaultClusterBuilder().
+		SetTopology(mdbv1.ClusterTopologyMultiCluster).
+		SetShardCountSpec(shardCount).
+		SetMongodsPerShardCountSpec(0).
+		SetConfigServerCountSpec(0).
+		SetMongosCountSpec(0).
+		SetShardClusterSpec(test.CreateClusterSpecList(clusterNames, shardDistribution)).
+		SetConfigSrvClusterSpec(test.CreateClusterSpecList(clusterNames, configServerDistribution)).
+		SetMongosClusterSpec(test.CreateClusterSpecList(clusterNames, mongosDistribution)).
+		Build()
+
+	omConnectionFactory := om.NewDefaultCachedOMConnectionFactory()
+	ready := map[string]bool{}
+	kubeClient := newStatefulSetReadinessClient(omConnectionFactory, ready, append(mock.GetDefaultResources(), sc)...)
+	memberClusterMap := map[string]client.Client{}
+	for _, clusterName := range clusterNames {
+		memberClusterMap[clusterName] = newStatefulSetReadinessClient(omConnectionFactory, ready)
+	}
+	reconciler, reconcilerHelper, err := newShardedClusterReconcilerForMultiCluster(ctx, false, sc, memberClusterMap, kubeClient, omConnectionFactory)
+	require.NoError(t, err)
+	clusterMapping := reconcilerHelper.deploymentState.ClusterMapping
+	omConnectionFactory.SetPostCreateHook(func(connection om.Connection) {
+		allHostnames, _ := generateAllHosts(sc, mongosDistribution, clusterMapping, configServerDistribution, slices.Repeat([]map[string]int{shardDistribution}, shardCount), test.ClusterLocalDomains, test.NoneExternalClusterDomains)
+		connection.(*om.MockedOmConnection).AddHosts(allHostnames)
+	})
+
+	steps := [][]status.ResourceNotReady{
+		{statefulSetNotReady(sc.Name+"-config-1", 1), statefulSetNotReady(sc.Name+"-config-2", 1)},
+		{statefulSetNotReady(sc.Name+"-0-0", 1), statefulSetNotReady(sc.Name+"-0-1", 1), statefulSetNotReady(sc.Name+"-0-2", 1)},
+		{statefulSetNotReady(sc.Name+"-1-0", 1), statefulSetNotReady(sc.Name+"-1-1", 1), statefulSetNotReady(sc.Name+"-1-2", 1)},
+		{statefulSetNotReady(sc.Name+"-mongos-0", 1), statefulSetNotReady(sc.Name+"-mongos-1", 1)},
+	}
+	checkStatefulSetStatusInSteps(ctx, t, reconciler, sc, kubeClient, ready, steps)
+}
+
 func TestMultiClusterShardedSetRace(t *testing.T) {
 	cluster1 := "cluster-member-1"
 	cluster2 := "cluster-member-2"
@@ -1523,7 +1816,7 @@ func TestMultiClusterShardedSetRace(t *testing.T) {
 	globalMemberClustersMap := getFakeMultiClusterMapWithConfiguredInterceptor(memberClusterNames, omConnectionFactory, true, false)
 
 	ctx := context.Background()
-	reconciler := newShardedClusterReconciler(ctx, kubeClient, nil, "fake-initDatabaseNonStaticImageVersion", "fake-databaseNonStaticImageVersion", false, false, globalMemberClustersMap, omConnectionFactory.GetConnectionFunc)
+	reconciler := newShardedClusterReconciler(ctx, kubeClient, nil, "fake-initDatabaseNonStaticImageVersion", "fake-databaseNonStaticImageVersion", false, false, false, "", architectures.NonStatic, architectures.ImageTypeUBI9, globalMemberClustersMap, omConnectionFactory.GetConnectionFunc, testBackupEnableDelay, nil)
 
 	allHostnames := generateHostsForCluster(ctx, reconciler, false, sc, mongosDistribution, configSrvDistribution, shardDistribution)
 	allHostnames1 := generateHostsForCluster(ctx, reconciler, false, sc1, mongosDistribution, configSrvDistribution, shardDistribution)
@@ -2145,7 +2438,7 @@ func computeShardOverridesFromDistribution(shardOverridesDistribution []map[stri
 		for clusterName, members := range distribution {
 			clusterSpecList = append(clusterSpecList, mdbv1.ClusterSpecItemOverride{
 				ClusterName: clusterName,
-				Members:     ptr.To(members),
+				Members:     new(members),
 			})
 		}
 
@@ -2684,7 +2977,7 @@ func reconcileUntilSuccessful(ctx context.Context, t *testing.T, reconciler reco
 }
 
 func generateHostsForCluster(ctx context.Context, reconciler *ReconcileMongoDbShardedCluster, forceEnterprise bool, sc *mdbv1.MongoDB, mongosDistribution map[string]int, configSrvDistribution map[string]int, shardDistribution []map[string]int) []string {
-	reconcileHelper, _ := NewShardedClusterReconcilerHelper(ctx, reconciler.ReconcileCommonController, nil, "fake-initDatabaseNonStaticImageVersion", "fake-databaseNonStaticImageVersion", forceEnterprise, false, sc, reconciler.memberClustersMap, reconciler.omConnectionFactory, zap.S())
+	reconcileHelper, _ := NewShardedClusterReconcilerHelper(ctx, reconciler.ReconcileCommonController, nil, "fake-initDatabaseNonStaticImageVersion", "fake-databaseNonStaticImageVersion", forceEnterprise, false, false, "", architectures.NonStatic, reconciler.defaultImageType, sc, reconciler.memberClustersMap, reconciler.omConnectionFactory, zap.S(), testBackupEnableDelay)
 	allHostnames, _ := generateAllHosts(sc, mongosDistribution, reconcileHelper.deploymentState.ClusterMapping, configSrvDistribution, shardDistribution, test.ClusterLocalDomains, test.NoneExternalClusterDomains)
 	return allHostnames
 }
@@ -2766,125 +3059,6 @@ func checkCorrectShardDistributionInStatus(t *testing.T, sc *mdbv1.MongoDB) {
 	assert.Equal(t, sumSlice(util.Transform(sc.Spec.ShardSpec.ClusterSpecList, clusterSpecItemToMembers)), sc.Status.MongodsPerShardCount)
 }
 
-func TestComputeMembersToScaleDown(t *testing.T) {
-	ctx := context.Background()
-	memberCluster1 := "cluster1"
-	memberCluster2 := "cluster2"
-	memberClusterNames := []string{memberCluster1, memberCluster2}
-
-	type testCase struct {
-		name                        string
-		shardCount                  int
-		cfgServerCurrentClusters    []multicluster.MemberCluster
-		shardsCurrentClusters       map[int][]multicluster.MemberCluster
-		targetCfgServerDistribution map[string]int
-		targetShardDistribution     map[string]int
-		expected                    map[string][]string
-	}
-
-	testCases := []testCase{
-		{
-			name:       "Case 1: Downscale config server and shard",
-			shardCount: 1,
-			cfgServerCurrentClusters: []multicluster.MemberCluster{
-				{Name: memberCluster1, Index: 0, Replicas: 5},
-				{Name: memberCluster2, Index: 1, Replicas: 0},
-			},
-			shardsCurrentClusters: map[int][]multicluster.MemberCluster{
-				0: {
-					{Name: memberCluster1, Index: 0, Replicas: 3},
-					{Name: memberCluster2, Index: 1, Replicas: 2},
-				},
-			},
-			targetCfgServerDistribution: map[string]int{
-				memberCluster1: 2,
-				memberCluster2: 1,
-			},
-			targetShardDistribution: map[string]int{
-				memberCluster1: 1,
-				memberCluster2: 2,
-			},
-			expected: map[string][]string{
-				// For the config replica set: downscale from 5 to 2 means remove members with indices 2, 3, 4
-				test.SCBuilderDefaultName + "-config": {
-					test.SCBuilderDefaultName + "-config-0-2",
-					test.SCBuilderDefaultName + "-config-0-3",
-					test.SCBuilderDefaultName + "-config-0-4",
-				},
-				// For the shard replica set (shard 0): downscale from 3 to 1, so remove two members
-				test.SCBuilderDefaultName + "-0": {
-					test.SCBuilderDefaultName + "-0-0-1",
-					test.SCBuilderDefaultName + "-0-0-2",
-				},
-			},
-		},
-		{
-			name:       "Case 2: Scale down and move replicas among clusters",
-			shardCount: 2,
-			cfgServerCurrentClusters: []multicluster.MemberCluster{
-				{Name: memberCluster1, Index: 0, Replicas: 2},
-				{Name: memberCluster2, Index: 1, Replicas: 1},
-			},
-			shardsCurrentClusters: map[int][]multicluster.MemberCluster{
-				0: {
-					{Name: memberCluster1, Index: 0, Replicas: 3},
-					{Name: memberCluster2, Index: 1, Replicas: 2},
-				},
-				1: {
-					{Name: memberCluster1, Index: 0, Replicas: 3},
-					{Name: memberCluster2, Index: 1, Replicas: 2},
-				},
-			},
-			targetCfgServerDistribution: map[string]int{
-				memberCluster1: 1,
-				memberCluster2: 2,
-			},
-			targetShardDistribution: map[string]int{
-				memberCluster1: 3,
-				memberCluster2: 0,
-			},
-			expected: map[string][]string{
-				test.SCBuilderDefaultName + "-config": {
-					test.SCBuilderDefaultName + "-config" + "-0" + "-1",
-				},
-				// For each shard replica set, we remove two members from cluster with index 1
-				test.SCBuilderDefaultName + "-0": {
-					test.SCBuilderDefaultName + "-0-1-0",
-					test.SCBuilderDefaultName + "-0-1-1",
-				},
-				test.SCBuilderDefaultName + "-1": {
-					test.SCBuilderDefaultName + "-1-1-0",
-					test.SCBuilderDefaultName + "-1-1-1",
-				},
-			},
-		},
-	}
-
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			targetSpec := test.DefaultClusterBuilder().
-				SetTopology(mdbv1.ClusterTopologyMultiCluster).
-				SetShardCountSpec(tc.shardCount).
-				SetMongodsPerShardCountSpec(0).
-				SetConfigServerCountSpec(0).
-				SetMongosCountSpec(0).
-				SetConfigSrvClusterSpec(test.CreateClusterSpecList(memberClusterNames, tc.targetCfgServerDistribution)).
-				SetShardClusterSpec(test.CreateClusterSpecList(memberClusterNames, tc.targetShardDistribution)).
-				Build()
-
-			_, omConnectionFactory := mock.NewDefaultFakeClient(targetSpec)
-			memberClusterMap := getFakeMultiClusterMapWithClusters(memberClusterNames, omConnectionFactory)
-
-			_, reconcileHelper, _, _, err := defaultShardedClusterReconciler(ctx, nil, "", "", targetSpec, memberClusterMap)
-			assert.NoError(t, err)
-
-			membersToScaleDown := reconcileHelper.computeMembersToScaleDown(tc.cfgServerCurrentClusters, tc.shardsCurrentClusters, zap.S())
-
-			assert.Equal(t, tc.expected, membersToScaleDown)
-		})
-	}
-}
-
 func TestMultiClusterShardedServiceCreation_WithExternalName(t *testing.T) {
 	memberClusterName1 := "member-cluster-1"
 	memberClusterName2 := "member-cluster-2"
@@ -2911,7 +3085,7 @@ func TestMultiClusterShardedServiceCreation_WithExternalName(t *testing.T) {
 				{
 					ClusterName: memberClusterName2,
 					ExternalAccessConfiguration: &mdbv1.ExternalAccessConfiguration{
-						ExternalDomain: ptr.To("custom.domain"),
+						ExternalDomain: new("custom.domain"),
 					},
 					Members: 1,
 				},
@@ -2920,7 +3094,7 @@ func TestMultiClusterShardedServiceCreation_WithExternalName(t *testing.T) {
 				{
 					ClusterName: memberClusterName3,
 					ExternalAccessConfiguration: &mdbv1.ExternalAccessConfiguration{
-						ExternalDomain: ptr.To("custom.config.domain"),
+						ExternalDomain: new("custom.config.domain"),
 					},
 					Members: 1,
 				},
@@ -3038,7 +3212,7 @@ func TestMultiClusterShardedServiceCreation_WithExternalName(t *testing.T) {
 					ClusterName: memberClusterName1,
 					ExternalAccessConfiguration: &mdbv1.ExternalAccessConfiguration{
 						ExternalService: mdbv1.ExternalServiceConfiguration{
-							SpecWrapper: &common.ServiceSpecWrapper{
+							SpecWrapper: &v1.ServiceSpecWrapper{
 								Spec: corev1.ServiceSpec{
 									Type: "LoadBalancer",
 									Ports: []corev1.ServicePort{
@@ -3154,7 +3328,7 @@ func TestMultiClusterShardedServiceCreation_WithExternalName(t *testing.T) {
 					ClusterName: memberClusterName1,
 					ExternalAccessConfiguration: &mdbv1.ExternalAccessConfiguration{
 						ExternalService: mdbv1.ExternalServiceConfiguration{
-							SpecWrapper: &common.ServiceSpecWrapper{
+							SpecWrapper: &v1.ServiceSpecWrapper{
 								Spec: corev1.ServiceSpec{
 									Type: "NodePort",
 									Ports: []corev1.ServicePort{
@@ -3176,7 +3350,7 @@ func TestMultiClusterShardedServiceCreation_WithExternalName(t *testing.T) {
 					ClusterName: memberClusterName2,
 					ExternalAccessConfiguration: &mdbv1.ExternalAccessConfiguration{
 						ExternalService: mdbv1.ExternalServiceConfiguration{
-							SpecWrapper: &common.ServiceSpecWrapper{
+							SpecWrapper: &v1.ServiceSpecWrapper{
 								Spec: corev1.ServiceSpec{
 									Type: "NodePort",
 									Ports: []corev1.ServicePort{
@@ -3189,7 +3363,7 @@ func TestMultiClusterShardedServiceCreation_WithExternalName(t *testing.T) {
 								},
 							},
 						},
-						ExternalDomain: ptr.To("custom.domain"),
+						ExternalDomain: new("custom.domain"),
 					},
 					Members: 1,
 				},
@@ -3199,7 +3373,7 @@ func TestMultiClusterShardedServiceCreation_WithExternalName(t *testing.T) {
 					ClusterName: memberClusterName3,
 					ExternalAccessConfiguration: &mdbv1.ExternalAccessConfiguration{
 						ExternalService: mdbv1.ExternalServiceConfiguration{
-							SpecWrapper: &common.ServiceSpecWrapper{
+							SpecWrapper: &v1.ServiceSpecWrapper{
 								Spec: corev1.ServiceSpec{
 									Type: "NodePort",
 									Ports: []corev1.ServicePort{
@@ -3212,7 +3386,7 @@ func TestMultiClusterShardedServiceCreation_WithExternalName(t *testing.T) {
 								},
 							},
 						},
-						ExternalDomain: ptr.To("custom.config.domain"),
+						ExternalDomain: new("custom.config.domain"),
 					},
 					Members: 1,
 				},
@@ -3331,7 +3505,7 @@ func TestMultiClusterShardedServiceCreation_WithExternalName(t *testing.T) {
 								create.PlaceholderClusterName:         "{clusterName}",
 								create.PlaceholderClusterIndex:        "{clusterIndex}",
 							},
-							SpecWrapper: &common.ServiceSpecWrapper{
+							SpecWrapper: &v1.ServiceSpecWrapper{
 								Spec: corev1.ServiceSpec{
 									Type: "LoadBalancer",
 									Ports: []corev1.ServicePort{
@@ -3343,7 +3517,7 @@ func TestMultiClusterShardedServiceCreation_WithExternalName(t *testing.T) {
 								},
 							},
 						},
-						ExternalDomain: ptr.To("custom.mongos.domain"),
+						ExternalDomain: new("custom.mongos.domain"),
 					},
 					Members: 2,
 				},
@@ -3366,7 +3540,7 @@ func TestMultiClusterShardedServiceCreation_WithExternalName(t *testing.T) {
 								create.PlaceholderClusterName:         "{clusterName}",
 								create.PlaceholderClusterIndex:        "{clusterIndex}",
 							},
-							SpecWrapper: &common.ServiceSpecWrapper{
+							SpecWrapper: &v1.ServiceSpecWrapper{
 								Spec: corev1.ServiceSpec{
 									Type: "LoadBalancer",
 									Ports: []corev1.ServicePort{
@@ -3378,7 +3552,7 @@ func TestMultiClusterShardedServiceCreation_WithExternalName(t *testing.T) {
 								},
 							},
 						},
-						ExternalDomain: ptr.To("custom.domain"),
+						ExternalDomain: new("custom.domain"),
 					},
 					Members: 2,
 				},
@@ -3401,7 +3575,7 @@ func TestMultiClusterShardedServiceCreation_WithExternalName(t *testing.T) {
 								create.PlaceholderClusterName:         "{clusterName}",
 								create.PlaceholderClusterIndex:        "{clusterIndex}",
 							},
-							SpecWrapper: &common.ServiceSpecWrapper{
+							SpecWrapper: &v1.ServiceSpecWrapper{
 								Spec: corev1.ServiceSpec{
 									Type: "LoadBalancer",
 									Ports: []corev1.ServicePort{
@@ -3413,7 +3587,7 @@ func TestMultiClusterShardedServiceCreation_WithExternalName(t *testing.T) {
 								},
 							},
 						},
-						ExternalDomain: ptr.To("custom.config.domain"),
+						ExternalDomain: new("custom.config.domain"),
 					},
 					Members: 2,
 				},
@@ -3861,14 +4035,16 @@ func getMultiClusterFQDN(stsName string, namespace string, clusterIdx int, podId
 	return fmt.Sprintf("%s-svc.%s.svc.%s", getPodName(stsName, clusterIdx, podIdx), namespace, clusterDomain)
 }
 
-func generateExpectedDeploymentState(t *testing.T, sc *mdbv1.MongoDB) string {
+func generateExpectedDeploymentState(ctx context.Context, t *testing.T, sc *mdbv1.MongoDB, r *ReconcileCommonController) string {
 	lastSpec, _ := sc.GetLastSpec()
+	lastConfiguredRoles, _ := r.getRoleStrings(ctx, sc.Spec.DbCommonSpec, true, kube.ObjectKeyFromApiObject(sc))
 	expectedState := ShardedClusterDeploymentState{
 		CommonDeploymentState: CommonDeploymentState{
 			ClusterMapping: map[string]int{},
 		},
-		LastAchievedSpec: lastSpec,
-		Status:           &sc.Status,
+		LastAchievedSpec:    lastSpec,
+		LastConfiguredRoles: lastConfiguredRoles,
+		Status:              &sc.Status,
 	}
 	lastSpecBytes, err := json.Marshal(expectedState)
 	require.NoError(t, err)
@@ -3914,12 +4090,12 @@ func loadExpectedReplicaSets(path string) (map[string]any, error) {
 	return ac, nil
 }
 
-func normalizeObjectToInterfaceMap(obj any) (map[string]interface{}, error) {
+func normalizeObjectToInterfaceMap(obj any) (map[string]any, error) {
 	objJson, err := json.Marshal(obj)
 	if err != nil {
 		return nil, err
 	}
-	result := map[string]interface{}{}
+	result := map[string]any{}
 	err = json.Unmarshal(objJson, &result)
 	if err != nil {
 		return nil, err
@@ -3939,7 +4115,7 @@ func visualJsonDiffOfAnyObjects(t *testing.T, expectedObj any, actualObj any) st
 	return visualDiff
 }
 
-func getVisualJsonDiff(expectedMap map[string]interface{}, actualMap map[string]interface{}) (string, error) {
+func getVisualJsonDiff(expectedMap map[string]any, actualMap map[string]any) (string, error) {
 	differ := gojsondiff.New()
 	diff := differ.CompareObjects(expectedMap, actualMap)
 	if !diff.Modified() {

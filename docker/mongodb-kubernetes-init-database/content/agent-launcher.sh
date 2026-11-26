@@ -8,6 +8,10 @@ MDB_STATIC_CONTAINERS_ARCHITECTURE="${MDB_STATIC_CONTAINERS_ARCHITECTURE:-}"
 MMS_HOME=${MMS_HOME:-/mongodb-automation}
 MMS_LOG_DIR=${MMS_LOG_DIR:-/var/log/mongodb-mms-automation}
 
+# This is the directory corresponding to 'options.downloadBase' in the automation config - the directory where
+# the agent will extract MongoDB binaries to
+MMS_DOWNLOAD_BASE=${MMS_DOWNLOAD_BASE:-/var/lib/mongodb-mms-automation}
+
 if [ -z "${MDB_STATIC_CONTAINERS_ARCHITECTURE}" ]; then
   AGENT_BINARY_PATH="${MMS_HOME}/files/mongodb-mms-automation-agent"
 else
@@ -25,23 +29,15 @@ source /opt/scripts/agent-launcher-lib.sh
 
 # all the following MDB_LOG_FILE_* env var should be defined in container's env vars
 tail -F -n0 "${MDB_LOG_FILE_AUTOMATION_AGENT_VERBOSE}" 2> /dev/null | json_log 'automation-agent-verbose' &
-tail -F -n0 "${MDB_LOG_FILE_AUTOMATION_AGENT_STDERR}" 2> /dev/null | json_log 'automation-agent-stderr' &
 tail -F -n0 "${MDB_LOG_FILE_AUTOMATION_AGENT}" 2> /dev/null | json_log 'automation-agent' &
 tail -F -n0 "${MDB_LOG_FILE_MONITORING_AGENT}" 2> /dev/null | json_log 'monitoring-agent' &
 tail -F -n0 "${MDB_LOG_FILE_BACKUP_AGENT}" 2> /dev/null | json_log 'backup-agent' &
 tail -F -n0 "${MDB_LOG_FILE_MONGODB}" 2> /dev/null | json_log 'mongodb' &
 tail -F -n0 "${MDB_LOG_FILE_MONGODB_AUDIT}" 2> /dev/null | json_log 'mongodb-audit' &
 
-# This is the directory corresponding to 'options.downloadBase' in the automation config - the directory where
-# the agent will extract MongoDB binaries to
-mdb_downloads_dir="/var/lib/mongodb-mms-automation"
-
-# The path to the automation config file in case the agent is run in headless mode
-cluster_config_file="/var/lib/mongodb-automation/cluster-config.json"
-
 # file required by Automation Agents of authentication is enabled.
-touch "${mdb_downloads_dir}/keyfile"
-chmod 600 "${mdb_downloads_dir}/keyfile"
+touch "${MMS_DOWNLOAD_BASE}/keyfile"
+chmod 600 "${MMS_DOWNLOAD_BASE}/keyfile"
 
 ensure_certs_symlinks
 
@@ -97,81 +93,36 @@ declare -r base_url
 if [ -z "${MDB_STATIC_CONTAINERS_ARCHITECTURE}" ]; then
   # Download the Automation Agent from Ops Manager
   # Note, that it will be skipped if the agent is supposed to be run in headless mode
-  if [[ -n "${base_url}" ]]; then
+  # unless a custom agent URL is provided, in which case we download it regardless.
+  if [[ -n "${base_url}" ]] || [[ -n "${MDB_CUSTOM_AGENT_URL:-}" ]]; then
       download_agent
   fi
 fi
 
-# Start the Automation Agent
-agentOpts=(
-    "-mmsGroupId=${GROUP_ID-}"
-    "-pidfilepath=${MMS_HOME}/mongodb-mms-automation-agent.pid"
-    "-maxLogFileDurationHrs=24"
-    "-logLevel=${LOG_LEVEL:-INFO}"
-)
+agentOpts=(-f /etc/mongodb-agent/automation-agent.conf)
 
-# in multi-cluster mode we need to override the hostname with which, agents
-# registers itself, use service FQDN instead of POD FQDN, this mapping is mounted into
-# the pod using configmap
-hostpath="$(hostname)"
-
-# We apply the ephemeralPortOffset when using externalDomain in Single Cluster
-# or whenever Multi-Cluster is on.
-override_file="/opt/scripts/config/${hostpath}"
-if [[ -f "${override_file}" ]]; then
+# The hostname ConfigMap maps each pod name to its advertised service or external hostname.
+override_file="/opt/scripts/config/$(hostname)"
+if [[ ${MDB_AGENT_HOSTNAME_OVERRIDE+x} ]]; then
+  agentOpts+=("-overrideLocalHost=${MDB_AGENT_HOSTNAME_OVERRIDE}")
+elif [[ -f "${override_file}" ]]; then
   override="$(cat "${override_file}")"
   agentOpts+=("-overrideLocalHost=${override}")
-  agentOpts+=("-ephemeralPortOffset=1")
-elif [ "${MULTI_CLUSTER_MODE-}" = "true" ]; then
-  agentOpts+=("-ephemeralPortOffset=1")
 fi
 
-agentOpts+=("-healthCheckFilePath=${MMS_LOG_DIR}/agent-health-status.json")
-if [ -z "${MDB_STATIC_CONTAINERS_ARCHITECTURE}" ]; then
-  agentOpts+=("-useLocalMongoDbTools=true")
-else
-  agentOpts+=("-operatorMode=true")
-fi
-
-
-if [[ -n "${base_url}" ]]; then
-    agentOpts+=("-mmsBaseUrl=${base_url}")
-else
-    agentOpts+=("-cluster=${cluster_config_file}")
-    # we need to open the web server on localhost even though we don't use it - otherwise Agent doesn't
-    # produce status information at all (we need it in health file)
-    agentOpts+=("-serveStatusPort=5000")
-    script_log "Mongodb Agent is configured to run in \"headless\" mode using local config file"
-fi
+# Remove stale agent health status file if exists.
+#
+# With `spec.persistent = true` the `{MMS_LOG_DIR}` directory is mounted using PVC. That means during pod recreation
+# we are not losing any logs. At the same time `agent-health-status.json` file is also is preserved during restarts.
+# This is problematic, because our readiness probe uses this file as source of truth for deployment status
+# and if it is stale we can quickly mark the container as ready, while in fact it is still booting up.
+rm -f "${MMS_LOG_DIR}/agent-health-status.json" 2>/dev/null || true
 
 # We never set the -httpProxy flag.
 # Without the flag, the agent relies solely on standard environment variables (HTTP_PROXY, HTTPS_PROXY, NO_PROXY).
 # This avoids conflicts between environment settings and agent CLI parameters.
 # For reference, see the agent implementation:
 # https://github.com/10gen/mms-automation/blob/19f44a18cc089ec3734e2b496fdde82b124cd945/go_planner/src/com.tengen/cm/backup/commonbackup/connections.go#L158
-
-if [[ -n "${SSL_TRUSTED_MMS_SERVER_CERTIFICATE-}" ]]; then
-    agentOpts+=("-httpsCAFile=${SSL_TRUSTED_MMS_SERVER_CERTIFICATE}")
-fi
-
-if [[ "${SSL_REQUIRE_VALID_MMS_CERTIFICATES-}" != "false" ]]; then
-    # Only set this option when valid certs are required. The default is false
-    agentOpts+=("-tlsRequireValidMMSServerCertificates=true")
-else
-    agentOpts+=("-tlsRequireValidMMSServerCertificates=false")
-fi
-
-# we can't directly use readarray as this bash version doesn't support
-# the delimiter option
-splittedAgentFlags=();
-while read -rd,; do
-    splittedAgentFlags+=("${REPLY}")
-done <<<"${AGENT_FLAGS}";
-
-AGENT_API_KEY="$(cat "${MMS_HOME}"/agent-api-key/agentApiKey)"
-script_log "Launching automation agent with following arguments: ${agentOpts[*]} -mmsApiKey=${AGENT_API_KEY+<hidden>} ${splittedAgentFlags[*]}"
-
-agentOpts+=("-mmsApiKey=${AGENT_API_KEY-}")
 
 rm /tmp/mongodb-mms-automation-cluster-backup.json &> /dev/null || true
 
@@ -200,43 +151,27 @@ else
   if [ -n "${MONGOD_PID}" ] && [ "${MONGOD_PID}" -ne 0 ]; then
     echo "Mongod PID: ${MONGOD_PID}"
     MONGOD_ROOT="/proc/${MONGOD_PID}/root"
-    mkdir -p "${mdb_downloads_dir}/mongod"
-    mkdir -p "${mdb_downloads_dir}/mongod/bin"
-    ln -sf "${MONGOD_ROOT}/bin/mongo" ${mdb_downloads_dir}/mongod/bin/mongo
-    ln -sf "${MONGOD_ROOT}/bin/mongod" ${mdb_downloads_dir}/mongod/bin/mongod
-    ln -sf "${MONGOD_ROOT}/bin/mongos" ${mdb_downloads_dir}/mongod/bin/mongos
+    mkdir -p "${MMS_DOWNLOAD_BASE}/mongod"
+    mkdir -p "${MMS_DOWNLOAD_BASE}/mongod/bin"
+    ln -sf "${MONGOD_ROOT}/bin/mongo" "${MMS_DOWNLOAD_BASE}/mongod/bin/mongo"
+    ln -sf "${MONGOD_ROOT}/bin/mongod" "${MMS_DOWNLOAD_BASE}/mongod/bin/mongod"
+    ln -sf "${MONGOD_ROOT}/bin/mongos" "${MMS_DOWNLOAD_BASE}/mongod/bin/mongos"
 
     for tool in mongoimport mongodump mongorestore mongoexport; do
       [ -e "/tools/${tool}" ] || { echo "/tools/${tool} not found"; exit 1; }
-      ln -sf "/tools/${tool}" ${mdb_downloads_dir}/mongod/bin/${tool}
+      ln -sf "/tools/${tool}" "${MMS_DOWNLOAD_BASE}/mongod/bin/${tool}"
     done
   else
     echo "Mongod PID not found within the specified time."
     exit 1
   fi
 
-  agentOpts+=("-binariesFixedPath=${mdb_downloads_dir}/mongod/bin")
 fi
 
-debug="${MDB_AGENT_DEBUG-}"
-if [ "${debug}" = "true" ]; then
-  cd ${mdb_downloads_dir} || true
-  mkdir -p /var/lib/mongodb-mms-automation/gopath
-  mkdir -p /var/lib/mongodb-mms-automation/go
-  curl -LO https://go.dev/dl/go1.20.1.linux-amd64.tar.gz
-  tar -xzf go1.20.1.linux-amd64.tar.gz
-  export GOPATH=${mdb_downloads_dir}/gopath
-  export GOCACHE=${mdb_downloads_dir}/.cache
-  export PATH=${PATH}:${mdb_downloads_dir}/go/bin
-  export PATH=${PATH}:${mdb_downloads_dir}/gopath/bin
-  go install github.com/go-delve/delve/cmd/dlv@latest
-  export PATH=${PATH}:${mdb_downloads_dir}/gopath/bin
-  cd ${mdb_downloads_dir} || true
-  dlv --headless=true --listen=:5006 --accept-multiclient=true --continue --api-version=2 exec "${AGENT_BINARY_PATH}" -- "${agentOpts[@]}" "${splittedAgentFlags[@]}" 2>> "${MDB_LOG_FILE_AUTOMATION_AGENT_STDERR}" > >(json_log "automation-agent-stdout") &
-else
+script_log "Launching automation agent"
+
 # Note, that we do logging in subshell - this allows us to save the correct PID to variable (not the logging one)
-  "${AGENT_BINARY_PATH}" "${agentOpts[@]}" "${splittedAgentFlags[@]}" 2>> "${MDB_LOG_FILE_AUTOMATION_AGENT_STDERR}" >> >(json_log "automation-agent-stdout") &
-fi
+"${AGENT_BINARY_PATH}" "${agentOpts[@]}" 2> >(json_log "automation-agent-stderr") >> >(json_log "automation-agent-stdout") &
 
 export agentPid=$!
 script_log "Launched automation agent, pid=${agentPid}"

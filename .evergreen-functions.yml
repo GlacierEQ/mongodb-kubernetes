@@ -8,8 +8,6 @@ variables:
       - cognito_user_password
       - cognito_workload_url
       - cognito_workload_user_id
-      - ARTIFACTORY_PASSWORD
-      - ARTIFACTORY_USERNAME
       - GRS_PASSWORD
       - GRS_USERNAME
       - OVERRIDE_VERSION_ID
@@ -25,6 +23,7 @@ variables:
       - ecr_registry_needs_auth
       - execution
       - github_commit
+      - github_pr_head_branch
       - image_name
       - is_patch
       - mms_eng_test_aws_access_key
@@ -36,8 +35,10 @@ variables:
       - otel_parent_id
       - otel_trace_id
       - registry
+      - REGISTRY  # patch param: dryrun-release destination override, consumed by scripts/dev/contexts/evg-private-context
       - requester
       - task_name
+      - tag_description_override  # only used for "[new]" pipeline selection by decide_release_process
       - triggered_by_git_tag
       - version_id
       - workdir
@@ -49,7 +50,11 @@ variables:
       - READINESS_PROBE_VERSION
       - VERSION_UPGRADE_HOOK_VERSION
       - BUILD_SCENARIO
+      - preflight_submit  # normalized by evg-private-context; explicit patch param is honored as-is
       - MDB_BASH_DEBUG
+      - AI_MONGODB_EMBEDDING_INDEXING_KEY
+      - AI_MONGODB_EMBEDDING_QUERY_KEY
+      - rh_pyxis
 
 functions:
 
@@ -58,6 +63,7 @@ functions:
   setup_jq: &setup_jq
     command: subprocess.exec
     type: setup
+    retry_on_failure: true
     params:
       <<: *e2e_include_expansions_in_env
       add_to_path:
@@ -74,6 +80,11 @@ functions:
       shell: bash
       working_dir: src/github.com/mongodb/mongodb-kubernetes
       <<: *e2e_include_expansions_in_env
+      env:
+        quay_prod_username: ${quay_prod_username}
+        quay_prod_robot_token: ${quay_prod_robot_token}
+        quay_staging_username: ${quay_staging_username}
+        quay_staging_robot_token: ${quay_staging_robot_token}
       script: |
         echo "Initializing context files"
         cp scripts/dev/contexts/evg-private-context scripts/dev/contexts/private-context
@@ -94,9 +105,19 @@ functions:
   python_venv: &python_venv
     command: subprocess.exec
     type: setup
+    retry_on_failure: true
     params:
       working_dir: src/github.com/mongodb/mongodb-kubernetes
       command: scripts/dev/recreate_python_venv.sh
+
+  # One random 0-30 s offset per task, before anything downloads. Hosts are not
+  # reused, so this needs no marker and no state between tasks.
+  download_jitter: &download_jitter
+    command: subprocess.exec
+    type: setup
+    params:
+      working_dir: src/github.com/mongodb/mongodb-kubernetes
+      binary: scripts/evergreen/download_jitter.sh
 
   "clone":
     - command: subprocess.exec
@@ -115,28 +136,22 @@ functions:
       type: setup
       params:
         command: "git config --global user.email 'kubernetes-hosted-team@mongodb.com'"
+    - *download_jitter # the first download of the task is the jq below
     - *setup_jq # we need jq in the context
     - *setup_context
 
   setup_kubectl: &setup_kubectl
     command: subprocess.exec
     type: setup
+    retry_on_failure: true
     params:
       working_dir: src/github.com/mongodb/mongodb-kubernetes
       binary: scripts/evergreen/setup_kubectl.sh
 
-  setup_shellcheck:
-    command: subprocess.exec
-    type: setup
-    params:
-      working_dir: src/github.com/mongodb/mongodb-kubernetes
-      add_to_path:
-        - ${workdir}/bin
-      binary: scripts/evergreen/setup_shellcheck.sh
-
   setup_aws: &setup_aws
     command: subprocess.exec
     type: setup
+    retry_on_failure: true
     params:
       working_dir: src/github.com/mongodb/mongodb-kubernetes
       add_to_path:
@@ -146,6 +161,7 @@ functions:
   setup_gcloud_cli:
     command: subprocess.exec
     type: setup
+    retry_on_failure: true
     params:
       working_dir: src/github.com/mongodb/mongodb-kubernetes
       include_expansions_in_env:
@@ -157,6 +173,7 @@ functions:
   setup_mongosh:
     command: subprocess.exec
     type: setup
+    retry_on_failure: true
     params:
       working_dir: src/github.com/mongodb/mongodb-kubernetes
       add_to_path:
@@ -167,6 +184,7 @@ functions:
   setup_kind: &setup_kind
     command: subprocess.exec
     type: setup
+    retry_on_failure: true
     params:
       working_dir: src/github.com/mongodb/mongodb-kubernetes
       add_to_path:
@@ -201,6 +219,7 @@ functions:
   install_olm:
     - command: subprocess.exec
       type: setup
+      retry_on_failure: true
       params:
         working_dir: src/github.com/mongodb/mongodb-kubernetes
         add_to_path:
@@ -223,23 +242,26 @@ functions:
         working_dir: src/github.com/mongodb/mongodb-kubernetes
         binary: scripts/evergreen/setup_docker_sbom.sh
 
-  helm_registry_login:
+
+  helm_registry_login_staging: &helm_registry_login_staging
     command: subprocess.exec
     type: setup
+    retry_on_failure: true
     params:
       working_dir: src/github.com/mongodb/mongodb-kubernetes
-      include_expansions_in_env:
-        - quay_prod_username
-        - quay_prod_robot_token
       add_to_path:
         - ${workdir}/bin
         - ${PROJECT_DIR}/bin
+      env:
+        QUAY_USERNAME: ${quay_staging_username}
+        QUAY_PASSWORD: ${quay_staging_robot_token}
       binary: scripts/release/helm_registry_login.sh
 
   # Logs into all used registries
   configure_docker_auth: &configure_docker_auth
     command: subprocess.exec
     type: setup
+    retry_on_failure: true
     params:
       working_dir: src/github.com/mongodb/mongodb-kubernetes
       add_to_path:
@@ -249,6 +271,7 @@ functions:
   setup_evg_host: &setup_evg_host
     command: subprocess.exec
     type: setup
+    retry_on_failure: true
     params:
       working_dir: src/github.com/mongodb/mongodb-kubernetes
       add_to_path:
@@ -264,6 +287,28 @@ functions:
         - ${workdir}/bin
       command: scripts/dev/setup_chart_testing_cli.sh
 
+  setup_prek: &setup_prek
+    command: subprocess.exec
+    type: setup
+    retry_on_failure: true
+    params:
+      working_dir: src/github.com/mongodb/mongodb-kubernetes
+      add_to_path:
+        - ${workdir}/bin
+      binary: scripts/evergreen/setup_prek.sh
+
+  setup_evergreen_cli: &setup_evergreen_cli
+    command: subprocess.exec
+    type: setup
+    params:
+      working_dir: src/github.com/mongodb/mongodb-kubernetes
+      add_to_path:
+        - ${workdir}/bin
+      include_expansions_in_env:
+        - EVERGREEN_USER
+        - EVERGREEN_API_KEY
+      command: scripts/evergreen/setup_evergreen_cli.sh
+
   lint_repo:
     - command: subprocess.exec
       type: setup
@@ -273,6 +318,8 @@ functions:
           - ${workdir}/bin
         command: scripts/evergreen/setup_yq.sh
     - *setup_chart_testing_cli
+    - *setup_prek
+    - *setup_evergreen_cli
     - command: subprocess.exec
       type: test
       params:
@@ -280,7 +327,17 @@ functions:
           - ${workdir}/bin
           - ${workdir}/venv/bin
         working_dir: src/github.com/mongodb/mongodb-kubernetes
-        binary: scripts/evergreen/check_precommit.sh
+        binary: scripts/evergreen/check_precommit.sh --full
+
+  test_bash:
+    - command: subprocess.exec
+      type: test
+      params:
+        add_to_path:
+          - ${workdir}/bin
+          - ${workdir}/venv/bin
+        working_dir: src/github.com/mongodb/mongodb-kubernetes
+        binary: scripts/test/bash/run.sh
 
   # Configures docker authentication to ECR and RH registries.
   setup_building_host:
@@ -294,10 +351,10 @@ functions:
   setup_building_host_minikube:
     - command: subprocess.exec
       type: setup
+      retry_on_failure: true
       params:
         env:
           SKIP_MINIKUBE_SETUP: ${skip_minikube_setup!|false}
-          SKIP_INSTALL_REQUIREMENTS: ${skip_install_python_requirements!|true}
         working_dir: src/github.com/mongodb/mongodb-kubernetes
         add_to_path:
           - ${workdir}/bin
@@ -311,7 +368,7 @@ functions:
         script: |
           if command -v docker >/dev/null 2>&1; then
             echo "Docker found, pruning docker resources..."
-            docker system prune -a -f
+            docker system prune --all --volumes --force
           else
             echo "Docker not found, skipping docker resource pruning"
           fi
@@ -339,6 +396,7 @@ functions:
   setup_kubernetes_environment_p: &setup_kubernetes_environment_p
     command: subprocess.exec
     type: setup
+    retry_on_failure: true
     params:
       working_dir: src/github.com/mongodb/mongodb-kubernetes
       add_to_path:
@@ -349,6 +407,47 @@ functions:
     - *setup_kubernetes_environment_p
     # After setting up KUBE, we need to update the KUBECONFIG and other env vars.
     - *switch_context
+
+  setup_gh: &setup_gh
+    command: subprocess.exec
+    type: setup
+    retry_on_failure: true
+    params:
+      working_dir: src/github.com/mongodb/mongodb-kubernetes
+      add_to_path:
+        - ${workdir}/bin
+      include_expansions_in_env:
+        - workdir
+      binary: scripts/evergreen/setup_gh.sh
+
+  # Downloads the oc binary and logs into the OpenShift cluster.
+  setup_openshift_client:
+    command: subprocess.exec
+    type: setup
+    retry_on_failure: true
+    params:
+      working_dir: src/github.com/mongodb/mongodb-kubernetes
+      add_to_path:
+        - ${workdir}/bin
+      include_expansions_in_env:
+        - workdir
+      env:
+        OPENSHIFT_TOKEN: ${openshift_token}
+        OPENSHIFT_URL: ${openshift_url}
+      binary: scripts/evergreen/setup_openshift_client.sh
+
+  # Checks whether the live OpenShift cluster version matches kubernetes-versions.json.
+  # On mismatch, opens a PR to update the file (if one doesn't already exist).
+  check_ocp_version_drift:
+    command: subprocess.exec
+    type: test
+    params:
+      working_dir: src/github.com/mongodb/mongodb-kubernetes
+      add_to_path:
+        - ${workdir}/bin
+      env:
+        GH_TOKEN: ${GH_TOKEN}
+      binary: scripts/check-ocp-version-drift.sh
 
   # cleanup_exec_environment is a very generic name when the only thing this function
   # does is to clean the logs directory. In the future, more "commands" can be
@@ -364,12 +463,25 @@ functions:
   quay_login:
     - command: subprocess.exec
       type: setup
+      retry_on_failure: true
       params:
         command: "docker login quay.io -u ${quay_prod_username} -p ${quay_prod_robot_token}"
+
+  quay_staging_login:
+    - command: subprocess.exec
+      type: setup
+      retry_on_failure: true
+      params:
+        working_dir: src/github.com/mongodb/mongodb-kubernetes
+        env:
+          QUAY_STAGING_USERNAME: ${quay_staging_username}
+          QUAY_STAGING_PASSWORD: ${quay_staging_robot_token}
+        binary: scripts/release/quay_staging_login.sh
 
   setup_cloud_qa:
     - command: shell.exec
       type: setup
+      retry_on_failure: true
       params:
         shell: bash
         working_dir: src/github.com/mongodb/mongodb-kubernetes
@@ -396,29 +508,6 @@ functions:
           - bin
         binary: scripts/evergreen/e2e/dump_diagnostic_information_from_all_namespaces.sh
 
-  ### Publish and release image ###
-
-  # Tags and pushes an image into an external Docker registry. The source image
-  # needs to exist before it can be pushed to a remote registry.
-  # It is expected that IMAGE_SOURCE is accessible with no authentication (like a
-  # local image), and the IMAGE_TARGET will be authenticated with DOCKER_* series of
-  # environment variables.
-  release_docker_image_to_registry:
-    - command: subprocess.exec
-      type: system
-      params:
-        working_dir: src/github.com/mongodb/mongodb-kubernetes
-        add_to_path:
-          - ${workdir}/bin
-        include_expansions_in_env:
-          - tag_source
-          - tag_dest
-          - image_source
-          - image_target
-          - docker_username
-          - docker_password
-        binary: scripts/evergreen/tag_push_docker_image.sh
-
   #
   # Performs some AWS cleanup
   #
@@ -431,39 +520,26 @@ functions:
         - ${workdir}/bin
       command: scripts/evergreen/prepare_aws.sh
 
-  build-dockerfiles:
-    - command: subprocess.exec
-      type: setup
-      params:
-        add_to_path:
-          - ${workdir}/bin
-        working_dir: src/github.com/mongodb/mongodb-kubernetes
-        binary: scripts/dev/run_python.sh scripts/update_supported_dockerfiles.py
-    - command: subprocess.exec
-      type: setup
-      params:
-        working_dir: src/github.com/mongodb/mongodb-kubernetes
-        include_expansions_in_env:
-          - triggered_by_git_tag
-        # if you ever change the target folder structure, the same needs to be reflected in PCT
-        command: "tar -czvf ./public/dockerfiles-${triggered_by_git_tag}.tgz ./public/dockerfiles"
-
-  enable_QEMU:
-    - command: shell.exec
-      type: setup
-      params:
-        shell: bash
-        working_dir: src/github.com/mongodb/mongodb-kubernetes
-        script: |
-          echo "Enabling QEMU building for Docker"
-          docker run --rm --privileged 268558157000.dkr.ecr.eu-west-1.amazonaws.com/docker-hub-mirrors/multiarch/qemu-user-static --reset -p yes
-
   # upload_e2e_logs has the responsibility of dumping as much information as
   # possible into the S3 bucket that corresponds to this ${version}. The
   # Kubernetes cluster where the test finished running, should still be
   # reachable. Note that after a timeout, Evergreen kills the running process
   # and any running container in the host (which kills Kind).
   upload_e2e_logs:
+    # Upload HTML reports with proper content type so they render in browser
+    - command: s3.put
+      params:
+        continue_on_err: true
+        aws_key: ${enterprise_aws_access_key_id}
+        aws_secret: ${enterprise_aws_secret_access_key}
+        local_files_include_filter:
+          - src/github.com/mongodb/mongodb-kubernetes/logs/*.html
+        remote_file: logs/${task_id}/${execution}/
+        bucket: operator-e2e-artifacts
+        permissions: private
+        visibility: signed
+        content_type: text/html
+    # Upload all other log files as plain text
     - command: s3.put
       params:
         continue_on_err: true
@@ -476,6 +552,7 @@ functions:
         permissions: private
         visibility: signed
         content_type: text/plain
+        skip_existing: true  # Don't overwrite HTML files already uploaded with correct content type
     - command: attach.xunit_results
       params:
         continue_on_err: true
@@ -500,28 +577,67 @@ functions:
   preflight_image:
     - command: subprocess.exec
       params:
+        shell: bash
+        <<: *e2e_include_expansions_in_env
         working_dir: src/github.com/mongodb/mongodb-kubernetes
         add_to_path:
           - ${workdir}/bin
-        include_expansions_in_env:
-          - image_version
-          - rh_pyxis
-        binary: scripts/dev/run_python.sh scripts/preflight_images.py --image ${image_name} --submit "${preflight_submit}"
+        binary: scripts/dev/run_python.sh
+        args:
+          - scripts/preflight_images.py
+          - --image
+          - ${image_name}
+          - --version
+          - ${mongodbOperator}
+
+  # Same OM/agent versions as scripts/release/release_om_and_agents.py (after that task on master).
+  run_preflight_om_and_agents:
+    - command: subprocess.exec
+      params:
+        shell: bash
+        <<: *e2e_include_expansions_in_env
+        working_dir: src/github.com/mongodb/mongodb-kubernetes
+        add_to_path:
+          - ${workdir}/bin
+        binary: scripts/dev/run_python.sh scripts/evergreen/preflight_om_and_agents.py
+        env:
+          PREFLIGHT_SUBMIT: ${preflight_submit}
+
+  # Preflight all mongodb-enterprise-server tags from Quay (no fixed version - scans dynamically).
+  preflight_enterprise_server:
+    - command: subprocess.exec
+      params:
+        shell: bash
+        <<: *e2e_include_expansions_in_env
+        working_dir: src/github.com/mongodb/mongodb-kubernetes
+        add_to_path:
+          - ${workdir}/bin
+        binary: scripts/dev/run_python.sh
+        args:
+          - scripts/preflight_images.py
+          - --image
+          - mongodb-enterprise-server
+          - --submit
+          - "false"
 
   # publish_helm_chart packages and publishes the MCK helm chart to the OCI container registry
   publish_helm_chart:
     - command: subprocess.exec
       params:
+        include_expansions_in_env:
+          - registry
+          - BUILD_SCENARIO
+          - triggered_by_git_tag
         working_dir: src/github.com/mongodb/mongodb-kubernetes
         binary: scripts/release/publish_helm_chart.sh
 
-  build_multi_cluster_binary:
+  build_kubectl_plugin:
     - command: subprocess.exec
       params:
         working_dir: src/github.com/mongodb/mongodb-kubernetes
         binary: scripts/release/kubectl_mongodb/build_kubectl_plugin.sh
 
-  download_multi_cluster_binary:
+  download_kubectl_plugin:
     - command: subprocess.exec
       params:
         include_expansions_in_env:
@@ -531,7 +647,41 @@ functions:
         env:
           PLATFORM: ${platform}
 
+  assume_devprod_platforms_ecr_role: &assume_devprod_platforms_ecr_role
+    command: ec2.assume_role
+    display_name: Assume DevProd Platforms ECR readonly IAM role
+    params:
+      role_arn: ${devprod_platforms_ecr_readonly_role_arn}
+
+  write_devprod_platforms_ecr_aws_profile: &write_devprod_platforms_ecr_aws_profile
+    command: subprocess.exec
+    display_name: Write DevProd Platforms ECR AWS profile
+    type: setup
+    params:
+      shell: bash
+      include_expansions_in_env: [AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN]
+      working_dir: src/github.com/mongodb/mongodb-kubernetes
+      command: scripts/evergreen/write-aws-profile.sh devprod-platforms-ecr
+
+  # Logs Docker into the search rapid-release ECR. The search OIDC e2e pulls the enterprise mongot
+  # image from there, and needs the auth in config.json before the pull secret is created.
+  login_search_rapid_releases_ecr:
+    - *assume_devprod_platforms_ecr_role
+    - *write_devprod_platforms_ecr_aws_profile
+    - command: subprocess.exec
+      display_name: Log in to the search rapid-release ECR
+      type: setup
+      retry_on_failure: true
+      params:
+        shell: bash
+        add_to_path:
+          - ${workdir}/bin
+        working_dir: src/github.com/mongodb/mongodb-kubernetes
+        binary: scripts/evergreen/login-search-rapid-releases-ecr.sh
+
   pipeline:
+    - *assume_devprod_platforms_ecr_role
+    - *write_devprod_platforms_ecr_aws_profile
     - command: subprocess.exec
       retry_on_failure: true
       type: setup
@@ -546,13 +696,59 @@ functions:
           IMAGE_NAME: ${image_name}
           BUILD_SCENARIO_OVERRIDE: ${build_scenario}
           FLAGS: ${flags}
+          AGENT_VERSION_OVERRIDE: ${agent_version}
+          AGENT_TOOLS_VERSION: ${agent_tools_version}
+          MDB_CUSTOM_AGENT_URL: ${mdb_custom_agent_url}
+          OM_DOWNLOAD_URL: ${om_download_url}
+          OM_VERSION_OVERRIDE: ${om_version}
 
-  teardown_cloud_qa_all:
-    - command: shell.exec
+  assume_ea_license_secret_role:
+    - command: ec2.assume_role
+      display_name: Assume the EA license secret role
+      params:
+        role_arn: ${ea_license_secret_role_arn}
+    - command: subprocess.exec
+      display_name: Write EA license secret AWS profile
+      type: setup
+      params:
+        shell: bash
+        include_expansions_in_env: [AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN]
+        working_dir: src/github.com/mongodb/mongodb-kubernetes
+        command: scripts/evergreen/write-aws-profile.sh ea-license-secret
+
+  assume_om_dev_tarball_role:
+    - command: ec2.assume_role
+      display_name: Assume the Ops Manager dev tarball role
+      params:
+        role_arn: ${om_dev_tarball_role_arn}
+    - command: subprocess.exec
+      display_name: Write Ops Manager dev tarball AWS profile
+      type: setup
+      params:
+        shell: bash
+        include_expansions_in_env: [AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN]
+        working_dir: src/github.com/mongodb/mongodb-kubernetes
+        command: scripts/evergreen/write-aws-profile.sh om-dev-tarball
+
+  fetch_gsa_credentials:
+    - command: subprocess.exec
+      display_name: Write the EA license credentials to the test namespace
       type: setup
       params:
         shell: bash
         working_dir: src/github.com/mongodb/mongodb-kubernetes
+        add_to_path:
+          - ${workdir}/bin
+        command: scripts/evergreen/fetch-gsa-credentials.sh "${ea_license_gsa_secret_arn}" ea-license-secret
+
+  teardown_cloud_qa_all:
+    - command: shell.exec
+      params:
+        shell: bash
+        working_dir: src/github.com/mongodb/mongodb-kubernetes
+        # unbuffered, so that the last lines are not lost when the task is killed
+        env:
+          PYTHONUNBUFFERED: "1"
         script: |
           source .generated/context.export.env
           scripts/dev/run_python.sh scripts/evergreen/e2e/setup_cloud_qa.py delete_all
@@ -566,6 +762,7 @@ functions:
         add_to_path:
           - ${workdir}/bin
         command: "scripts/evergreen/generate_evergreen_expansions.sh"
+        include_expansions_in_env: [OPERATOR_VERSION]
     - command: expansions.update
       params:
         file: "src/github.com/mongodb/mongodb-kubernetes/evergreen_expansions.yaml"
@@ -590,6 +787,35 @@ functions:
         add_to_path:
           - ${workdir}/bin
         command: scripts/evergreen/operator-sdk/prepare-openshift-bundles.sh
+
+  # Downloads the certified openshift bundle from S3 and pushes a branch containing it
+  # to the mongodb-forks certified-operators and community-operators repos. It does NOT
+  # open the PRs: the script prints the "create PR" URLs and the manual review checklist.
+  # Only one Evergreen-managed GitHub App can be installed per project (already used by CI),
+  # so this does NOT use the built-in github.generate_token command. Instead the script mints
+  # its own token from a dedicated GitHub App installed on the mongodb-forks org, via
+  # `scripts/mckci github app-token` (see scripts/release/publish-openshift-bundles-to-rh.sh).
+  # Requires three EVG project variables: rh_gh_app_id and rh_gh_app_installation_id (plain,
+  # public variables), and rh_gh_app_pem_b64 (must be configured as a Private project variable).
+  publish_openshift_bundles_to_rh:
+    - command: shell.exec
+      type: setup
+      params:
+        shell: bash
+        working_dir: src/github.com/mongodb/mongodb-kubernetes
+        include_expansions_in_env:
+          - mongodbOperator
+          - rh_gh_app_id
+          - rh_gh_app_installation_id
+          - rh_gh_app_pem_b64
+        env:
+          VERSION: ${mongodbOperator}
+          RH_GH_APP_ID: ${rh_gh_app_id}
+          RH_GH_APP_INSTALLATION_ID: ${rh_gh_app_installation_id}
+          RH_GH_APP_PEM_B64: ${rh_gh_app_pem_b64}
+        script: |
+          source .generated/context.export.env
+          scripts/release/publish-openshift-bundles-to-rh.sh
 
   # Performs some AWS cleanup
   cleanup_aws:
@@ -624,6 +850,7 @@ functions:
   e2e_test:
     - command: subprocess.exec
       type: test
+      retry_on_failure: true
       params:
         working_dir: src/github.com/mongodb/mongodb-kubernetes
         include_expansions_in_env:
@@ -634,13 +861,23 @@ functions:
           - github_pr_number
           - project_identifier
           - revision_order_id
+          - AI_MONGODB_EMBEDDING_INDEXING_KEY
+          - AI_MONGODB_EMBEDDING_QUERY_KEY
         add_to_path:
           - ${workdir}/bin
+        env:
+          MDB_CUSTOM_AGENT_URL: ${mdb_custom_agent_url}
         binary: scripts/evergreen/e2e/e2e.sh
 
   e2e_test_perf:
+    # Perf tasks provision and roll many deployments; the 300-deployment task exceeds the
+    # global 2h exec_timeout_secs. Raise the limit for perf tasks only.
+    - command: timeout.update
+      params:
+        exec_timeout_secs: 14400
     - command: subprocess.exec
       type: test
+      retry_on_failure: true
       params:
         working_dir: src/github.com/mongodb/mongodb-kubernetes
         include_expansions_in_env:
@@ -657,24 +894,25 @@ functions:
           PERF_TASK_DEPLOYMENTS: ${PERF_TASK_DEPLOYMENTS}
           PERF_TASK_REPLICAS: ${PERF_TASK_REPLICAS}
           TEST_NAME_OVERRIDE: ${TEST_NAME_OVERRIDE}
+          MDB_CUSTOM_AGENT_URL: ${mdb_custom_agent_url}
         binary: scripts/evergreen/e2e/e2e.sh
 
   test_golang_unit:
     - command: shell.exec
       type: test
+      retry_on_failure: true
       params:
         shell: bash
         working_dir: src/github.com/mongodb/mongodb-kubernetes
-        script: |
-          source .generated/context.export.env
-          make test-race
-    - command: gotest.parse_files
-      params:
-        files: [ "src/github.com/mongodb/mongodb-kubernetes/*.suite", "src/github.com/mongodb/mongodb-kubernetes/docker/mongodb-kubernetes-init-ops-manager/mmsconfiguration/*.suite" ]
+        env:
+          USE_RACE: "true"
+          USE_COVERAGE: "true"
+        script: scripts/evergreen/unit-tests-golang.sh
 
   test_helm_unit:
     - command: shell.exec
       type: test
+      retry_on_failure: true
       params:
         shell: bash
         working_dir: src/github.com/mongodb/mongodb-kubernetes
@@ -685,22 +923,28 @@ functions:
   test_python_unit:
     - command: shell.exec
       type: test
+      retry_on_failure: true
       params:
         shell: bash
         working_dir: src/github.com/mongodb/mongodb-kubernetes
-        script: |
-          source .generated/context.export.env
-          make python-tests
+        script: scripts/evergreen/unit-tests-python.sh
 
-  test_sboms:
+  test_python_sbom:
+    - command: shell.exec
+      type: test
+      retry_on_failure: true
+      params:
+        shell: bash
+        working_dir: src/github.com/mongodb/mongodb-kubernetes
+        script: scripts/evergreen/unit-tests-sbom.sh
+
+  test_go_bump_policy:
     - command: shell.exec
       type: test
       params:
         shell: bash
         working_dir: src/github.com/mongodb/mongodb-kubernetes
-        script: |
-          source .generated/context.export.env
-          make sbom-tests
+        script: scripts/test-check-go-bump-policy-examples.sh
 
   generate_perf_tests_tasks:
     - command: shell.exec
@@ -719,21 +963,6 @@ functions:
           - evergreen_tasks.json
 
   ### Other ###
-
-  run_retry_script:
-    - command: shell.exec
-      type: test
-      params:
-        shell: bash
-        working_dir: src/github.com/mongodb/mongodb-kubernetes
-        include_expansions_in_env:
-          - EVERGREEN_API_KEY
-          - EVERGREEN_USER
-          - evergreen_retry
-        env:
-          EVERGREEN_RETRY: ${evergreen_retry}
-        script: |
-          scripts/evergreen/retry-evergreen.sh ${version_id}
 
   # This is a generic function for conditionally running given task.
   # It works by appending <task> to <variant> if <condition_script> returns no error.
@@ -793,9 +1022,17 @@ functions:
           - code_snippets_reset
           - task_name
           - MDB_BASH_DEBUG
+          - AI_MONGODB_EMBEDDING_INDEXING_KEY
+          - AI_MONGODB_EMBEDDING_QUERY_KEY
         add_to_path:
           - ${workdir}/bin
+          - ${workdir}/google-cloud-sdk/bin
         script: |
+          # Clear results and skip logs so a restarted task reruns every snippet.
+          # Both are required: stale results must not attach, and a skip log
+          # without a result would hide a snippet from the test view.
+          rm -f logs/snippets.junit.suite
+          find docs public -name '*.run.log' -type f -exec rm -f {} +
           ./scripts/code_snippets/tests/${task_name}
 
   install_macos_notarization_service:
@@ -816,6 +1053,11 @@ functions:
       params:
         repo: helm-charts
         expansion_name: GH_TOKEN
+        # Clones and pushes the release branch to helm-charts (contents:write)
+        # and opens the release PR (pull_requests:write).
+        permissions:
+          contents: write
+          pull_requests: write
     - command: subprocess.exec
       type: setup
       params:
@@ -824,14 +1066,41 @@ functions:
           - GH_TOKEN
           - workdir
           - OPERATOR_VERSION
+          - BUILD_SCENARIO
         env:
           GH_TOKEN: ${GH_TOKEN}
         binary: scripts/dev/run_python.sh scripts/release/create_chart_release_pr.py --chart_version ${OPERATOR_VERSION|*triggered_by_git_tag}
+
+  add_releaseinfo_to_github_assets:
+    - command: github.generate_token
+      params:
+        expansion_name: GH_TOKEN
+        # Lists, creates, updates the release and uploads/deletes its assets:
+        # contents:write.
+        permissions:
+          contents: write
+    - command: subprocess.exec
+      type: setup
+      params:
+        working_dir: src/github.com/mongodb/mongodb-kubernetes
+        include_expansions_in_env:
+          - OPERATOR_VERSION
+          - BUILD_SCENARIO
+          - registry
+        env:
+          GH_TOKEN: ${GH_TOKEN}
+        binary: scripts/dev/run_python.sh scripts/release/release_info.py --version ${OPERATOR_VERSION|*triggered_by_git_tag}
 
   release_kubectl_mongodb_plugin:
     - command: github.generate_token
       params:
         expansion_name: GH_TOKEN
+        # Lists, creates, updates the release and uploads/deletes its assets:
+        # contents:write.
+        permissions:
+          contents: write
+    - *assume_devprod_platforms_ecr_role
+    - *write_devprod_platforms_ecr_aws_profile
     - command: subprocess.exec
       type: setup
       params:
@@ -840,18 +1109,33 @@ functions:
           - GRS_USERNAME
           - GRS_PASSWORD
           - PKCS11_URI
-          - ARTIFACTORY_URL
-          - ARTIFACTORY_PASSWORD
           - SIGNING_IMAGE_URI
           - macos_notary_keyid
           - macos_notary_secret
           - workdir
           - triggered_by_git_tag
           - OPERATOR_VERSION
-          - STAGING_VERSION_OVERRIDE
           - SKIP_GITHUB_RELEASE_UPLOAD
+          - BUILD_SCENARIO
+          - registry
+          - target_commit  # resolves S3 staging path when tag doesn't exist in git (dry-run patches)
         env:
           MACOS_NOTARY_KEY: ${macos_notary_keyid}
           MACOS_NOTARY_SECRET: ${macos_notary_secret}
           GH_TOKEN: ${GH_TOKEN}
         binary: scripts/dev/run_python.sh scripts/release/kubectl_mongodb/promote_kubectl_plugin.py
+
+  # Notify Slack channel about master build failures
+  notify_master_failures:
+    - command: subprocess.exec
+      type: setup
+      params:
+        working_dir: src/github.com/mongodb/mongodb-kubernetes
+        include_expansions_in_env:
+          - EVERGREEN_USER
+          - EVERGREEN_API_KEY
+          - SLACK_WEBHOOK_URL
+          - HONEYCOMB_API_KEY
+          - version_id
+        binary: scripts/dev/run_python.sh scripts/evergreen/notify_master_failures.py
+

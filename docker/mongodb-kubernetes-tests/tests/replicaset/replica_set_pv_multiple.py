@@ -1,26 +1,11 @@
 from operator import attrgetter
 
 import pytest
-from kubetester import get_default_storage_class
+from kubetester import get_default_storage_class, wait_for_statefulset_ready
 from kubetester.kubetester import KubernetesTester
 from kubetester.kubetester import fixture as load_fixture
 from kubetester.mongodb import MongoDB
 from kubetester.phase import Phase
-
-
-@pytest.mark.e2e_replica_set_pv_multiple
-class TestCreateStorageClass(KubernetesTester):
-    """
-    description: |
-      Creates a gp2 storage class if it does not exist already.
-      This is required as it seems that this storage class exists in
-      Kops and Openshift, but not on kind. This type of StorageClass is
-      based on the rancher.io/local-path provider, so it only works
-      on Kind.
-    """
-
-    def test_setup_gp2_storage_class(self):
-        KubernetesTester.make_default_gp2_storage_class()
 
 
 @pytest.mark.e2e_replica_set_pv_multiple
@@ -37,6 +22,7 @@ class TestReplicaSetMultiplePersistentVolumeCreation(KubernetesTester):
         resource.assert_reaches_phase(Phase.Running)
 
     def test_sts_creation(self):
+        wait_for_statefulset_ready(self.namespace, self.RESOURCE_NAME)
         sts = self.appsv1.read_namespaced_stateful_set(self.RESOURCE_NAME, self.namespace)
 
         assert sts.api_version == "apps/v1"
@@ -66,7 +52,7 @@ class TestReplicaSetMultiplePersistentVolumeCreation(KubernetesTester):
             "data",
             "data-{}-{}".format(self.RESOURCE_NAME, idx),
             "2Gi",
-            "gp2",
+            default_sc,
             self.custom_labels,
         )
 

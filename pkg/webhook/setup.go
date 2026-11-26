@@ -3,6 +3,7 @@ package webhook
 import (
 	"context"
 	"os"
+	"path/filepath"
 
 	"go.uber.org/zap"
 	"k8s.io/apimachinery/pkg/types"
@@ -14,14 +15,25 @@ import (
 	apiErrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-	kubernetesClient "github.com/mongodb/mongodb-kubernetes/mongodb-community-operator/pkg/kube/client"
-	mekoService "github.com/mongodb/mongodb-kubernetes/pkg/kube/service"
+	kubernetesClient "github.com/mongodb/mongodb-kubernetes/pkg/kube/client"
+	"github.com/mongodb/mongodb-kubernetes/pkg/kube/service"
 	"github.com/mongodb/mongodb-kubernetes/pkg/util"
 	"github.com/mongodb/mongodb-kubernetes/pkg/util/env"
 )
 
 // This label must match the label used for Operator deployment
 const controllerLabelName = "app.kubernetes.io/name"
+
+// defaultWebhookName is the default name for the ValidatingWebhookConfiguration.
+// This can be overridden via the MDB_WEBHOOK_NAME environment variable to allow
+// multiple operator instances to coexist on the same cluster (e.g., for CI parallelization).
+const defaultWebhookName = "mdbpolicy.mongodb.com"
+
+// getWebhookName returns the configured webhook name, falling back to the default
+// if not explicitly set. This ensures backward compatibility for existing installations.
+func getWebhookName() string {
+	return env.ReadOrDefault(util.MdbWebhookNameEnv, defaultWebhookName) // nolint:forbidigo
+}
 
 // createWebhookService creates a Kubernetes service for the webhook.
 func createWebhookService(ctx context.Context, client client.Client, location types.NamespacedName, webhookPort int, svcSelector string) error {
@@ -62,13 +74,8 @@ func createWebhookService(ctx context.Context, client client.Client, location ty
 
 // GetWebhookConfig constructs a Kubernetes configuration resource for the
 // validating admission webhook based on the name and namespace of the webhook
-// service.
-func GetWebhookConfig(serviceLocation types.NamespacedName) admissionv1.ValidatingWebhookConfiguration {
-	caBytes, err := os.ReadFile("/tmp/k8s-webhook-server/serving-certs/tls.crt")
-	if err != nil {
-		panic("could not read CA")
-	}
-
+// service and the CA bundle of its serving certificate.
+func GetWebhookConfig(serviceLocation types.NamespacedName, caBundle []byte) admissionv1.ValidatingWebhookConfiguration {
 	// need to make variables as one can't take the address of a constant
 	scope := admissionv1.NamespacedScope
 	sideEffects := admissionv1.SideEffectClassNone
@@ -77,13 +84,14 @@ func GetWebhookConfig(serviceLocation types.NamespacedName) admissionv1.Validati
 	dbPath := "/validate-mongodb-com-v1-mongodb"
 	dbmultiPath := "/validate-mongodb-com-v1-mongodbmulticluster"
 	omPath := "/validate-mongodb-com-v1-mongodbopsmanager"
+	webhookName := getWebhookName()
 	return admissionv1.ValidatingWebhookConfiguration{
 		ObjectMeta: metav1.ObjectMeta{
-			Name: "mdbpolicy.mongodb.com",
+			Name: webhookName,
 		},
 		Webhooks: []admissionv1.ValidatingWebhook{
 			{
-				Name: "mdbpolicy.mongodb.com",
+				Name: webhookName,
 				ClientConfig: admissionv1.WebhookClientConfig{
 					Service: &admissionv1.ServiceReference{
 						Name:      serviceLocation.Name,
@@ -93,7 +101,7 @@ func GetWebhookConfig(serviceLocation types.NamespacedName) admissionv1.Validati
 						// 1.15 but I am unsure about the intervening versions.
 						Port: &port,
 					},
-					CABundle: caBytes,
+					CABundle: caBundle,
 				},
 				Rules: []admissionv1.RuleWithOperations{
 					{
@@ -122,7 +130,7 @@ func GetWebhookConfig(serviceLocation types.NamespacedName) admissionv1.Validati
 						Path:      &dbmultiPath,
 						Port:      &port,
 					},
-					CABundle: caBytes,
+					CABundle: caBundle,
 				},
 				Rules: []admissionv1.RuleWithOperations{
 					{
@@ -153,7 +161,7 @@ func GetWebhookConfig(serviceLocation types.NamespacedName) admissionv1.Validati
 						// 1.15 but I am unsure about the intervening versions.
 						Port: &port,
 					},
-					CABundle: caBytes,
+					CABundle: caBundle,
 				},
 				Rules: []admissionv1.RuleWithOperations{
 					{
@@ -187,14 +195,14 @@ func Setup(ctx context.Context, client client.Client, serviceLocation types.Name
 		// After upgrading OLM version after migrating to proper OLM webhooks we don't need that `operator-service` anymore.
 		// By default, the service is created by the operator in createWebhookService below
 		// It will also be useful here if someone decides to disable automatic webhook configuration by the operator.
-		if err := mekoService.DeleteServiceIfItExists(ctx, kubernetesClient.NewClient(client), serviceLocation); err != nil {
+		if err := service.DeleteServiceIfItExists(ctx, kubernetesClient.NewClient(client), serviceLocation); err != nil {
 			log.Warnf("Failed to delete webhook service %v: %w", serviceLocation, err)
 			// we don't want to fail the operator startup if we cannot do the cleanup
 		}
 
 		webhookConfig := admissionv1.ValidatingWebhookConfiguration{
 			ObjectMeta: metav1.ObjectMeta{
-				Name: "mdbpolicy.mongodb.com",
+				Name: getWebhookName(),
 			},
 		}
 		if err := client.Delete(ctx, &webhookConfig); err != nil {
@@ -212,23 +220,28 @@ func Setup(ctx context.Context, client client.Client, serviceLocation types.Name
 		return err
 	}
 
+	caBundle, err := os.ReadFile(filepath.Join(certDirectory, "tls.crt"))
+	if err != nil {
+		return err
+	}
+
 	if err := createWebhookService(ctx, client, serviceLocation, webhookPort, svcSelector); err != nil {
 		return err
 	}
 
-	webhookConfig := GetWebhookConfig(serviceLocation)
-	err := client.Create(ctx, &webhookConfig)
-	if apiErrors.IsAlreadyExists(err) {
+	webhookConfig := GetWebhookConfig(serviceLocation, caBundle)
+	webhookCreateError := client.Create(ctx, &webhookConfig)
+	if apiErrors.IsAlreadyExists(webhookCreateError) {
 		// client.Update results in internal K8s error "Invalid value: 0x0: must be specified for an update"
 		// (see https://github.com/kubernetes/kubernetes/issues/80515)
 		// this fixed in K8s 1.16.0+
-		if err = client.Delete(context.Background(), &webhookConfig); err == nil {
-			err = client.Create(ctx, &webhookConfig)
+		if err := client.Delete(ctx, &webhookConfig); err == nil {
+			webhookCreateError = client.Create(ctx, &webhookConfig)
 		}
 	}
-	if err != nil {
-		log.Warnf("Failed to configure admission webhooks. The operator might not have necessary permissions anymore. " +
-			"Admission webhooks might not work correctly. Ignore this error if the cluster role for the operator was removed deliberately.")
+	if webhookCreateError != nil {
+		log.Warnf("Failed to configure admission webhooks. The operator might not have necessary permissions anymore. "+
+			"Admission webhooks might not work correctly. Ignore this error if the cluster role for the operator was removed deliberately. Error: %s", webhookCreateError)
 		return nil
 	}
 	log.Debugf("Configured ValidatingWebhookConfiguration %s", webhookConfig.Name)

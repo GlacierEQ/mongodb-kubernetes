@@ -12,6 +12,7 @@ from scripts.release.agent.validation import (
     get_working_agent_filename,
     get_working_tools_filename,
 )
+from scripts.release.atomic_pipeline import agent_version_from_custom_url
 
 
 class TestBuildArgumentGeneration(unittest.TestCase):
@@ -65,6 +66,64 @@ class TestValidationFunctions(unittest.TestCase):
         self.agent_version = "13.5.2.7785"
 
 
+class TestBuildArgumentSkipsUnresolvable(unittest.TestCase):
+    """Build-arg generation skips platforms whose agent or tools tarball cannot be resolved
+    (e.g. when an old agent's S3 artifact has aged out). Callers handle the consequences."""
+
+    def setUp(self):
+        self.platforms = ["linux/amd64", "linux/s390x"]
+        self.tools_version = "100.9.5"
+        self.agent_version = "13.5.2.7785"
+
+    @patch("scripts.release.agent.validation._validate_url_exists")
+    def test_generate_tools_build_args_skips_unresolvable_platform(self, mock_validate):
+        mock_validate.side_effect = lambda url, timeout=30: "s390x" not in url
+
+        build_args = generate_tools_build_args(self.platforms, self.tools_version)
+
+        self.assertIn("mongodb_tools_version_amd64", build_args)
+        self.assertNotIn("mongodb_tools_version_s390x", build_args)
+
+    @patch("scripts.release.agent.validation._validate_url_exists")
+    def test_generate_agent_build_args_skips_when_agent_missing_for_platform(self, mock_validate):
+        def side_effect(url, timeout=30):
+            if "automation-agent" in url and "s390x" in url:
+                return False
+            return True
+
+        mock_validate.side_effect = side_effect
+
+        build_args = generate_agent_build_args(self.platforms, self.agent_version, self.tools_version)
+
+        self.assertIn("mongodb_agent_version_amd64", build_args)
+        self.assertIn("mongodb_tools_version_amd64", build_args)
+        self.assertNotIn("mongodb_agent_version_s390x", build_args)
+        self.assertNotIn("mongodb_tools_version_s390x", build_args)
+
+    @patch("scripts.release.agent.validation._validate_url_exists")
+    def test_generate_agent_build_args_skips_when_tools_missing_for_platform(self, mock_validate):
+        def side_effect(url, timeout=30):
+            if "database-tools" in url and "s390x" in url:
+                return False
+            return True
+
+        mock_validate.side_effect = side_effect
+
+        build_args = generate_agent_build_args(self.platforms, self.agent_version, self.tools_version)
+
+        self.assertIn("mongodb_agent_version_amd64", build_args)
+        self.assertNotIn("mongodb_agent_version_s390x", build_args)
+        self.assertNotIn("mongodb_tools_version_s390x", build_args)
+
+    def test_generate_tools_build_args_raises_for_unknown_platform(self):
+        with self.assertRaisesRegex(RuntimeError, r"unknown/arch"):
+            generate_tools_build_args(["unknown/arch"], self.tools_version)
+
+    def test_generate_agent_build_args_raises_for_unknown_platform(self):
+        with self.assertRaisesRegex(RuntimeError, r"unknown/arch"):
+            generate_agent_build_args(["unknown/arch"], self.agent_version, self.tools_version)
+
+
 class TestPlatformAvailability(unittest.TestCase):
     """Test cases for platform availability functions."""
 
@@ -105,6 +164,28 @@ class TestPlatformAvailability(unittest.TestCase):
 
         filename = get_working_tools_filename(self.tools_version, "invalid/platform")
         self.assertEqual(filename, "")
+
+
+class TestCustomAgentVersion(unittest.TestCase):
+    """The operator derives the Agent image tag from the custom URL filename."""
+
+    url = (
+        "https://mciuploads.s3.amazonaws.com/mms-automation/mongodb-mms-build-agent/builds/patches/"
+        "6aec7805bec40d0007fe0ae1/automation-agent/local/"
+        "mongodb-mms-automation-agent-110.0.0.9427-1.rhel8_x86_64.tar.gz"
+    )
+
+    def test_version_from_url(self):
+        self.assertEqual("110.0.0.9427-1", agent_version_from_custom_url(self.url))
+
+    def test_version_from_url_without_revision(self):
+        url = "https://example.com/mongodb-mms-automation-agent-13.5.2.7785.rhel8_x86_64.tar.gz"
+
+        self.assertEqual("13.5.2.7785", agent_version_from_custom_url(url))
+
+    def test_rejects_filename_without_version(self):
+        with self.assertRaisesRegex(ValueError, "custom Agent URL filename"):
+            agent_version_from_custom_url("https://example.com/agent.tar.gz")
 
 
 class TestIntegration(unittest.TestCase):

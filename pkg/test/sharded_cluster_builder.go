@@ -1,13 +1,13 @@
 package test
 
 import (
-	v12 "k8s.io/api/core/v1"
-	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-	"github.com/mongodb/mongodb-kubernetes/api/v1/mdb"
-	"github.com/mongodb/mongodb-kubernetes/api/v1/status"
+	v1 "github.com/mongodb/mongodb-kubernetes/api/mongodb/v1"
+	"github.com/mongodb/mongodb-kubernetes/api/mongodb/v1/mdb"
+	"github.com/mongodb/mongodb-kubernetes/api/mongodb/v1/status"
 	"github.com/mongodb/mongodb-kubernetes/controllers/operator/mock"
-	"github.com/mongodb/mongodb-kubernetes/mongodb-community-operator/api/v1/common"
 	"github.com/mongodb/mongodb-kubernetes/pkg/util"
 )
 
@@ -31,7 +31,7 @@ func DefaultClusterBuilder() *ClusterBuilder {
 
 	spec := mdb.MongoDbSpec{
 		DbCommonSpec: mdb.DbCommonSpec{
-			Persistent: util.BooleanRef(false),
+			Persistent: new(false),
 			ConnectionSpec: mdb.ConnectionSpec{
 				SharedConnectionSpec: mdb.SharedConnectionSpec{
 					OpsManagerConfig: &mdb.PrivateCloudConfig{
@@ -63,7 +63,7 @@ func DefaultClusterBuilder() *ClusterBuilder {
 	}
 
 	resource := &mdb.MongoDB{
-		ObjectMeta: v1.ObjectMeta{Name: SCBuilderDefaultName, Namespace: mock.TestNamespace},
+		ObjectMeta: metav1.ObjectMeta{Name: SCBuilderDefaultName, Namespace: mock.TestNamespace},
 		Status:     status,
 		Spec:       spec,
 	}
@@ -126,6 +126,14 @@ func (b *ClusterBuilder) SetSecurity(security mdb.Security) *ClusterBuilder {
 	return b
 }
 
+func (b *ClusterBuilder) SetRoles(roles []mdb.MongoDBRole) *ClusterBuilder {
+	if b.Spec.Security == nil {
+		b.Spec.Security = &mdb.Security{}
+	}
+	b.Spec.Security.Roles = roles
+	return b
+}
+
 func (b *ClusterBuilder) EnableTLS() *ClusterBuilder {
 	if b.Spec.Security == nil || b.Spec.Security.TLSConfig == nil {
 		return b.SetSecurity(mdb.Security{TLSConfig: &mdb.TLSConfig{Enabled: true}})
@@ -173,17 +181,12 @@ func (b *ClusterBuilder) EnableAuth() *ClusterBuilder {
 	return b
 }
 
-func (b *ClusterBuilder) SetAuthModes(modes []mdb.AuthMode) *ClusterBuilder {
-	b.Spec.Security.Authentication.Modes = modes
-	return b
-}
-
 func (b *ClusterBuilder) EnableX509InternalClusterAuth() *ClusterBuilder {
 	b.Spec.Security.Authentication.InternalCluster = util.X509
 	return b
 }
 
-func (b *ClusterBuilder) SetShardPodSpec(spec v12.PodTemplateSpec) *ClusterBuilder {
+func (b *ClusterBuilder) SetShardPodSpec(spec corev1.PodTemplateSpec) *ClusterBuilder {
 	if b.Spec.ShardPodSpec == nil {
 		b.Spec.ShardPodSpec = &mdb.MongoDbPodSpec{}
 	}
@@ -191,7 +194,7 @@ func (b *ClusterBuilder) SetShardPodSpec(spec v12.PodTemplateSpec) *ClusterBuild
 	return b
 }
 
-func (b *ClusterBuilder) SetPodConfigSvrSpecTemplate(spec v12.PodTemplateSpec) *ClusterBuilder {
+func (b *ClusterBuilder) SetPodConfigSvrSpecTemplate(spec corev1.PodTemplateSpec) *ClusterBuilder {
 	if b.Spec.ConfigSrvPodSpec == nil {
 		b.Spec.ConfigSrvPodSpec = &mdb.MongoDbPodSpec{}
 	}
@@ -199,7 +202,7 @@ func (b *ClusterBuilder) SetPodConfigSvrSpecTemplate(spec v12.PodTemplateSpec) *
 	return b
 }
 
-func (b *ClusterBuilder) SetMongosPodSpecTemplate(spec v12.PodTemplateSpec) *ClusterBuilder {
+func (b *ClusterBuilder) SetMongosPodSpecTemplate(spec corev1.PodTemplateSpec) *ClusterBuilder {
 	if b.Spec.MongosPodSpec == nil {
 		b.Spec.MongosPodSpec = &mdb.MongoDbPodSpec{}
 	}
@@ -207,7 +210,7 @@ func (b *ClusterBuilder) SetMongosPodSpecTemplate(spec v12.PodTemplateSpec) *Clu
 	return b
 }
 
-func (b *ClusterBuilder) SetShardSpecificPodSpecTemplate(specs []v12.PodTemplateSpec) *ClusterBuilder {
+func (b *ClusterBuilder) SetShardSpecificPodSpecTemplate(specs []corev1.PodTemplateSpec) *ClusterBuilder {
 	if b.Spec.ShardSpecificPodSpec == nil {
 		b.Spec.ShardSpecificPodSpec = make([]mdb.MongoDbPodSpec, 0)
 	}
@@ -215,7 +218,7 @@ func (b *ClusterBuilder) SetShardSpecificPodSpecTemplate(specs []v12.PodTemplate
 	mongoDBPodSpec := make([]mdb.MongoDbPodSpec, len(specs))
 
 	for n, e := range specs {
-		mongoDBPodSpec[n] = mdb.MongoDbPodSpec{PodTemplateWrapper: common.PodTemplateSpecWrapper{
+		mongoDBPodSpec[n] = mdb.MongoDbPodSpec{PodTemplateWrapper: v1.PodTemplateSpecWrapper{
 			PodTemplate: &e,
 		}}
 	}
@@ -251,6 +254,11 @@ func (b *ClusterBuilder) SetShardClusterSpec(clusterSpecList mdb.ClusterSpecList
 
 func (b *ClusterBuilder) SetShardOverrides(override []mdb.ShardOverride) *ClusterBuilder {
 	b.Spec.ShardOverrides = override
+	return b
+}
+
+func (b *ClusterBuilder) SetShardNameOverrides(overrides []mdb.ShardNameOverride) *ClusterBuilder {
+	b.Spec.ShardNameOverrides = overrides
 	return b
 }
 
@@ -291,6 +299,27 @@ func (b *ClusterBuilder) SetExternalAccessDomain(externalDomains ClusterDomains)
 		}
 		b.Spec.ExternalAccessConfiguration.ExternalDomain = &externalDomains.SingleClusterDomain
 	}
+	return b
+}
+
+// SetPerTierExternalAccessDomains sets spec.<tier>.externalAccess.externalDomain on all three tiers.
+// Unlike SetExternalAccessDomain this is topology independent: the per-tier field is honoured in both
+// single-cluster and multi-cluster.
+func (b *ClusterBuilder) SetPerTierExternalAccessDomains(externalDomains ClusterDomains) *ClusterBuilder {
+	setDomain := func(component *mdb.ShardedClusterComponentSpec, domain string) {
+		if len(domain) == 0 {
+			return
+		}
+		if component.ExternalAccessConfiguration == nil {
+			component.ExternalAccessConfiguration = &mdb.ExternalAccessConfiguration{}
+		}
+		component.ExternalAccessConfiguration.ExternalDomain = &domain
+	}
+
+	setDomain(b.Spec.ConfigSrvSpec, externalDomains.ConfigServerExternalDomain)
+	setDomain(b.Spec.ShardSpec, externalDomains.ShardsExternalDomain)
+	setDomain(b.Spec.MongosSpec, externalDomains.MongosExternalDomain)
+
 	return b
 }
 

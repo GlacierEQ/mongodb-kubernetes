@@ -13,11 +13,7 @@ from kubetester.operator import Operator
 from kubetester.phase import Phase
 from pytest import fixture, mark
 from tests import test_logger
-from tests.conftest import (
-    get_multi_cluster_operator,
-    is_multi_cluster,
-    log_deployments_info,
-)
+from tests.conftest import get_multi_cluster_operator, is_multi_cluster, log_deployments_info
 from tests.constants import (
     LEGACY_MULTI_CLUSTER_OPERATOR_NAME,
     LEGACY_OPERATOR_NAME,
@@ -27,15 +23,23 @@ from tests.constants import (
     OPERATOR_NAME,
 )
 from tests.multicluster.conftest import cluster_spec_list
-from tests.multicluster_appdb.multicluster_appdb_upgrade_downgrade_v1_27_to_mck import (
-    assert_cm_expected_data,
-)
+from tests.multicluster_appdb.multicluster_appdb_upgrade_downgrade_v1_27_to_mck import assert_cm_expected_data
 from tests.upgrades import downscale_operator_deployment
 
 logger = test_logger.get_test_logger(__name__)
 
 RS_NAME = "my-replica-set"
 CERT_PREFIX = "prefix"
+
+# AC process names recorded while the legacy MEKO operator owns the deployment. MEKO predates
+# the k8s/{namespace}/{pod} process naming introduced in MCK 1.12.0, so the Automation Config
+# holds legacy bare pod names. The upgraded operator must keep them on existing deployments
+# instead of renaming to the new scheme.
+process_names_before_upgrade: set = set()
+
+
+def get_ac_process_names(replica_set: MongoDB) -> set:
+    return {p["name"] for p in replica_set.get_automation_config_tester().get_all_processes()}
 
 
 @fixture(scope="module")
@@ -53,7 +57,7 @@ def replica_set(
     central_cluster_client: client.ApiClient,
 ) -> MongoDB:
     if is_multi_cluster():
-        resource = MongoDBMulti.from_yaml(
+        resource: MongoDB = MongoDBMulti.from_yaml(
             yaml_fixture("mongodb-multi-cluster.yaml"),
             "multi-replica-set",
             namespace,
@@ -62,13 +66,10 @@ def replica_set(
         resource["spec"]["persistent"] = False
         resource["spec"]["clusterSpecList"] = cluster_spec_list(member_cluster_names, [1, 1, 1])
 
-        if try_load(resource):
-            return resource
-
         resource.api = kubernetes.client.CustomObjectsApi(central_cluster_client)
         resource.set_architecture_annotation()
 
-        resource.update()
+        try_load(resource)
         return resource
     else:
         resource = MongoDB.from_yaml(
@@ -94,22 +95,29 @@ def replica_set(
             "modes": ["SCRAM"],
         }
 
-        if try_load(resource):
-            return resource
-        return resource.create()
+        try_load(resource)
+        return resource
 
 
 # Installs the latest officially released version of MEKO, from Quay
 @mark.e2e_meko_mck_upgrade
 def test_install_latest_official_operator(official_meko_operator: Operator, namespace: str):
-    official_meko_operator.assert_is_running()
+    official_meko_operator.wait_for_operator_ready()
     # Dumping deployments in logs ensures we are using the correct operator version
     log_deployments_info(namespace)
 
 
 @mark.e2e_meko_mck_upgrade
 def test_install_replicaset(replica_set: MongoDB):
+    replica_set.update()
     replica_set.assert_reaches_phase(phase=Phase.Running, timeout=1000 if is_multi_cluster() else 600)
+
+
+@mark.e2e_meko_mck_upgrade
+def test_record_process_names_before_upgrade(replica_set: MongoDB):
+    process_names_before_upgrade.update(get_ac_process_names(replica_set))
+    assert process_names_before_upgrade
+    assert not any(name.startswith("k8s/") for name in process_names_before_upgrade)
 
 
 @mark.e2e_meko_mck_upgrade
@@ -147,7 +155,7 @@ def test_upgrade_operator(
             name=OPERATOR_NAME,
         )
         operator.install()
-    operator.assert_is_running()
+    operator.wait_for_operator_ready()
     log_deployments_info(namespace)
 
 
@@ -155,6 +163,13 @@ def test_upgrade_operator(
 def test_replicaset_reconciled(replica_set: MongoDB):
     replica_set.assert_abandons_phase(phase=Phase.Running, timeout=300)
     replica_set.assert_reaches_phase(phase=Phase.Running, timeout=800)
+
+
+@mark.e2e_meko_mck_upgrade
+def test_process_names_unchanged_after_upgrade(replica_set: MongoDB):
+    current = get_ac_process_names(replica_set)
+    assert current == process_names_before_upgrade
+    assert not any(name.startswith("k8s/") for name in current)
 
 
 @mark.e2e_meko_mck_upgrade
@@ -171,7 +186,7 @@ def test_operator_still_running(namespace: str, central_cluster_client: client.A
         namespace=namespace,
     )
     logger.info(f"Checking status of operator '{operator_name}' in namespace '{namespace}'")
-    operator_instance.assert_is_running()
+    operator_instance.wait_for_operator_ready()
     log_deployments_info(namespace)
 
     if is_multi_cluster():

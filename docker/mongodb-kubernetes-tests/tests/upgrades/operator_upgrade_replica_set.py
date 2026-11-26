@@ -1,3 +1,4 @@
+from kubetester import try_load
 from kubetester.certs import create_mongodb_tls_certs
 from kubetester.kubetester import KubernetesTester
 from kubetester.kubetester import fixture as yaml_fixture
@@ -14,6 +15,14 @@ USER_PASSWORD = "/qwerty@!#:"
 CERT_PREFIX = "prefix"
 
 logger = test_logger.get_test_logger(__name__)
+
+# AC process names recorded while the old operator owns the deployment. The upgraded operator
+# must keep the existing process names unchanged instead of renaming them.
+process_names_before_upgrade: set = set()
+
+
+def get_ac_process_names() -> set:
+    return {p["name"] for p in KubernetesTester.get_automation_config()["processes"]}
 
 
 @fixture(scope="module")
@@ -51,7 +60,8 @@ def replica_set(
         "modes": ["SCRAM"],
     }
 
-    return resource.create()
+    try_load(resource)
+    return resource
 
 
 @fixture(scope="module")
@@ -75,22 +85,31 @@ def replica_set_user(replica_set: MongoDB) -> MongoDBUser:
         },
     )
 
-    yield resource.create()
+    try_load(resource)
+    return resource
 
 
 @mark.e2e_operator_upgrade_replica_set
 def test_install_latest_official_operator(official_operator: Operator):
-    official_operator.assert_is_running()
+    official_operator.wait_for_operator_ready()
 
 
 @mark.e2e_operator_upgrade_replica_set
 def test_install_replicaset(replica_set: MongoDB):
+    replica_set.update()
     replica_set.assert_reaches_phase(phase=Phase.Running)
 
 
 @mark.e2e_operator_upgrade_replica_set
 def test_replicaset_user_created(replica_set_user: MongoDBUser):
+    replica_set_user.update()
     replica_set_user.assert_reaches_phase(Phase.Updated)
+
+
+@mark.e2e_operator_upgrade_replica_set
+def test_record_process_names_before_upgrade():
+    process_names_before_upgrade.update(get_ac_process_names())
+    assert process_names_before_upgrade
 
 
 @mark.e2e_operator_upgrade_replica_set
@@ -98,13 +117,19 @@ def test_upgrade_operator(namespace: str, operator_installation_config: dict[str
     operator = get_default_operator(
         namespace, operator_installation_config=operator_installation_config, apply_crds_first=True
     )
-    operator.assert_is_running()
+    operator.wait_for_operator_ready()
 
 
 @mark.e2e_operator_upgrade_replica_set
 def test_replicaset_reconciled(replica_set: MongoDB):
     replica_set.assert_abandons_phase(phase=Phase.Running, timeout=300)
     replica_set.assert_reaches_phase(phase=Phase.Running, timeout=800)
+
+
+@mark.e2e_operator_upgrade_replica_set
+def test_process_names_unchanged_after_upgrade():
+    current = get_ac_process_names()
+    assert current == process_names_before_upgrade
 
 
 @mark.e2e_operator_upgrade_replica_set

@@ -11,10 +11,9 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	corev1 "k8s.io/api/core/v1"
-	apiErrors "k8s.io/apimachinery/pkg/api/errors"
 
-	kubernetesClient "github.com/mongodb/mongodb-kubernetes/mongodb-community-operator/pkg/kube/client"
-	"github.com/mongodb/mongodb-kubernetes/mongodb-community-operator/pkg/kube/secret"
+	kubernetesClient "github.com/mongodb/mongodb-kubernetes/pkg/kube/client"
+	"github.com/mongodb/mongodb-kubernetes/pkg/kube/secret"
 	"github.com/mongodb/mongodb-kubernetes/pkg/vault"
 )
 
@@ -27,6 +26,19 @@ var _ SecretClientInterface = (*SecretClient)(nil)
 type SecretClient struct {
 	VaultClient *vault.VaultClient
 	KubeClient  kubernetesClient.KubernetesSecretClient
+}
+
+// WithVaultClient returns a client that keeps this client's Kubernetes access but reads Vault
+// secrets through vaultClient. Member cluster clients carry no Vault client because Vault is not
+// supported for multi-cluster databases. Single-cluster sharded clusters and AppDBs still read
+// the agent credential from Vault, so they compose the member cluster's Kubernetes client with
+// the operator's Vault client.
+func (r SecretClient) WithVaultClient(vaultClient *vault.VaultClient) SecretClient {
+	if r.VaultClient != nil {
+		return r
+	}
+	r.VaultClient = vaultClient
+	return r
 }
 
 func namespacedNameToVaultPath(nsName types.NamespacedName, basePath string) string {
@@ -95,11 +107,11 @@ func (r SecretClient) ReadBinarySecret(ctx context.Context, secretName types.Nam
 func (r SecretClient) PutSecret(ctx context.Context, s corev1.Secret, basePath string) error {
 	if vault.IsVaultSecretBackend() {
 		secretPath := namespacedNameToVaultPath(secretNamespacedName(s), basePath)
-		secretData := map[string]interface{}{}
+		secretData := map[string]any{}
 		for k, v := range s.Data {
 			secretData[k] = string(v)
 		}
-		data := map[string]interface{}{
+		data := map[string]any{
 			"data": secretData,
 		}
 		return r.VaultClient.PutSecret(secretPath, data)
@@ -112,11 +124,11 @@ func (r SecretClient) PutSecret(ctx context.Context, s corev1.Secret, basePath s
 func (r SecretClient) PutBinarySecret(ctx context.Context, s corev1.Secret, basePath string) error {
 	if vault.IsVaultSecretBackend() {
 		secretPath := namespacedNameToVaultPath(secretNamespacedName(s), basePath)
-		secretData := map[string]interface{}{}
+		secretData := map[string]any{}
 		for k, v := range s.Data {
 			secretData[k] = base64.StdEncoding.EncodeToString(v)
 		}
-		data := map[string]interface{}{
+		data := map[string]any{
 			"data": secretData,
 		}
 		return r.VaultClient.PutSecret(secretPath, data)
@@ -136,16 +148,12 @@ func (r SecretClient) PutSecretIfChanged(ctx context.Context, s corev1.Secret, b
 		if err != nil || !reflect.DeepEqual(secret, DataToStringData(s.Data)) {
 			return r.PutSecret(ctx, s, basePath)
 		}
+		// The Vault copy is already up to date. We must not fall through to the Kubernetes
+		// write below: on a Vault backend the secret is only ever meant to live in Vault.
+		return nil
 	}
 
 	return secret.CreateOrUpdateIfNeeded(ctx, r.KubeClient, s)
-}
-
-func SecretNotExist(err error) bool {
-	if err == nil {
-		return false
-	}
-	return apiErrors.IsNotFound(err) || strings.Contains(err.Error(), "secret not found")
 }
 
 // These methods implement the secretGetterUpdateCreateDeleter interface from community.

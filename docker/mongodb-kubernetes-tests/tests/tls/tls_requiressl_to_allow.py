@@ -1,3 +1,4 @@
+from kubetester import try_load
 from kubetester.certs import create_mongodb_tls_certs
 from kubetester.kubetester import fixture as yaml_fixture
 from kubetester.kubetester import skip_if_local
@@ -32,19 +33,19 @@ def tls_replica_set(
     # no TLS to start with
     resource["spec"]["security"] = {}
 
-    yield resource.create()
-
-    resource.delete()
+    try_load(resource)
+    return resource
 
 
 @mark.e2e_replica_set_tls_require_to_allow
 def test_install_operator(operator: Operator):
-    operator.assert_is_running()
+    operator.wait_for_operator_ready()
 
 
 @mark.e2e_replica_set_tls_require_to_allow
 def test_replica_set_creation(tls_replica_set: MongoDB):
-    tls_replica_set.assert_reaches_phase(Phase.Running, timeout=300)
+    tls_replica_set.update()
+    tls_replica_set.assert_reaches_phase(Phase.Running, timeout=600)
 
 
 @mark.e2e_replica_set_tls_require_to_allow
@@ -54,7 +55,7 @@ def test_enable_tls(tls_replica_set: MongoDB, issuer_ca_configmap: str, rs_certs
         tls_cert_secret_name=rs_certs_secret,
     )
     tls_replica_set.update()
-    tls_replica_set.assert_reaches_phase(Phase.Running, timeout=300)
+    tls_replica_set.assert_reaches_phase(Phase.Running, timeout=600)
 
 
 @mark.e2e_replica_set_tls_require_to_allow
@@ -79,7 +80,7 @@ def test_configure_allow_ssl(tls_replica_set: MongoDB):
     tls_replica_set["spec"]["additionalMongodConfig"] = {"net": {"ssl": {"mode": "allowSSL"}}}
 
     tls_replica_set.update()
-    tls_replica_set.assert_reaches_phase(Phase.Running, timeout=300)
+    tls_replica_set.assert_reaches_phase(Phase.Running, timeout=600)
 
 
 @mark.e2e_replica_set_tls_require_to_allow

@@ -13,22 +13,12 @@ import kubernetes
 from kubeobject import CustomObject
 from kubernetes import client
 from kubernetes.client.rest import ApiException
-from kubetester import (
-    create_secret,
-    delete_secret,
-    kubetester,
-    random_k8s_name,
-    read_secret,
-)
-from kubetester.kubetester import KubernetesTester
+from kubetester import create_secret, delete_secret, random_k8s_name, read_secret
+from kubetester.kubetester import KubernetesTester, run_periodically
 from kubetester.phase import Phase
 from opentelemetry import trace
 from tests import test_logger
-from tests.vaultintegration import (
-    store_secret_in_vault,
-    vault_namespace_name,
-    vault_sts_name,
-)
+from tests.vaultintegration import store_secret_in_vault, vault_namespace_name, vault_sts_name
 
 TRACER = trace.get_tracer("evergreen-agent")
 logger = test_logger.get_test_logger(__name__)
@@ -91,14 +81,14 @@ class Issuer(IssuerType, WaitForConditions):
     Reason = "KeyPairVerified"
 
 
-class ClusterIssuer(ClusterIssuerType, WaitForConditions):
+class ClusterIssuer(ClusterIssuerType, WaitForConditions):  # type: ignore[valid-type, misc]
     Reason = "KeyPairVerified"
 
 
 def generate_cert(
     namespace: str,
-    pod: str,
-    dns: str,
+    pod: str | list[str],
+    dns: str | list[str],
     issuer: str,
     spec: Optional[Dict] = None,
     additional_domains: Optional[List[str]] = None,
@@ -110,7 +100,10 @@ def generate_cert(
     dns_list: Optional[List[str]] = None,
     common_name: Optional[str] = None,
     clusterwide: bool = False,
+    ready_timeout: Optional[int] = None,
 ) -> str:
+    if ready_timeout is not None and ready_timeout <= 0:
+        raise ValueError("Certificate readiness timeout must be positive")
     if spec is None:
         spec = dict()
 
@@ -123,15 +116,18 @@ def generate_cert(
     cert = Certificate(namespace=namespace, name=secret_name)
 
     if multi_cluster_mode:
-        dns_names = dns_list
+        dns_names = dns_list if dns_list is not None else []
     else:
-        dns_names = [dns]
+        dns_names = dns if isinstance(dns, list) else [dns]
 
     if not multi_cluster_mode:
-        dns_names.append(pod)
+        if isinstance(pod, list):
+            dns_names.extend(pod)
+        else:
+            dns_names.append(pod)
 
     if additional_domains is not None:
-        dns_names += additional_domains
+        dns_names = dns_names + additional_domains
 
     issuerRef = {"name": issuer, "kind": "Issuer"}
     if clusterwide:
@@ -156,7 +152,12 @@ def generate_cert(
     cert.api = kubernetes.client.CustomObjectsApi(api_client=api_client)
     cert.update()
     print(f"Waiting for certificate to become ready: {cert}")
-    cert.block_until_ready()
+    if ready_timeout is None:
+        cert.block_until_ready()
+    else:
+        run_periodically(
+            lambda: bool(cert.is_ready()), timeout=ready_timeout, sleep_time=2, msg=f"certificate {secret_name}"
+        )
 
     if secret_backend == "Vault":
         path = "secret/mongodbenterprise/"
@@ -186,8 +187,8 @@ def create_tls_certs(
     namespace: str,
     resource_name: str,
     replicas: int = 3,
-    replicas_cluster_distribution: Optional[List[int]] = None,
-    service_name: str = None,
+    replicas_cluster_distribution: Optional[List[Optional[int]]] = None,
+    service_name: Optional[str] = None,
     spec: Optional[Dict] = None,
     secret_name: Optional[str] = None,
     additional_domains: Optional[List[str]] = None,
@@ -196,6 +197,8 @@ def create_tls_certs(
     common_name: Optional[str] = None,
     process_hostnames: Optional[List[str]] = None,
     clusterwide: bool = False,
+    api_client: Optional[kubernetes.client.ApiClient] = None,
+    ready_timeout: Optional[int] = None,
 ) -> str:
     """
     :param process_hostnames: set for TLS certificate to contain only given domains
@@ -238,6 +241,8 @@ def create_tls_certs(
         vault_subpath=vault_subpath,
         common_name=common_name,
         clusterwide=clusterwide,
+        api_client=api_client,
+        ready_timeout=ready_timeout,
     )
     return cert_secret_name
 
@@ -318,8 +323,8 @@ def create_mongodb_tls_certs(
     resource_name: str,
     bundle_secret_name: str,
     replicas: int = 3,
-    replicas_cluster_distribution: Optional[List[int]] = None,
-    service_name: str = None,
+    replicas_cluster_distribution: Optional[List[Optional[int]]] = None,
+    service_name: Optional[str] = None,
     spec: Optional[Dict] = None,
     additional_domains: Optional[List[str]] = None,
     secret_backend: Optional[str] = None,
@@ -352,7 +357,7 @@ def create_mongodb_tls_certs(
 def multi_cluster_service_fqdns(
     resource_name: str,
     namespace: str,
-    external_domain: str,
+    external_domain: Optional[str],
     cluster_index: int,
     replicas: int,
 ) -> List[str]:
@@ -384,11 +389,14 @@ def create_x509_mongodb_tls_certs(
     resource_name: str,
     bundle_secret_name: str,
     replicas: int = 3,
-    replicas_cluster_distribution: Optional[List[int]] = None,
-    service_name: str = None,
+    replicas_cluster_distribution: Optional[List[Optional[int]]] = None,
+    service_name: Optional[str] = None,
+    spec: Optional[Dict] = None,
     additional_domains: Optional[List[str]] = None,
     secret_backend: Optional[str] = None,
     vault_subpath: Optional[str] = None,
+    process_hostnames: Optional[List[str]] = None,
+    clusterwide: bool = False,
 ) -> str:
     spec = get_mongodb_x509_subject(namespace)
 
@@ -404,6 +412,8 @@ def create_x509_mongodb_tls_certs(
         additional_domains=additional_domains,
         secret_backend=secret_backend,
         vault_subpath=vault_subpath,
+        process_hostnames=process_hostnames,
+        clusterwide=clusterwide,
     )
 
 
@@ -494,9 +504,10 @@ def create_sharded_cluster_certs(
     additional_domains: Optional[List[str]] = None,
     secret_prefix: Optional[str] = None,
     secret_backend: Optional[str] = None,
-    shard_distribution: Optional[List[int]] = None,
-    mongos_distribution: Optional[List[int]] = None,
-    config_srv_distribution: Optional[List[int]] = None,
+    shard_distribution: Optional[List[Optional[int]]] = None,
+    mongos_distribution: Optional[List[Optional[int]]] = None,
+    config_srv_distribution: Optional[List[Optional[int]]] = None,
+    mongos_service_dns_names: Optional[List[str]] = None,
 ):
     cert_generation_func = create_mongodb_tls_certs
     if x509_certs:
@@ -583,9 +594,8 @@ def create_sharded_cluster_certs(
             secret_backend=secret_backend,
         )
 
-    additional_domains_for_mongos = None
+    additional_domains_for_mongos = []
     if additional_domains is not None:
-        additional_domains_for_mongos = []
         for domain in additional_domains:
             if mongos_distribution is None:
                 for pod_idx in range(mongos):
@@ -594,6 +604,10 @@ def create_sharded_cluster_certs(
                 for cluster_idx, pod_count in enumerate(mongos_distribution):
                     for pod_idx in range(pod_count or 0):
                         additional_domains_for_mongos.append(f"{resource_name}-mongos-{cluster_idx}-{pod_idx}.{domain}")
+
+    # Add service DNS names directly (e.g., for mongot to connect to mongos service)
+    if mongos_service_dns_names is not None:
+        additional_domains_for_mongos.extend(mongos_service_dns_names)
 
     secret_name = f"{resource_name}-mongos-cert"
     if secret_prefix is not None:
@@ -606,7 +620,7 @@ def create_sharded_cluster_certs(
         service_name=resource_name + "-svc",
         replicas=mongos,
         replicas_cluster_distribution=mongos_distribution,
-        additional_domains=additional_domains_for_mongos,
+        additional_domains=additional_domains_for_mongos if additional_domains_for_mongos else None,
         secret_backend=secret_backend,
     )
 
@@ -733,32 +747,32 @@ def yield_existing_csrs(csr_names: List[str], timeout: int = 300) -> Generator[s
 
 @TRACER.start_as_current_span("assert_certificate_rotation")
 def rotate_and_assert_certificates(mdb, namespace, certificate_name):
-    """
-    Verifies certificate rotation completes successfully.
-
-    Rotates the specified certificate and validates that:
-    1. Automation config version increases, as cert changes causes a new ac version
-    2. All MongoDB processes reach the new goal version
-    3. MongoDB instance returns/stays to Running state
-
-    """
-
+    """Wait for a reissued certificate and all processes to apply the updated automation config."""
+    cert = Certificate(name=certificate_name, namespace=namespace).load()
+    secret_name = cert["spec"]["secretName"]
+    old_certificate = read_secret(namespace, secret_name)["tls.crt"]
     old_ac_version = KubernetesTester.get_automation_config()["version"]
-    rotate_cert(namespace, certificate_name, should_block_until_ready=True)
+    rotate_cert(namespace, certificate_name)
 
-    # Create named function to check version and process status
-    def check_version_increased():
+    def rotation_applied():
+        if read_secret(namespace, secret_name)["tls.crt"] == old_certificate:
+            return False
 
-        current_version = KubernetesTester.get_automation_config()["version"]
-        version_increased = current_version > old_ac_version
+        automation_config = KubernetesTester.get_automation_config()
+        version = automation_config["version"]
+        if version <= old_ac_version:
+            return False
 
-        return version_increased
+        automation_status = KubernetesTester.get_automation_status()
+        expected_processes = {process["name"] for process in automation_config["processes"]}
+        processes = automation_status["processes"]
+        return (
+            bool(expected_processes)
+            and automation_status["goalVersion"] == version
+            and {process["name"] for process in processes} == expected_processes
+            and all(process["lastGoalVersionAchieved"] == version for process in processes)
+        )
 
-    timeout = 600
-    KubernetesTester.wait_until(
-        check_version_increased,
-        timeout=timeout,
-    )
-    kubetester.wait_processes_ready()
+    run_periodically(rotation_applied, timeout=1200, sleep_time=5, msg=f"{certificate_name}: certificate rotation")
 
     mdb.assert_reaches_phase(Phase.Running, timeout=1200)

@@ -7,8 +7,8 @@ import (
 	"golang.org/x/xerrors"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
-	"github.com/mongodb/mongodb-kubernetes/api/v1/status"
-	"github.com/mongodb/mongodb-kubernetes/mongodb-community-operator/pkg/util/apierrors"
+	"github.com/mongodb/mongodb-kubernetes/api/mongodb/v1/status"
+	"github.com/mongodb/mongodb-kubernetes/pkg/util/apierrors"
 )
 
 // failedStatus indicates that the reconciliation process must be suspended and CR should get "Pending" status
@@ -19,7 +19,7 @@ type failedStatus struct {
 	err error
 }
 
-func Failed(err error, params ...interface{}) *failedStatus {
+func Failed(err error, params ...any) *failedStatus {
 	return &failedStatus{commonStatus: newCommonStatus(err.Error(), params...), err: err, retryInSeconds: 10}
 }
 
@@ -37,7 +37,7 @@ func (f *failedStatus) ReconcileResult() (reconcile.Result, error) {
 	return reconcile.Result{RequeueAfter: time.Second * time.Duration(f.retryInSeconds)}, nil
 }
 
-func (f *failedStatus) WithAdditionalOptions(options []status.Option) *failedStatus {
+func (f *failedStatus) WithAdditionalOptions(options ...status.Option) *failedStatus {
 	f.options = options
 	return f
 }

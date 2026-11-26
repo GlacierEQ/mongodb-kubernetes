@@ -1,7 +1,6 @@
 package util
 
 import (
-	"strings"
 	"time"
 )
 
@@ -71,7 +70,9 @@ const (
 
 	// EnvVarDebug is used to decide whether we want to start the agent in debug mode
 	EnvVarDebug            = "MDB_AGENT_DEBUG"
+	EnvVarDebugImage       = "MDB_AGENT_DEBUG_IMAGE"
 	EnvVarAgentVersion     = "MDB_AGENT_VERSION"
+	EnvVarCustomAgentURL   = "MDB_CUSTOM_AGENT_URL"
 	EnvVarMultiClusterMode = "MULTI_CLUSTER_MODE"
 
 	// EnvVarSSLRequireValidMMSCertificates bla bla
@@ -89,6 +90,7 @@ const (
 	BackupDaemonContainerName      = "mongodb-backup-daemon"
 	DatabaseContainerName          = "mongodb-enterprise-database"
 	AgentContainerName             = "mongodb-agent"
+	MongodbContainerName           = "mongod"
 	AgentContainerUtilitiesName    = "mongodb-agent-operator-utilities"
 	InitOpsManagerContainerName    = "mongodb-kubernetes-init-ops-manager"
 	PvcNameData                    = "data"
@@ -112,12 +114,12 @@ const (
 	KMIPClientSecretNamePrefix     = "kmip-client-" //nolint
 	KMIPCAFileInContainer          = KMIPServerCAHome + "/ca.pem"
 	PvcMms                         = "mongodb-mms-automation"
-	PvcMmsMountPath                = "/var/lib/mongodb-mms-automation"
+	DefaultPvcMmsMountPath         = "/var/lib/mongodb-mms-automation"
 	PvMms                          = "agent"
-	AgentDownloadsDir              = PvcMmsMountPath + "/downloads"
-	AgentAuthenticationKeyfilePath = PvcMmsMountPath + "/keyfile"
+	AgentDownloadsDir              = DefaultPvcMmsMountPath + "/downloads"
+	AgentAuthenticationKeyfilePath = DefaultPvcMmsMountPath + "/keyfile"
 	AutomationConfigFilePath       = PvcMountPathData + "/automation-mongod.conf"
-	MongosConfigFileDirPath        = PvcMmsMountPath + "/workspace"
+	MongosConfigFileDirPath        = DefaultPvcMmsMountPath + "/workspace"
 
 	MmsPemKeyFileDirInContainer  = "/opt/mongodb/mms/secrets"
 	AppDBMmsCaFileDirInContainer = "/opt/mongodb/mms/ca/"
@@ -176,35 +178,63 @@ const (
 
 	// AutomationAgentKeyFilePathInContainer is the default path of the keyfile and should be
 	// kept as is for the same reason as above
-	AutomationAgentKeyFilePathInContainer = PvcMmsMountPath + "/keyfile"
+	AutomationAgentKeyFilePathInContainer = DefaultPvcMmsMountPath + "/keyfile"
 
 	// Operator Env configuration properties. Please note that when adding environment variables to this list,
 	// make sure you append them to util.go:PrintEnvVars function's `printableEnvPrefixes` if you need the
 	// new variable to be printed at operator start.
+	MongodbRepoUrlEnv = "MONGODB_REPO_URL"
+	MongodbImageEnv   = "MONGODB_IMAGE"
+
 	OpsManagerImageUrl               = "OPS_MANAGER_IMAGE_REPOSITORY"
 	InitOpsManagerImageUrl           = "INIT_OPS_MANAGER_IMAGE_REPOSITORY"
 	InitOpsManagerVersion            = "INIT_OPS_MANAGER_VERSION"
-	InitAppdbImageUrlEnv             = "INIT_APPDB_IMAGE_REPOSITORY"
 	InitDatabaseImageUrlEnv          = "INIT_DATABASE_IMAGE_REPOSITORY"
 	OpsManagerPullPolicy             = "OPS_MANAGER_IMAGE_PULL_POLICY"
 	NonStaticDatabaseEnterpriseImage = "MONGODB_ENTERPRISE_DATABASE_IMAGE"
-	AutomationAgentImagePullPolicy   = "IMAGE_PULL_POLICY"
+	ImagePullPolicyEnv               = "IMAGE_PULL_POLICY"
 	ImagePullSecrets                 = "IMAGE_PULL_SECRETS" //nolint
 	OmOperatorEnv                    = "OPERATOR_ENV"
 	MemberListConfigMapName          = OperatorName + "-member-list"
+	OperatorClusterNameEnv           = "OPERATOR_CLUSTER_NAME"
 	BackupDisableWaitSecondsEnv      = "BACKUP_WAIT_SEC"
 	BackupDisableWaitRetriesEnv      = "BACKUP_WAIT_RETRIES"
-	ManagedSecurityContextEnv        = "MANAGED_SECURITY_CONTEXT"
-	CurrentNamespace                 = "NAMESPACE"
-	OperatorNameEnv                  = "OPERATOR_NAME"
-	WatchNamespace                   = "WATCH_NAMESPACE"
-	OpsManagerMonitorAppDB           = "OPS_MANAGER_MONITOR_APPDB"
-	MongodbCommunityAgentImageEnv    = "MDB_COMMUNITY_AGENT_IMAGE"
+	BackupStartDelaySecondsEnv       = "MDB_BACKUP_START_DELAY_SECONDS"
+	// OperatorImageEnv is the MDB-prefixed env var for the full operator image reference (registry/name:tag or digest).
+	// The connectivity-validator binary is compiled into the same image, so migration dry-run Jobs use this ref.
+	OperatorImageEnv          = "MDB_OPERATOR_IMAGE"
+	ManagedSecurityContextEnv = "MANAGED_SECURITY_CONTEXT"
+	CurrentNamespace          = "NAMESPACE"
+	OperatorNameEnv           = "OPERATOR_NAME"
+	// OperatorPodNameEnv is injected via the Downward API and lets the operator read its own pod.
+	OperatorPodNameEnv            = "POD_NAME"
+	WatchNamespace                = "WATCH_NAMESPACE"
+	OpsManagerMonitorAppDB        = "OPS_MANAGER_MONITOR_APPDB"
+	MongodbCommunityAgentImageEnv = "MDB_COMMUNITY_AGENT_IMAGE"
+	AgentImageUrlEnv              = "MDB_AGENT_IMAGE_REPOSITORY"
+	AgentImageUrlDefault          = "quay.io/mongodb/mongodb-agent"
+	AgentImageEnv                 = "AGENT_IMAGE"
 
 	MdbWebhookRegisterConfigurationEnv = "MDB_WEBHOOK_REGISTER_CONFIGURATION"
 	MdbWebhookPortEnv                  = "MDB_WEBHOOK_PORT"
+	MdbWebhookNameEnv                  = "MDB_WEBHOOK_NAME"
 
 	MaxConcurrentReconcilesEnv = "MDB_MAX_CONCURRENT_RECONCILES"
+
+	// This default for the healthy streak is also configured in the values.yaml file.
+	// It should always be consistent with the default in the helm chart. Always change both.
+	DefaultRequiredHealthyStreak = 5
+	RequiredHealthyStreakEnv     = "MDB_MEMBER_CLUSTER_REQUIRED_HEALTHY_STREAK"
+
+	// Search environment variables
+	SearchRepoURLEnv         = "MDB_SEARCH_REPO_URL"
+	SearchNameEnv            = "MDB_SEARCH_NAME"
+	SearchVersionEnv         = "MDB_SEARCH_VERSION"
+	EnvoyImageEnv            = "MDB_ENVOY_IMAGE"
+	MetricsForwarderImageEnv = "MDB_SEARCH_METRICS_FORWARDER_IMAGE"
+
+	// VoyageAI environment variables
+	VoyageAIRepoURLEnv = "MDB_VOYAGEAI_REPO_URL"
 
 	// Different default configuration values
 	DefaultMongodStorageSize           = "16G"
@@ -220,6 +250,7 @@ const (
 	OpsManagerDefaultPortHTTPS         = 8443
 	DefaultBackupDisableWaitSeconds    = "3"
 	DefaultBackupDisableWaitRetries    = "30" // 30 * 3 = 90 seconds, should be ok for backup job to terminate
+	DefaultBackupStartDelaySeconds     = 60   // 60 seconds delay to avoid race condition between OM topology discovery and backup enablement
 	DefaultPodTerminationPeriodSeconds = 600  // 10 min. Keep this in sync with 'cleanup()' function in agent-launcher-lib.sh
 	DefaultK8sCacheRefreshTimeSeconds  = 2
 	OpsManagerMonitorAppDBDefault      = true
@@ -236,10 +267,32 @@ const (
 	GenKeyPath                         = "/mongodb-ops-manager/.mongodb-mms"
 	LatestOmVersion                    = "5.0"
 	AppDBAutomationConfigKey           = "cluster-config.json"
-	AppDBMonitoringAutomationConfigKey = "monitoring-cluster-config.json"
 	DefaultAppDbPasswordKey            = "password"
+	DefaultOpsManagerLicenseKey        = "license"
+	DefaultOpsManagerReleaseReceiptKey = "release-receipt"
 	AppDbConnectionStringKey           = "connectionString"
 	AppDbProjectIdKey                  = "projectId"
+	// Immutable backups were introduced in 8.0.19
+	// This variable is used for validating the OM version when an s3 store with object lock is configured
+	MinimumVersionImmutableBackup = "8.0.19"
+
+	// S3 object lock retention settings (objectRetentionDays/objectRetentionMode) were
+	// introduced in 8.0.27; older versions reject them with INVALID_ATTRIBUTE.
+	// This variable is used both for validating the OM version when retention is configured
+	// and for omitting the fields from the OM API payload on older versions.
+	MinimumVersionS3ObjectLockRetention = "8.0.27"
+
+	// S3 Object Lock for OpLog stores (objectLockEnabled and the retention fields on
+	// spec.backup.s3OpLogStores) was introduced in 8.0.28 — later than for snapshot
+	// stores (8.0.19/8.0.27). Older versions reject objectLockEnabled on the OpLog S3
+	// config endpoint with INVALID_ATTRIBUTE.
+	MinimumVersionS3OpLogObjectLock = "8.0.28"
+
+	// From these versions (CLOUDP-470804), Ops Manager reads the S3 Object Lock settings from
+	// the bucket, ignores objectLockEnabled and the retention fields, and accepts
+	// portableBackupEnabled. 9.0.0 and 9.0.1 predate the change.
+	MinimumVersionS3BucketDerivedObjectLock80 = "8.0.28"
+	MinimumVersionS3BucketDerivedObjectLock90 = "9.0.2"
 
 	// Below is a list of non-persistent PV and PVCs for OpsManager
 	OpsManagerPvcNameData       = "data"
@@ -282,8 +335,35 @@ const (
 	TLSCaMountPath   = PvcMmsHomeMountPath + "/tls/ca"
 
 	// Annotation keys used by the operator
-	LastAchievedSpec        = "mongodb.com/v1.lastSuccessfulConfiguration"
-	LastAchievedRsMemberIds = "mongodb.com/v1.lastAchievedRsMemberIds"
+	LastAchievedSpec                = "mongodb.com/v1.lastSuccessfulConfiguration"
+	LastAchievedRsMemberIds         = "mongodb.com/v1.lastAchievedRsMemberIds"
+	LastConfiguredRoles             = "mongodb.com/v1.lastConfiguredRoles"
+	LicenseRotateIdentityAnnotation = "mongodb.com/license-rotate-identity"
+	LicenseRecomputeAnnotation      = "mongodb.com/license-recompute"
+
+	// Migration annotation keys. MigrationDryRunAnnotation triggers migration dry-run mode: when set to "true"
+	// on a MongoDB CR, the operator launches a connectivity validation Job instead of performing the
+	// normal reconciliation that would write to Ops Manager or modify StatefulSets.
+	// MigrateToolVersionAnnotation records the version of the import tool that generated the resource.
+	MigrationDryRunAnnotation    = "mongodb.com/migration-dry-run"
+	MigrateToolVersionAnnotation = "mongodb.com/migrate-tool-version"
+
+	// DisableReconciliationAnnotation when set to "true" on a CR, short-circuits
+	// the reconciler: it returns Result{} + nil without mutating any owned objects.
+	DisableReconciliationAnnotation = "mongodb.com/disable-reconciliation"
+
+	// AppDBMigrationReadyAnnotation marks the internal AppDB StatefulSet as fully detached from
+	// the MongoDBOpsManager resource, allowing the referenced MongoDB resource to
+	// adopt it (see checkAdoptionGate).
+	AppDBMigrationReadyAnnotation = "mongodb.com/appdb-migration-ready"
+
+	// AppDBReverseMigrationReadyAnnotation is the reverse-migration release request: set by the
+	// internal AppDB reconciler on a StatefulSet still owned by a MongoDB CR, answered by the
+	// MongoDB controller stripping its OwnerReference, and removed at adoption
+	// (ensureAppDBStatefulSetOwnership). Removal happens at adoption (not at migration
+	// completion), symmetric with the forward direction's consumeAdoptionSignal: from adoption
+	// onward the OwnerReference is the authoritative state.
+	AppDBReverseMigrationReadyAnnotation = "mongodb.com/appdb-reverse-migration-ready"
 
 	// SecretVolumeName is the name of the volume resource.
 	SecretVolumeName = "secret-certs"
@@ -310,14 +390,33 @@ const (
 
 	RetryTimeSec = 10
 
-	DeprecatedImageAppdbUbiUrl = "mongodb-enterprise-appdb-database-ubi"
-
-	OfficialEnterpriseServerImageUrl = "mongodb-enterprise-server"
+	OfficialEnterpriseServerImageName = "mongodb-enterprise-server"
 
 	MdbAppdbAssumeOldFormat = "MDB_APPDB_ASSUME_OLD_FORMAT"
 
 	UserFinalizer = "mongodb.com/v1.userRemovalFinalizer"
+
+	SearchMetricsForwarderFinalizer = "mongodb.com/v1.searchMongotHostsRemovalFinalizer"
+
+	// The MongoDB finalizers keep their CR until cleanup finishes. Without them,
+	// a delete can race a reconcile that re-adds the deployment and leaves SCRAM auth behind.
+	MongoDBFinalizer             = "mongodb.com/v1.mongoDBRemovalFinalizer"
+	MongoDBMultiClusterFinalizer = "mongodb.com/v1.mongoDBMultiClusterRemovalFinalizer"
+
+	OpsManagerLicenseFinalizer = "mongodb.com/v1.opsManagerLicenseRemovalFinalizer"
 )
+
+const (
+	MongoDBResourceOwnerLabel             = "mongodb.com/v1.mongodbResourceOwner"
+	MongoDBOpsManagerResourceOwnerLabel   = "mongodb.com/v1.mongodbOpsManagerResourceOwner"
+	MongoDBMultiClusterResourceOwnerLabel = "mongodbmulticluster"
+)
+
+var mongoDBOwnerLabels = []string{
+	MongoDBResourceOwnerLabel,
+	MongoDBOpsManagerResourceOwnerLabel,
+	MongoDBMultiClusterResourceOwnerLabel,
+}
 
 type OperatorEnvironment string
 
@@ -338,11 +437,7 @@ const (
 // "operator specific" part of the version tag
 var OperatorVersion string
 
-var LogAutomationConfigDiff string
-
-func ShouldLogAutomationConfigDiff() bool {
-	return strings.EqualFold(LogAutomationConfigDiff, "true")
-}
+var OfficialMongodbRepoUrls = []string{"docker.io/mongodb", "quay.io/mongodb"}
 
 const (
 	TWENTY_FOUR_HOURS = 24 * time.Hour

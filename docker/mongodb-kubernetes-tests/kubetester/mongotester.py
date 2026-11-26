@@ -4,9 +4,11 @@ import logging
 import os
 import random
 import string
+import subprocess
 import threading
 import time
-from typing import Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Union
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import pymongo
 from kubetester import kubetester
@@ -18,14 +20,16 @@ from pymongo.auth_oidc import OIDCCallback, OIDCCallbackContext, OIDCCallbackRes
 from pymongo.errors import OperationFailure, PyMongoError, ServerSelectionTimeoutError
 from pytest import fail
 
+TRACER = trace.get_tracer("evergreen-agent")
+
 TEST_DB = "test-db"
 TEST_COLLECTION = "test-collection"
 
 
-def with_tls(use_tls: bool = False, ca_path: Optional[str] = None) -> Dict[str, str]:
-    # SSL is set to true by default if using mongodb+srv, it needs to be explicitely set to false
+def with_tls(use_tls: bool = False, ca_path: Optional[str] = None) -> Dict[str, Any]:
+    # SSL is set to true by default if using mongodb+srv, it needs to be explicitly set to false
     # https://docs.mongodb.com/manual/reference/program/mongo/index.html#cmdoption-mongo-host
-    options = {"tls": use_tls}
+    options: Dict[str, Any] = {"tls": use_tls}
 
     if use_tls:
         options["tlsCAFile"] = kubetester.SSL_CA_CERT if ca_path is None else ca_path
@@ -44,7 +48,7 @@ def with_scram(username: str, password: str, auth_mechanism: str = "SCRAM-SHA-25
     }
 
 
-def with_x509(cert_file_name: str, ca_path: Optional[str] = None) -> Dict[str, str]:
+def with_x509(cert_file_name: str, ca_path: Optional[str] = None) -> Dict[str, Any]:
     options = with_tls(True, ca_path=ca_path)
     options.update(
         {
@@ -56,7 +60,7 @@ def with_x509(cert_file_name: str, ca_path: Optional[str] = None) -> Dict[str, s
     return options
 
 
-def with_ldap(ssl_certfile: Optional[str] = None, tls_ca_file: Optional[str] = None) -> Dict[str, str]:
+def with_ldap(ssl_certfile: Optional[str] = None, tls_ca_file: Optional[str] = None) -> Dict[str, Any]:
     options = {}
     if tls_ca_file is not None:
         options.update(with_tls(True, tls_ca_file))
@@ -134,6 +138,54 @@ def _wait_for_mongodbuser_reconciliation() -> None:
         logging.warning(f"Error while waiting for MongoDBUser reconciliation: {e} - proceeding with authentication")
 
 
+def connection_string_without_query_param(connection_string: str, param: str) -> str:
+    parts = urlsplit(connection_string)
+    query = [(key, value) for key, value in parse_qsl(parts.query, keep_blank_values=True) if key != param]
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), parts.fragment))
+
+
+def connection_string_with_patched_path(connection_string: str, database: str) -> str:
+    """Return a copy of the connection string with the URI path set to /{database} (or / if empty)."""
+    parts = urlsplit(connection_string)
+    path = f"/{database}" if database else "/"
+    return urlunsplit((parts.scheme, parts.netloc, path, parts.query, parts.fragment))
+
+
+def _run_mongosh(connection_string: str, eval_script: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["mongosh", connection_string, "--quiet", "--norc", "--eval", eval_script],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+
+
+def assert_connection_string_with_mongosh(
+    connection_string: str,
+    *,
+    expect_success: bool,
+    eval_script: str = "db.myCol.insertOne({})",
+) -> None:
+    """
+    Run mongosh with the connection string as-is and check whether the eval succeeds.
+    """
+    try:
+        result = _run_mongosh(connection_string, eval_script)
+    except subprocess.TimeoutExpired as e:
+        fail(f"Timed out connecting with mongosh using the connection string: {e}")
+
+    if expect_success:
+        if result.returncode != 0:
+            detail = (result.stderr or result.stdout).strip()
+            fail(f"Expected mongosh to succeed with the connection string, but failed: {detail}")
+        return
+
+    if result.returncode != 0:
+        return
+    fail("Expected mongosh to fail with the connection string")
+
+
 class MongoTester:
     """MongoTester is a general abstraction to work with mongo database. It encapsulates the client created in
     the constructor. All general methods non-specific to types of mongodb topologies should reside here."""
@@ -141,12 +193,15 @@ class MongoTester:
     def __init__(
         self,
         connection_string: str,
-        use_ssl: bool,
+        use_ssl: Optional[bool] = None,
         ca_path: Optional[str] = None,
     ):
-        self.default_opts = with_tls(use_ssl, ca_path)
-        self.default_opts["serverSelectionTimeoutMs"] = "120000"  # 2 minutes
+        self.default_opts = {}
         self.cnx_string = connection_string
+        # Do not duplicate tls setting if connection string already has it
+        if "ssl=" not in connection_string and "tls=" not in connection_string and use_ssl is not None:
+            self.default_opts = with_tls(use_ssl, ca_path)
+        self.default_opts["serverSelectionTimeoutMs"] = "120000"  # 2 minutes
         self.client = None
         logging.info(
             f"Initialized MongoTester with connection string: {connection_string}, TLS: {use_ssl} and CA Path: {ca_path}"
@@ -162,7 +217,18 @@ class MongoTester:
     def client(self, value):
         self._client = value
 
-    def _merge_options(self, opts: List[Dict[str, str]]) -> Dict[str, str]:
+    def set_credentials(self, username: str, password: str, auth_mechanism: str = "SCRAM-SHA-256"):
+        """Authenticates the default client with SCRAM credentials.
+
+        The AppDB has authentication enabled, so commands that require auth (e.g. buildInfo on
+        MongoDB 9.0) fail on the default unauthenticated client. Calling this makes ``self.client``
+        authenticate, so ``assert_version`` and other default-client commands work against the
+        AppDB. The managed MongoDB resources used in other tests don't enable auth, so they don't.
+        """
+        self.default_opts.update(with_scram(username, password, auth_mechanism))
+        self._client = None  # force the lazy client to re-initialize with credentials
+
+    def _merge_options(self, opts: List[Dict[str, Any]]) -> Dict[str, Any]:
         options = copy.deepcopy(self.default_opts)
         for opt in opts:
             options.update(opt)
@@ -171,13 +237,14 @@ class MongoTester:
     def _init_client(self, **kwargs):
         return pymongo.MongoClient(self.cnx_string, **kwargs)
 
+    @TRACER.start_as_current_span("assert_connectivity")
     def assert_connectivity(
         self,
         attempts: int = 50,
         db: str = "admin",
         col: str = "myCol",
-        opts: Optional[List[Dict[str, any]]] = None,
-        write_concern: pymongo.WriteConcern = None,
+        opts: Optional[List[Dict[str, Any]]] = None,
+        write_concern: Optional[pymongo.WriteConcern] = None,
     ):
         if opts is None:
             opts = []
@@ -205,20 +272,22 @@ class MongoTester:
             else:
                 break
 
+    @TRACER.start_as_current_span("assert_no_connection")
     def assert_no_connection(self, opts: Optional[List[Dict[str, str]]] = None):
         try:
             if opts:
                 opts.append({"serverSelectionTimeoutMs": "30000"})
             else:
                 opts = [{"serverSelectionTimeoutMs": "30000"}]
-            self.assert_connectivity(opts=opts)
+            self.assert_connectivity(opts=opts, attempts=1)
             fail()
         except ServerSelectionTimeoutError:
             pass
 
     def assert_version(self, expected_version: str):
-        # version field does not contain -ent suffix in MongoDB
-        assert self.client.admin.command("buildInfo")["version"] == expected_version.split("-")[0]
+        # version field does not contain the -ent suffix in MongoDB. Only that suffix is stripped:
+        # pre-release versions such as 9.0.0-rc0 are reported by buildInfo verbatim.
+        assert self.client.admin.command("buildInfo")["version"] == expected_version.removesuffix("-ent")
         if expected_version.endswith("-ent"):
             self.assert_is_enterprise()
 
@@ -228,6 +297,7 @@ class MongoTester:
     def assert_is_enterprise(self):
         assert "enterprise" in self.client.admin.command("buildInfo")["modules"]
 
+    @TRACER.start_as_current_span("assert_scram_sha_authentication")
     def assert_scram_sha_authentication(
         self,
         username: str,
@@ -260,6 +330,7 @@ class MongoTester:
 
                 time.sleep(5)
 
+    @TRACER.start_as_current_span("assert_scram_sha_authentication_fails")
     def assert_scram_sha_authentication_fails(
         self,
         username: str,
@@ -305,6 +376,7 @@ class MongoTester:
         # authentication doesn't actually happen until we interact with a database
         self.client["admin"]["myCol"].insert_one({})
 
+    @TRACER.start_as_current_span("assert_x509_authentication")
     def assert_x509_authentication(self, cert_file_name: str, attempts: int = 50, **kwargs):
         assert attempts > 0
 
@@ -329,6 +401,7 @@ class MongoTester:
 
                 time.sleep(5)
 
+    @TRACER.start_as_current_span("assert_ldap_authentication")
     def assert_ldap_authentication(
         self,
         username: str,
@@ -336,7 +409,7 @@ class MongoTester:
         db: str = "admin",
         collection: str = "myCol",
         tls_ca_file: Optional[str] = None,
-        ssl_certfile: str = None,
+        ssl_certfile: Optional[str] = None,
         attempts: int = 50,
     ):
         _wait_for_mongodbuser_reconciliation()
@@ -363,6 +436,7 @@ class MongoTester:
 
                 time.sleep(5)
 
+    @TRACER.start_as_current_span("assert_oidc_authentication")
     def assert_oidc_authentication(
         self,
         db: str = "admin",
@@ -393,6 +467,7 @@ class MongoTester:
 
                 time.sleep(5)
 
+    @TRACER.start_as_current_span("assert_oidc_authentication_fails")
     def assert_oidc_authentication_fails(self, db: str = "admin", collection: str = "myCol", attempts: int = 10):
         assert attempts > 0
         total_attempts = attempts
@@ -492,42 +567,13 @@ class ReplicaSetTester(MongoTester):
 
         super().__init__(self.cnx_string, ssl, ca_path)
 
-    def assert_connectivity(
-        self,
-        wait_for=60,
-        check_every=5,
-        with_srv=False,
-        attempts: int = 5,
-        write_concern: pymongo.WriteConcern = None,
-        opts: Optional[List[Dict[str, str]]] = None,
-    ):
-        """For replica sets in addition to is_master() we need to make sure all replicas are up"""
-        super().assert_connectivity(attempts=attempts, write_concern=write_concern, opts=opts)
-
-        if self.replicas_count == 1:
-            # On 1 member replica-set, the last member is considered primary and secondaries will be `set()`
-            assert self.client.is_primary
-            assert len(self.client.secondaries) == 0
-            return
-
-        check_times = wait_for // check_every
-
-        while (
-            self.client.primary is None or len(self.client.secondaries) < self.replicas_count - 1
-        ) and check_times >= 0:
-            time.sleep(check_every)
-            check_times -= 1
-
-        assert self.client.primary is not None
-        assert len(self.client.secondaries) == self.replicas_count - 1
-
 
 class MultiReplicaSetTester(MongoTester):
     def __init__(
         self,
         service_names: List[str],
         port: str,
-        ssl: Optional[bool] = False,
+        ssl: bool = False,
         ca_path: Optional[str] = None,
         namespace: Optional[str] = None,
         external: bool = False,
@@ -552,7 +598,7 @@ class ShardedClusterTester(MongoTester):
         cluster_domain: str = "cluster.local",
         multi_cluster: Optional[bool] = False,
         service_names: Optional[list[str]] = None,
-        external_domain: str = None,
+        external_domain: Optional[str] = None,
     ):
         mdb_name = mdb_resource_name + "-mongos"
         servicename = mdb_resource_name + "-svc"
@@ -619,7 +665,7 @@ class BackgroundHealthChecker(threading.Thread):
     def __init__(
         self,
         health_function,
-        wait_sec: int = 3,
+        wait_sec: float = 3,
         allowed_sequential_failures: int = 3,
         health_function_params=None,
     ):
@@ -679,7 +725,7 @@ class BackgroundHealthChecker(threading.Thread):
 
         allowed_failures = self.allowed_sequential_failures
         if allowed_rate_of_failure is not None:
-            allowed_failures = self.number_of_runs * allowed_rate_of_failure
+            allowed_failures = int(self.number_of_runs * allowed_rate_of_failure)
 
         # Automatically get the caller file information
         caller_info = inspect.stack()[1]  # Stack frame of the caller
@@ -705,12 +751,15 @@ class MongoDBBackgroundTester(BackgroundHealthChecker):
     def __init__(
         self,
         mongo_tester: MongoTester,
-        wait_sec: int = 3,
+        wait_sec: float = 3,
         allowed_sequential_failures: int = 1,
         health_function_params=None,
     ):
         if health_function_params is None:
-            health_function_params = {"attempts": 1}
+            health_function_params = {
+                "attempts": 1,
+                "write_concern": pymongo.WriteConcern(w="majority"),
+            }
         super().__init__(
             health_function=mongo_tester.assert_connectivity,
             wait_sec=wait_sec,
@@ -724,9 +773,9 @@ def build_mongodb_connection_uri(
     namespace: str,
     members: int,
     port: str,
-    servicename: str = None,
+    servicename: Optional[str] = None,
     srv: bool = False,
-    external_domain: str = None,
+    external_domain: Optional[str] = None,
     cluster_domain: str = "cluster.local",
 ) -> str:
     if servicename is None:
@@ -743,8 +792,8 @@ def build_mongodb_connection_uri(
 
 
 def build_mongodb_multi_connection_uri(
-    namespace: str,
-    service_names: List[str],
+    namespace: Optional[str],
+    service_names: Optional[List[str]],
     port: str,
     external: bool = False,
     cluster_domain: str = "cluster.local",
@@ -770,10 +819,17 @@ def build_list_of_hosts_with_external_domain(
 
 
 def build_list_of_multi_hosts(
-    namespace: str, service_names: List[str], port, external: bool = False, cluster_domain: str = "cluster.local"
+    namespace: Optional[str],
+    service_names: Optional[List[str]],
+    port,
+    external: bool = False,
+    cluster_domain: str = "cluster.local",
 ) -> List[str]:
+    if not service_names:
+        return []
     if external:
         return [f"{service_name}:{port}" for service_name in service_names]
+    assert namespace is not None
     return [
         build_host_service_fqdn(service_name, namespace, port, cluster_domain=cluster_domain)
         for service_name in service_names

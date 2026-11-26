@@ -2,48 +2,49 @@ package operator
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"net"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/utils/ptr"
+	"k8s.io/client-go/util/workqueue"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apiErrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-	v1 "github.com/mongodb/mongodb-kubernetes/api/v1"
-	mdbv1 "github.com/mongodb/mongodb-kubernetes/api/v1/mdb"
-	omv1 "github.com/mongodb/mongodb-kubernetes/api/v1/om"
-	"github.com/mongodb/mongodb-kubernetes/api/v1/status"
-	userv1 "github.com/mongodb/mongodb-kubernetes/api/v1/user"
+	v1 "github.com/mongodb/mongodb-kubernetes/api/mongodb/v1"
+	mdbv1 "github.com/mongodb/mongodb-kubernetes/api/mongodb/v1/mdb"
+	"github.com/mongodb/mongodb-kubernetes/api/mongodb/v1/mdbmulti"
+	omv1 "github.com/mongodb/mongodb-kubernetes/api/mongodb/v1/om"
+	"github.com/mongodb/mongodb-kubernetes/api/mongodb/v1/status"
+	userv1 "github.com/mongodb/mongodb-kubernetes/api/mongodb/v1/user"
 	"github.com/mongodb/mongodb-kubernetes/controllers/om"
 	"github.com/mongodb/mongodb-kubernetes/controllers/om/api"
 	"github.com/mongodb/mongodb-kubernetes/controllers/om/apierror"
+	"github.com/mongodb/mongodb-kubernetes/controllers/om/backup"
 	"github.com/mongodb/mongodb-kubernetes/controllers/operator/agents"
 	operatorConstruct "github.com/mongodb/mongodb-kubernetes/controllers/operator/construct"
 	"github.com/mongodb/mongodb-kubernetes/controllers/operator/mock"
 	"github.com/mongodb/mongodb-kubernetes/controllers/operator/secrets"
 	"github.com/mongodb/mongodb-kubernetes/controllers/operator/watch"
 	"github.com/mongodb/mongodb-kubernetes/controllers/operator/workflow"
-	mcoConstruct "github.com/mongodb/mongodb-kubernetes/mongodb-community-operator/controllers/construct"
-	"github.com/mongodb/mongodb-kubernetes/mongodb-community-operator/pkg/authentication/scramcredentials"
-	"github.com/mongodb/mongodb-kubernetes/mongodb-community-operator/pkg/automationconfig"
-	kubernetesClient "github.com/mongodb/mongodb-kubernetes/mongodb-community-operator/pkg/kube/client"
-	"github.com/mongodb/mongodb-kubernetes/mongodb-community-operator/pkg/kube/configmap"
-	"github.com/mongodb/mongodb-kubernetes/mongodb-community-operator/pkg/kube/secret"
-	"github.com/mongodb/mongodb-kubernetes/mongodb-community-operator/pkg/util/constants"
 	"github.com/mongodb/mongodb-kubernetes/pkg/images"
 	"github.com/mongodb/mongodb-kubernetes/pkg/kube"
+	kubernetesClient "github.com/mongodb/mongodb-kubernetes/pkg/kube/client"
+	"github.com/mongodb/mongodb-kubernetes/pkg/kube/configmap"
+	"github.com/mongodb/mongodb-kubernetes/pkg/kube/secret"
 	"github.com/mongodb/mongodb-kubernetes/pkg/statefulset"
 	"github.com/mongodb/mongodb-kubernetes/pkg/util"
 	"github.com/mongodb/mongodb-kubernetes/pkg/util/architectures"
@@ -61,7 +62,7 @@ func TestOpsManagerReconciler_watchedResources(t *testing.T) {
 	testOm.Spec.Backup.OplogStoreConfigs = []omv1.DataStoreConfig{{MongoDBResourceRef: userv1.MongoDBResourceRef{Name: "oplog1"}}}
 
 	omConnectionFactory := om.NewDefaultCachedOMConnectionFactory()
-	reconciler, _, _ := defaultTestOmReconciler(ctx, t, nil, "", "", testOm, nil, omConnectionFactory)
+	reconciler, _, _ := defaultTestOmReconciler(ctx, t, nil, "", "", testOm, nil, omConnectionFactory, architectures.NonStatic)
 	reconciler.watchMongoDBResourcesReferencedByBackup(ctx, testOm, zap.S())
 	reconciler.watchMongoDBResourcesReferencedByBackup(ctx, otherTestOm, zap.S())
 
@@ -77,6 +78,93 @@ func TestOpsManagerReconciler_watchedResources(t *testing.T) {
 	assert.Contains(t, reconciler.resourceWatcher.GetWatchedResources(), key)
 	assert.Contains(t, reconciler.resourceWatcher.GetWatchedResources()[key], mock.ObjectKeyFromApiObject(testOm))
 	assert.Contains(t, reconciler.resourceWatcher.GetWatchedResources()[key], mock.ObjectKeyFromApiObject(otherTestOm))
+}
+
+func TestOpsManagerReconciler_ExternalAppDBRefMongoDBMultiClusterWatchesReferencedResource(t *testing.T) {
+	ctx := context.Background()
+	testOm := withExternalAppDBRef(DefaultOpsManagerBuilder().Build(), &omv1.ExternalAppDBRef{
+		Name: "external-appdb",
+		Kind: omv1.ExternalAppDBRefKindMongoDBMultiCluster,
+	})
+
+	omConnectionFactory := om.NewDefaultCachedOMConnectionFactory()
+	reconciler, _, _ := defaultTestOmReconciler(ctx, t, nil, "", "", testOm, nil, omConnectionFactory, architectures.NonStatic)
+	reconciler.configureWatchersForDynamicResources(ctx, testOm, zap.S())
+
+	key := watch.Object{
+		ResourceType: watch.MongoDBMultiCluster,
+		Resource: types.NamespacedName{
+			Name:      testOm.Spec.ExternalAppDBRef.Name,
+			Namespace: testOm.Namespace,
+		},
+	}
+
+	assert.Contains(t, reconciler.resourceWatcher.GetWatchedResources(), key)
+	assert.Contains(t, reconciler.resourceWatcher.GetWatchedResources()[key], mock.ObjectKeyFromApiObject(testOm))
+}
+
+func TestOpsManagerReconciler_ExternalAppDBRefMongoDBMultiClusterEventHandlerRoutesOnlyWatchedObjects(t *testing.T) {
+	ctx := context.Background()
+	testOm := withExternalAppDBRef(DefaultOpsManagerBuilder().Build(), &omv1.ExternalAppDBRef{
+		Name: "external-appdb",
+		Kind: omv1.ExternalAppDBRefKindMongoDBMultiCluster,
+	})
+
+	omConnectionFactory := om.NewDefaultCachedOMConnectionFactory()
+	reconciler, _, _ := defaultTestOmReconciler(ctx, t, nil, "", "", testOm, nil, omConnectionFactory, architectures.NonStatic)
+	reconciler.configureWatchersForDynamicResources(ctx, testOm, zap.S())
+	handler := watch.ResourcesHandler{ResourceType: watch.MongoDBMultiCluster, ResourceWatcher: reconciler.resourceWatcher}
+
+	tests := []struct {
+		name      string
+		objectOld *mdbmulti.MongoDBMultiCluster
+		objectNew *mdbmulti.MongoDBMultiCluster
+		watched   bool
+	}{
+		{
+			name: "referenced MongoDBMultiCluster spec change enqueues OM",
+			objectOld: &mdbmulti.MongoDBMultiCluster{ObjectMeta: metav1.ObjectMeta{
+				Name:      testOm.Spec.ExternalAppDBRef.Name,
+				Namespace: testOm.Namespace,
+			}},
+			objectNew: &mdbmulti.MongoDBMultiCluster{ObjectMeta: metav1.ObjectMeta{
+				Name:      testOm.Spec.ExternalAppDBRef.Name,
+				Namespace: testOm.Namespace,
+			}, Spec: mdbmulti.MongoDBMultiSpec{DbCommonSpec: mdbv1.DbCommonSpec{Version: "6.0.1"}}},
+			watched: true,
+		},
+		{
+			name: "unrelated MongoDBMultiCluster does not enqueue OM",
+			objectOld: &mdbmulti.MongoDBMultiCluster{ObjectMeta: metav1.ObjectMeta{
+				Name:      "other",
+				Namespace: testOm.Namespace,
+			}},
+			objectNew: &mdbmulti.MongoDBMultiCluster{ObjectMeta: metav1.ObjectMeta{
+				Name:      "other",
+				Namespace: testOm.Namespace,
+			}, Spec: mdbmulti.MongoDBMultiSpec{DbCommonSpec: mdbv1.DbCommonSpec{Version: "6.0.1"}}},
+			watched: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			queue := workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[reconcile.Request]())
+			defer queue.ShutDown()
+
+			handler.Update(ctx, event.TypedUpdateEvent[client.Object]{ObjectOld: tt.objectOld, ObjectNew: tt.objectNew}, queue)
+			if !tt.watched {
+				assert.Zero(t, queue.Len())
+				return
+			}
+
+			req, shutdown := queue.Get()
+			require.False(t, shutdown)
+			assert.Equal(t, mock.ObjectKeyFromApiObject(testOm), req.NamespacedName)
+			queue.Done(req)
+			assert.Zero(t, queue.Len())
+		})
+	}
 }
 
 // TestOMTLSResourcesAreWatchedAndUnwatched verifies that TLS config map and secret are added to the internal
@@ -108,7 +196,7 @@ func TestOMTLSResourcesAreWatchedAndUnwatched(t *testing.T) {
 	}
 
 	omConnectionFactory := om.NewDefaultCachedOMConnectionFactory()
-	reconciler, client, _ := defaultTestOmReconciler(ctx, t, nil, "", "", testOm, nil, omConnectionFactory)
+	reconciler, client, _ := defaultTestOmReconciler(ctx, t, nil, "", "", testOm, nil, omConnectionFactory, architectures.NonStatic)
 	addOMTLSResources(ctx, client, "om-tls-secret")
 	addAppDBTLSResources(ctx, client, testOm.Spec.AppDB.GetTlsCertificatesSecretName())
 	addKMIPTestResources(ctx, client, testOm, "test-mdb", "test-prefix")
@@ -202,7 +290,7 @@ func TestOpsManagerReconciler_removeWatchedResources(t *testing.T) {
 	testOm.Spec.Backup.OplogStoreConfigs = []omv1.DataStoreConfig{{MongoDBResourceRef: userv1.MongoDBResourceRef{Name: resourceName}}}
 
 	omConnectionFactory := om.NewDefaultCachedOMConnectionFactory()
-	reconciler, _, _ := defaultTestOmReconciler(ctx, t, nil, "", "", testOm, nil, omConnectionFactory)
+	reconciler, _, _ := defaultTestOmReconciler(ctx, t, nil, "", "", testOm, nil, omConnectionFactory, architectures.NonStatic)
 	reconciler.watchMongoDBResourcesReferencedByBackup(ctx, testOm, zap.S())
 
 	key := watch.Object{
@@ -219,11 +307,100 @@ func TestOpsManagerReconciler_removeWatchedResources(t *testing.T) {
 	assert.Zero(t, len(reconciler.resourceWatcher.GetWatchedResources()))
 }
 
+// TestOpsManagerReconciler_OnDeleteClusterResourceCleanup verifies the DeleteAllOf behavior:
+// - In single-cluster mode: DeleteAllOf should NOT be called (OwnerReferences handle cleanup)
+// - In multi-cluster mode: DeleteAllOf SHOULD be called (can't use OwnerReferences cross-cluster)
+func TestOpsManagerReconciler_OnDeleteClusterResourceCleanup(t *testing.T) {
+	multiClusterSpecItems := []omv1.ClusterSpecOMItem{
+		{ClusterName: "cluster-a", Members: 1},
+		{ClusterName: "cluster-b", Members: 1},
+	}
+
+	testCases := []struct {
+		name             string
+		isMultiCluster   bool
+		clusterSpecItems []omv1.ClusterSpecOMItem
+	}{
+		{
+			name:             "SingleCluster_SkipsDeleteAllOf",
+			isMultiCluster:   false,
+			clusterSpecItems: nil,
+		},
+		{
+			name:             "MultiCluster_CallsDeleteAllOf",
+			isMultiCluster:   true,
+			clusterSpecItems: multiClusterSpecItems,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			deleteAllOfCallCount := 0
+			omConnectionFactory := om.NewDefaultCachedOMConnectionFactory()
+
+			omBuilder := DefaultOpsManagerBuilder()
+			var memberClustersMap map[string]client.Client
+
+			// Create fake client with interceptor that tracks DeleteAllOf calls
+			deleteAllOfInterceptor := func(ctx context.Context, client client.WithWatch, obj client.Object, opts ...client.DeleteAllOfOption) error {
+				deleteAllOfCallCount++
+				return nil
+			}
+
+			if tc.isMultiCluster {
+				omBuilder.SetOpsManagerTopology(omv1.ClusterTopologyMultiCluster).
+					SetOpsManagerClusterSpecList(tc.clusterSpecItems)
+				memberClustersMap = make(map[string]client.Client)
+				for _, clusterSpec := range tc.clusterSpecItems {
+					memberFakeClientBuilder := mock.NewEmptyFakeClientBuilder()
+					memberFakeClientBuilder.WithInterceptorFuncs(interceptor.Funcs{
+						Get:         mock.GetFakeClientInterceptorGetFunc(omConnectionFactory, true, true),
+						DeleteAllOf: deleteAllOfInterceptor,
+					})
+					memberClustersMap[clusterSpec.ClusterName] = memberFakeClientBuilder.Build()
+				}
+			}
+
+			testOm := omBuilder.Build()
+			assert.Equal(t, tc.isMultiCluster, testOm.Spec.IsMultiCluster(), "topology mismatch")
+
+			fakeClientBuilder := mock.NewEmptyFakeClientBuilder()
+			fakeClientBuilder.WithObjects(testOm.DeepCopy())
+			fakeClientBuilder.WithInterceptorFuncs(interceptor.Funcs{
+				Get:         mock.GetFakeClientInterceptorGetFunc(omConnectionFactory, true, true),
+				DeleteAllOf: deleteAllOfInterceptor,
+			})
+			kubeClient := kubernetesClient.NewClient(fakeClientBuilder.Build())
+
+			reconciler := NewOpsManagerReconciler(ctx, kubeClient, memberClustersMap, images.ImageUrls{}, "", "", architectures.NonStatic, "", omConnectionFactory.GetConnectionFunc, &MockedInitializer{expectedOmURL: testOm.CentralURL(), t: t}, func(baseUrl string, user string, publicApiKey string, ca *string) api.OpsManagerAdmin {
+				return api.NewMockedAdminProvider(baseUrl, user, publicApiKey, true).(*api.MockedOmAdmin)
+			})
+
+			reconciler.OnDelete(ctx, testOm, zap.S())
+
+			if tc.isMultiCluster {
+				assert.Greater(t, deleteAllOfCallCount, 0, "DeleteAllOf should be called in multi-cluster mode")
+			} else {
+				assert.Equal(t, 0, deleteAllOfCallCount, "DeleteAllOf should not be called in single-cluster mode; cleanup relies on OwnerReferences")
+			}
+		})
+	}
+}
+
+func resetCurrMockedAdmin(t *testing.T) {
+	t.Helper()
+	previousAdmin := api.CurrMockedAdmin
+	api.CurrMockedAdmin = nil
+	t.Cleanup(func() { api.CurrMockedAdmin = previousAdmin })
+}
+
 func TestOpsManagerReconciler_prepareOpsManager(t *testing.T) {
 	ctx := context.Background()
+	resetCurrMockedAdmin(t)
 	testOm := DefaultOpsManagerBuilder().Build()
 	omConnectionFactory := om.NewDefaultCachedOMConnectionFactory()
-	reconciler, client, initializer := defaultTestOmReconciler(ctx, t, nil, "", "", testOm, nil, omConnectionFactory)
+	reconciler, client, initializer := defaultTestOmReconciler(ctx, t, nil, "", "", testOm, nil, omConnectionFactory, architectures.NonStatic)
 
 	reconcileStatus, _ := reconciler.prepareOpsManager(ctx, testOm, testOm.CentralURL(), zap.S())
 
@@ -258,8 +435,8 @@ func TestOpsManagerReconcilerPrepareOpsManagerWithTLS(t *testing.T) {
 	}).Build()
 
 	omConnectionFactory := om.NewDefaultCachedOMConnectionFactory()
-	reconciler, _, initializer := defaultTestOmReconciler(ctx, t, nil, "", "", testOm, nil, omConnectionFactory)
-	initializer.expectedCaContent = ptr.To("abc")
+	reconciler, _, initializer := defaultTestOmReconciler(ctx, t, nil, "", "", testOm, nil, omConnectionFactory, architectures.NonStatic)
+	initializer.expectedCaContent = new("abc")
 
 	addOmCACm(ctx, t, testOm, reconciler)
 
@@ -277,7 +454,7 @@ func TestOpsManagerReconcilePrepareOpsManagerWithTLSHostCA(t *testing.T) {
 	}).Build()
 
 	omConnectionFactory := om.NewDefaultCachedOMConnectionFactory()
-	reconciler, _, _ := defaultTestOmReconciler(ctx, t, nil, "", "", testOm, nil, omConnectionFactory)
+	reconciler, _, _ := defaultTestOmReconciler(ctx, t, nil, "", "", testOm, nil, omConnectionFactory, architectures.NonStatic)
 	reconcileStatus, _ := reconciler.prepareOpsManager(ctx, testOm, testOm.CentralURL(), zap.S())
 
 	assert.Equal(t, workflow.OK(), reconcileStatus)
@@ -297,9 +474,10 @@ func addOmCACm(ctx context.Context, t *testing.T, testOm *omv1.MongoDBOpsManager
 // OM api to create a user as the API secret already exists
 func TestOpsManagerReconciler_prepareOpsManagerTwoCalls(t *testing.T) {
 	ctx := context.Background()
+	resetCurrMockedAdmin(t)
 	testOm := DefaultOpsManagerBuilder().Build()
 	omConnectionFactory := om.NewDefaultCachedOMConnectionFactory()
-	reconciler, client, initializer := defaultTestOmReconciler(ctx, t, nil, "", "", testOm, nil, omConnectionFactory)
+	reconciler, client, initializer := defaultTestOmReconciler(ctx, t, nil, "", "", testOm, nil, omConnectionFactory, architectures.NonStatic)
 
 	reconciler.prepareOpsManager(ctx, testOm, testOm.CentralURL(), zap.S())
 
@@ -332,9 +510,10 @@ func TestOpsManagerReconciler_prepareOpsManagerTwoCalls(t *testing.T) {
 // user - the Operator will try to create a user again and this will result in UserAlreadyExists error
 func TestOpsManagerReconciler_prepareOpsManagerDuplicatedUser(t *testing.T) {
 	ctx := context.Background()
+	resetCurrMockedAdmin(t)
 	testOm := DefaultOpsManagerBuilder().Build()
 	omConnectionFactory := om.NewDefaultCachedOMConnectionFactory()
-	reconciler, client, initializer := defaultTestOmReconciler(ctx, t, nil, "", "", testOm, nil, omConnectionFactory)
+	reconciler, client, initializer := defaultTestOmReconciler(ctx, t, nil, "", "", testOm, nil, omConnectionFactory, architectures.NonStatic)
 
 	reconciler.prepareOpsManager(ctx, testOm, testOm.CentralURL(), zap.S())
 
@@ -380,12 +559,26 @@ func TestOpsManagerGeneratesAppDBPassword_IfNotProvided(t *testing.T) {
 	assert.Len(t, password, 12, "auto generated password should have a size of 12")
 }
 
+func TestEnsureAppDbPassword_ErrorWhenPasswordSecretKeyRefNotFound(t *testing.T) {
+	ctx := context.Background()
+	testOm := DefaultOpsManagerBuilder().SetAppDBPassword("my-secret", "password").Build()
+	kubeManager, omConnectionFactory := mock.NewDefaultFakeClient(testOm)
+	appDBReconciler, err := newAppDbReconciler(ctx, kubeManager, testOm, omConnectionFactory.GetConnectionFunc, zap.S())
+	require.NoError(t, err)
+
+	password, err := appDBReconciler.ensureAppDbPassword(ctx, testOm, zap.S())
+
+	assert.Error(t, err)
+	assert.Empty(t, password)
+	assert.Contains(t, err.Error(), "my-secret")
+	assert.Contains(t, err.Error(), "does not exist")
+}
+
 func TestOpsManagerUsersPassword_SpecifiedInSpec(t *testing.T) {
 	ctx := context.Background()
-	log := zap.S()
 	testOm := DefaultOpsManagerBuilder().SetAppDBPassword("my-secret", "password").Build()
 	omConnectionFactory := om.NewDefaultCachedOMConnectionFactory()
-	reconciler, client, _ := defaultTestOmReconciler(ctx, t, nil, "", "", testOm, nil, omConnectionFactory)
+	_, client, _ := defaultTestOmReconciler(ctx, t, nil, "", "", testOm, nil, omConnectionFactory, architectures.NonStatic)
 
 	s := corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{Name: testOm.Spec.AppDB.PasswordSecretKeyRef.Name, Namespace: testOm.Namespace},
@@ -400,7 +593,7 @@ func TestOpsManagerUsersPassword_SpecifiedInSpec(t *testing.T) {
 
 	require.NoError(t, err)
 
-	appDBReconciler, err := reconciler.createNewAppDBReconciler(ctx, testOm, log)
+	appDBReconciler, err := newAppDbReconciler(ctx, client, testOm, omConnectionFactory.GetConnectionFunc, zap.S())
 	require.NoError(t, err)
 	password, err := appDBReconciler.ensureAppDbPassword(ctx, testOm, zap.S())
 
@@ -414,7 +607,7 @@ func TestBackupStatefulSetIsNotRemoved_WhenDisabled(t *testing.T) {
 		Enabled: true,
 	}).Build()
 	omConnectionFactory := om.NewDefaultCachedOMConnectionFactory()
-	reconciler, client, _ := defaultTestOmReconciler(ctx, t, nil, "", "", testOm, nil, omConnectionFactory)
+	reconciler, client, _ := defaultTestOmReconciler(ctx, t, nil, "", "", testOm, nil, omConnectionFactory, architectures.NonStatic)
 
 	checkOMReconciliationInvalid(ctx, t, reconciler, testOm, client)
 
@@ -436,13 +629,145 @@ func TestBackupStatefulSetIsNotRemoved_WhenDisabled(t *testing.T) {
 	assert.NoError(t, err, "Backup StatefulSet should not be removed when backup is disabled")
 }
 
+func TestOpsManagerLicenseFailureDoesNotBlockBackupDaemon(t *testing.T) {
+	ctx := context.Background()
+	testOm := DefaultOpsManagerBuilder().SetBackup(omv1.MongoDBOpsManagerBackup{
+		Enabled: true,
+	}).
+		AddOplogStoreConfig("oplog-store", "my-user", types.NamespacedName{Name: "config-0-mdb", Namespace: mock.TestNamespace}).
+		AddBlockStoreConfig("block-store", "my-user", types.NamespacedName{Name: "config-0-mdb", Namespace: mock.TestNamespace}).
+		Build()
+	testOm.Spec.License = &omv1.MongoDBOpsManagerLicense{
+		SecretRef: &omv1.SecretRef{Name: "om-license"},
+	}
+	licenseSecret := licenseSecretFor(testOm, "om-license", "license", licenseArtifactJSON("art-1"))
+
+	api.CurrMockedAdmin = api.NewMockedAdminProvider(testOm.CentralURL(), "jane.doe@g.com", "jane.doe@g.com-key", true).(*api.MockedOmAdmin)
+	api.CurrMockedAdmin.LicenseInstallErr = assert.AnError
+	t.Cleanup(func() { api.CurrMockedAdmin = nil })
+
+	omConnectionFactory := om.NewDefaultCachedOMConnectionFactory()
+	reconciler, client, _ := defaultTestOmReconciler(ctx, t, nil, "", "", testOm, nil, omConnectionFactory, architectures.NonStatic)
+	require.NoError(t, client.Create(ctx, &licenseSecret))
+	configureBackupResources(ctx, client, testOm)
+
+	var result reconcile.Result
+	for range 5 {
+		var err error
+		result, err = reconciler.Reconcile(ctx, requestFromObject(testOm))
+		require.NoError(t, err)
+		if result.RequeueAfter == 10*time.Second {
+			break
+		}
+	}
+	assert.Equal(t, 10*time.Second, result.RequeueAfter)
+
+	backupStatefulSet := &appsv1.StatefulSet{}
+	require.NoError(t, client.Get(ctx, kube.ObjectKey(testOm.Namespace, testOm.BackupDaemonStatefulSetName()), backupStatefulSet))
+
+	require.NoError(t, client.Get(ctx, kube.ObjectKeyFromApiObject(testOm), testOm))
+	licenseCondition := meta.FindStatusCondition(testOm.Status.OpsManagerStatus.Conditions, status.ConditionOperatorManagedLicense)
+	require.NotNil(t, licenseCondition)
+	assert.Equal(t, metav1.ConditionFalse, licenseCondition.Status)
+	assert.Equal(t, status.ReasonLicenseFailed, licenseCondition.Reason)
+}
+
+func TestOpsManagerReleaseWithoutTheLicenseSecretIsReportedOnce(t *testing.T) {
+	ctx := context.Background()
+	testOm, reconciler, kubeClient := newLicensedOpsManager(ctx, t)
+
+	require.NoError(t, kubeClient.Delete(ctx, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: testOm.Namespace, Name: "om-license"}}))
+	testOm.Spec.License.SecretRef = nil
+	require.NoError(t, kubeClient.Update(ctx, testOm))
+
+	// The operator can't identify the license it installed, so it reports that and stops tracking it.
+	result, err := reconciler.Reconcile(ctx, requestFromObject(testOm))
+	require.NoError(t, err)
+	assert.Equal(t, 10*time.Second, result.RequeueAfter)
+	require.NoError(t, kubeClient.Get(ctx, kube.ObjectKeyFromApiObject(testOm), testOm))
+	assertOperatorManagedLicense(t, testOm, status.ReasonLicenseFailed)
+	lastInstallSecretRef, err := reconciler.readLicenseSecretRef(ctx, testOm)
+	require.NoError(t, err)
+	assert.Empty(t, lastInstallSecretRef)
+
+	// The requeued reconcile succeeds without releasing anything, and Ops Manager keeps the license.
+	result, err = reconciler.Reconcile(ctx, requestFromObject(testOm))
+	require.NoError(t, err)
+	assert.Equal(t, util.TWENTY_FOUR_HOURS, result.RequeueAfter)
+	require.NoError(t, kubeClient.Get(ctx, kube.ObjectKeyFromApiObject(testOm), testOm))
+	assertOperatorManagedLicense(t, testOm, status.ReasonLicenseNotProvided)
+	assert.NotContains(t, testOm.Finalizers, util.OpsManagerLicenseFinalizer)
+	assert.Empty(t, api.CurrMockedAdmin.ReleasedIDs)
+}
+
+func TestOpsManagerDeletionWithoutTheLicenseSecretWaitsForIt(t *testing.T) {
+	ctx := context.Background()
+	testOm, reconciler, kubeClient := newLicensedOpsManager(ctx, t)
+
+	licenseSecret := licenseSecretFor(testOm, "om-license", util.DefaultOpsManagerLicenseKey, licenseArtifactJSON("art-1"))
+	require.NoError(t, kubeClient.Delete(ctx, &licenseSecret))
+	require.NoError(t, kubeClient.Delete(ctx, testOm))
+
+	// Without the Secret the operator can't identify the license, so the finalizer holds the deletion.
+	for range 2 {
+		_, err := reconciler.Reconcile(ctx, requestFromObject(testOm))
+		require.NoError(t, err)
+		require.NoError(t, kubeClient.Get(ctx, kube.ObjectKeyFromApiObject(testOm), testOm))
+		assert.Contains(t, testOm.Finalizers, util.OpsManagerLicenseFinalizer)
+		assertOperatorManagedLicense(t, testOm, status.ReasonLicenseFailed)
+	}
+	assert.Empty(t, api.CurrMockedAdmin.ReleasedIDs)
+
+	// Restoring the Secret lets the operator release the license and finish the deletion.
+	licenseSecret.ResourceVersion = ""
+	require.NoError(t, kubeClient.Create(ctx, &licenseSecret))
+	_, err := reconciler.Reconcile(ctx, requestFromObject(testOm))
+	require.NoError(t, err)
+	assert.Equal(t, []string{"art-1"}, api.CurrMockedAdmin.ReleasedIDs)
+	err = kubeClient.Get(ctx, kube.ObjectKeyFromApiObject(testOm), testOm)
+	assert.True(t, apiErrors.IsNotFound(err))
+}
+
+// newLicensedOpsManager reconciles an Ops Manager until it holds the license from the om-license Secret.
+func newLicensedOpsManager(ctx context.Context, t *testing.T) (*omv1.MongoDBOpsManager, *OpsManagerReconciler, kubernetesClient.Client) {
+	t.Helper()
+	testOm := DefaultOpsManagerBuilder().SetBackup(omv1.MongoDBOpsManagerBackup{Enabled: false}).Build()
+	testOm.Spec.License = &omv1.MongoDBOpsManagerLicense{
+		SecretRef: &omv1.SecretRef{Name: "om-license"},
+	}
+	licenseSecret := licenseSecretFor(testOm, "om-license", util.DefaultOpsManagerLicenseKey, licenseArtifactJSON("art-1"))
+
+	api.CurrMockedAdmin = api.NewMockedAdminProvider(testOm.CentralURL(), "jane.doe@g.com", "jane.doe@g.com-key", true).(*api.MockedOmAdmin)
+	api.CurrMockedAdmin.LicenseState = licensedView("LICENSED")
+	t.Cleanup(func() { api.CurrMockedAdmin = nil })
+
+	omConnectionFactory := om.NewDefaultCachedOMConnectionFactory()
+	reconciler, kubeClient, _ := defaultTestOmReconciler(ctx, t, nil, "", "", testOm, nil, omConnectionFactory, architectures.NonStatic)
+	require.NoError(t, kubeClient.Create(ctx, &licenseSecret))
+
+	checkOMReconciliationSuccessful(ctx, t, reconciler, testOm, kubeClient)
+	assertOperatorManagedLicense(t, testOm, status.ReasonLicenseManaged)
+	require.Contains(t, testOm.Finalizers, util.OpsManagerLicenseFinalizer)
+	lastInstallSecretRef, err := reconciler.readLicenseSecretRef(ctx, testOm)
+	require.NoError(t, err)
+	require.Equal(t, "om-license", lastInstallSecretRef)
+	return testOm, reconciler, kubeClient
+}
+
+func assertOperatorManagedLicense(t *testing.T, opsManager *omv1.MongoDBOpsManager, reason string) {
+	t.Helper()
+	condition := meta.FindStatusCondition(opsManager.Status.OpsManagerStatus.Conditions, status.ConditionOperatorManagedLicense)
+	require.NotNil(t, condition)
+	assert.Equal(t, reason, condition.Reason)
+}
+
 func TestOpsManagerPodTemplateSpec_IsAnnotatedWithHash(t *testing.T) {
 	ctx := context.Background()
 	testOm := DefaultOpsManagerBuilder().SetBackup(omv1.MongoDBOpsManagerBackup{
 		Enabled: false,
 	}).Build()
 	omConnectionFactory := om.NewDefaultCachedOMConnectionFactory()
-	reconciler, client, _ := defaultTestOmReconciler(ctx, t, nil, "", "", testOm, nil, omConnectionFactory)
+	reconciler, client, _ := defaultTestOmReconciler(ctx, t, nil, "", "", testOm, nil, omConnectionFactory, architectures.NonStatic)
 
 	s := secret.Builder().
 		SetName(testOm.Spec.AppDB.GetOpsManagerUserPasswordSecretName()).
@@ -481,18 +806,18 @@ func TestOpsManagerPodTemplateSpec_IsAnnotatedWithHash(t *testing.T) {
 func TestOpsManagerReconcileContainerImages(t *testing.T) {
 	initOpsManagerRelatedImageEnv := fmt.Sprintf("RELATED_IMAGE_%s_1_2_3", util.InitOpsManagerImageUrl)
 	opsManagerRelatedImageEnv := fmt.Sprintf("RELATED_IMAGE_%s_8_0_0", util.OpsManagerImageUrl)
-	mongodbRelatedImageEnv := fmt.Sprintf("RELATED_IMAGE_%s_8_0_0", mcoConstruct.MongodbImageEnv)
-	initAppdbRelatedImageEnv := fmt.Sprintf("RELATED_IMAGE_%s_3_4_5", util.InitAppdbImageUrlEnv)
+	mongodbRelatedImageEnv := fmt.Sprintf("RELATED_IMAGE_%s_8_0_0", util.MongodbImageEnv)
+	initDatabaseRelatedImageEnv := fmt.Sprintf("RELATED_IMAGE_%s_3_4_5", util.InitDatabaseImageUrlEnv)
 
 	imageUrlsMock := images.ImageUrls{
-		// Ops manager & backup deamon images
-		initOpsManagerRelatedImageEnv: "quay.io/mongodb/mongodb-kubernetes-init-ops-manager:@sha256:MONGODB_INIT_APPDB",
+		// Ops manager & backup daemon images
+		initOpsManagerRelatedImageEnv: "quay.io/mongodb/mongodb-kubernetes-init-ops-manager:@sha256:MONGODB_INIT_OPS_MANAGER",
 		opsManagerRelatedImageEnv:     "quay.io/mongodb/mongodb-enterprise-ops-manager:@sha256:MONGODB_OPS_MANAGER",
 
 		// AppDB images
-		mcoConstruct.AgentImageEnv: "quay.io/mongodb/mongodb-agent@sha256:AGENT_SHA", // In non-static architecture, this env var holds full container image uri
-		mongodbRelatedImageEnv:     "quay.io/mongodb/mongodb-enterprise-appdb-database-ubi@sha256:MONGODB_SHA",
-		initAppdbRelatedImageEnv:   "quay.io/mongodb/mongodb-kubernetes-init-appdb@sha256:INIT_APPDB_SHA",
+		util.AgentImageEnv:          "quay.io/mongodb/mongodb-agent@sha256:AGENT_SHA",
+		mongodbRelatedImageEnv:      "quay.io/mongodb/mongodb-enterprise-appdb-database-ubi@sha256:MONGODB_SHA",
+		initDatabaseRelatedImageEnv: "quay.io/mongodb/mongodb-kubernetes-init-database@sha256:INIT_DATABASE_SHA",
 	}
 
 	ctx := context.Background()
@@ -504,7 +829,7 @@ func TestOpsManagerReconcileContainerImages(t *testing.T) {
 		Build()
 
 	omConnectionFactory := om.NewDefaultCachedOMConnectionFactory()
-	reconciler, client, _ := defaultTestOmReconciler(ctx, t, imageUrlsMock, "3.4.5", "1.2.3", testOm, nil, omConnectionFactory)
+	reconciler, client, _ := defaultTestOmReconciler(ctx, t, imageUrlsMock, "3.4.5", "1.2.3", testOm, nil, omConnectionFactory, architectures.NonStatic)
 	configureBackupResources(ctx, client, testOm)
 
 	checkOMReconciliationSuccessful(ctx, t, reconciler, testOm, reconciler.client)
@@ -521,7 +846,7 @@ func TestOpsManagerReconcileContainerImages(t *testing.T) {
 			require.Len(t, sts.Spec.Template.Spec.InitContainers, 1)
 			require.Len(t, sts.Spec.Template.Spec.Containers, 1)
 
-			assert.Equal(t, "quay.io/mongodb/mongodb-kubernetes-init-ops-manager:@sha256:MONGODB_INIT_APPDB", sts.Spec.Template.Spec.InitContainers[0].Image)
+			assert.Equal(t, "quay.io/mongodb/mongodb-kubernetes-init-ops-manager:@sha256:MONGODB_INIT_OPS_MANAGER", sts.Spec.Template.Spec.InitContainers[0].Image)
 			assert.Equal(t, "quay.io/mongodb/mongodb-enterprise-ops-manager:@sha256:MONGODB_OPS_MANAGER", sts.Spec.Template.Spec.Containers[0].Image)
 		})
 	}
@@ -531,27 +856,24 @@ func TestOpsManagerReconcileContainerImages(t *testing.T) {
 	require.NoError(t, err)
 
 	require.Len(t, appDBSts.Spec.Template.Spec.InitContainers, 1)
-	require.Len(t, appDBSts.Spec.Template.Spec.Containers, 3)
+	require.Len(t, appDBSts.Spec.Template.Spec.Containers, 2)
 
-	assert.Equal(t, "quay.io/mongodb/mongodb-kubernetes-init-appdb@sha256:INIT_APPDB_SHA", appDBSts.Spec.Template.Spec.InitContainers[0].Image)
+	assert.Equal(t, "quay.io/mongodb/mongodb-kubernetes-init-database@sha256:INIT_DATABASE_SHA", appDBSts.Spec.Template.Spec.InitContainers[0].Image)
 	assert.Equal(t, "quay.io/mongodb/mongodb-agent@sha256:AGENT_SHA", appDBSts.Spec.Template.Spec.Containers[0].Image)
 	assert.Equal(t, "quay.io/mongodb/mongodb-enterprise-appdb-database-ubi@sha256:MONGODB_SHA", appDBSts.Spec.Template.Spec.Containers[1].Image)
-	assert.NotContains(t, appDBSts.Spec.Template.Spec.Containers[2].Image, util.OperatorVersion)
 }
 
 func TestOpsManagerReconcileContainerImagesWithStaticArchitecture(t *testing.T) {
-	t.Setenv(architectures.DefaultEnvArchitecture, string(architectures.Static))
-
 	opsManagerRelatedImageEnv := fmt.Sprintf("RELATED_IMAGE_%s_8_0_0", util.OpsManagerImageUrl)
-	mongodbRelatedImageEnv := fmt.Sprintf("RELATED_IMAGE_%s_8_0_0", mcoConstruct.MongodbImageEnv)
+	mongodbRelatedImageEnv := fmt.Sprintf("RELATED_IMAGE_%s_8_0_0", util.MongodbImageEnv)
 
 	imageUrlsMock := images.ImageUrls{
-		// Ops manager & backup deamon images
+		// Ops manager & backup daemon images
 		opsManagerRelatedImageEnv: "quay.io/mongodb/mongodb-enterprise-ops-manager:@sha256:MONGODB_OPS_MANAGER",
 
 		// AppDB images
-		mongodbRelatedImageEnv:          "quay.io/mongodb/mongodb-enterprise-appdb-database-ubi@sha256:MONGODB_SHA",
-		architectures.MdbAgentImageRepo: "quay.io/mongodb/mongodb-agent",
+		mongodbRelatedImageEnv: "quay.io/mongodb/mongodb-enterprise-appdb-database-ubi@sha256:MONGODB_SHA",
+		util.AgentImageUrlEnv:  "quay.io/mongodb/mongodb-agent",
 	}
 
 	ctx := context.Background()
@@ -563,7 +885,7 @@ func TestOpsManagerReconcileContainerImagesWithStaticArchitecture(t *testing.T) 
 		Build()
 
 	omConnectionFactory := om.NewDefaultCachedOMConnectionFactory()
-	reconciler, client, _ := defaultTestOmReconciler(ctx, t, imageUrlsMock, "", "", testOm, nil, omConnectionFactory)
+	reconciler, client, _ := defaultTestOmReconciler(ctx, t, imageUrlsMock, "", "", testOm, nil, omConnectionFactory, architectures.Static)
 	configureBackupResources(ctx, client, testOm)
 
 	checkOMReconciliationSuccessful(ctx, t, reconciler, testOm, reconciler.client)
@@ -589,10 +911,146 @@ func TestOpsManagerReconcileContainerImagesWithStaticArchitecture(t *testing.T) 
 	require.NoError(t, err)
 
 	require.Len(t, appDBSts.Spec.Template.Spec.InitContainers, 0)
-	require.Len(t, appDBSts.Spec.Template.Spec.Containers, 4)
+	require.Len(t, appDBSts.Spec.Template.Spec.Containers, 2)
 	assert.Equal(t, "quay.io/mongodb/mongodb-enterprise-appdb-database-ubi@sha256:MONGODB_SHA", appDBSts.Spec.Template.Spec.Containers[1].Image)
-	// In static architecture this container is a copy of agent container
-	assert.Equal(t, appDBSts.Spec.Template.Spec.Containers[0].Image, appDBSts.Spec.Template.Spec.Containers[3].Image)
+}
+
+func TestOpsManagerReconcileAppDBContainerImageType(t *testing.T) {
+	tests := []struct {
+		name                string
+		defaultArchitecture architectures.DefaultArchitecture
+		defaultImageType    architectures.ImageType
+		annotations         map[string]string
+		wantImageType       architectures.ImageType
+	}{
+		{
+			name:                "static without configuration uses ubi9",
+			defaultArchitecture: architectures.Static,
+			wantImageType:       architectures.ImageTypeUBI9,
+		},
+		{
+			name:                "static uses global image type",
+			defaultArchitecture: architectures.Static,
+			defaultImageType:    architectures.ImageTypeUBI9Slim,
+			wantImageType:       architectures.ImageTypeUBI9Slim,
+		},
+		{
+			name:                "static annotation overrides global image type",
+			defaultArchitecture: architectures.Static,
+			defaultImageType:    architectures.ImageTypeUBI9,
+			annotations: map[string]string{
+				architectures.ContainerImageTypeAnnotation: string(architectures.ImageTypeUBI9Slim),
+			},
+			wantImageType: architectures.ImageTypeUBI9Slim,
+		},
+		{
+			name:                "non-static without configuration uses ubi8",
+			defaultArchitecture: architectures.NonStatic,
+			wantImageType:       architectures.ImageTypeUBI8,
+		},
+		{
+			name:                "non-static uses global image type",
+			defaultArchitecture: architectures.NonStatic,
+			defaultImageType:    architectures.ImageTypeUBI9Slim,
+			wantImageType:       architectures.ImageTypeUBI9Slim,
+		},
+		{
+			name:                "non-static annotation overrides global image type",
+			defaultArchitecture: architectures.NonStatic,
+			defaultImageType:    architectures.ImageTypeUBI9,
+			annotations: map[string]string{
+				architectures.ContainerImageTypeAnnotation: string(architectures.ImageTypeUBI9Slim),
+			},
+			wantImageType: architectures.ImageTypeUBI9Slim,
+		},
+		{
+			name:                "non-static architecture annotation honors image type annotation",
+			defaultArchitecture: architectures.Static,
+			annotations: map[string]string{
+				architectures.ArchitectureAnnotation:       string(architectures.NonStatic),
+				architectures.ContainerImageTypeAnnotation: string(architectures.ImageTypeUBI9Slim),
+			},
+			wantImageType: architectures.ImageTypeUBI9Slim,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			imageUrlsMock := images.ImageUrls{
+				fmt.Sprintf("RELATED_IMAGE_%s_8_0_0", util.OpsManagerImageUrl): "quay.io/mongodb/mongodb-enterprise-ops-manager:@sha256:MONGODB_OPS_MANAGER",
+				util.AgentImageUrlEnv: "quay.io/mongodb/mongodb-agent",
+				util.MongodbImageEnv:  "quay.io/mongodb/mongodb-enterprise-server",
+			}
+
+			ctx := context.Background()
+			testOm := DefaultOpsManagerBuilder().
+				SetVersion("8.0.0").
+				SetAppDbVersion("8.0.23").
+				SetBackup(omv1.MongoDBOpsManagerBackup{Enabled: false}).
+				Build()
+			testOm.SetAnnotations(test.annotations)
+
+			omConnectionFactory := om.NewDefaultCachedOMConnectionFactory()
+			reconciler, client, _ := defaultTestOmReconciler(ctx, t, imageUrlsMock, "", "", testOm, nil, omConnectionFactory, test.defaultArchitecture)
+			reconciler.defaultImageType = test.defaultImageType
+
+			checkOMReconciliationSuccessful(ctx, t, reconciler, testOm, reconciler.client)
+
+			appDBSts := appsv1.StatefulSet{}
+			err := client.Get(ctx, kube.ObjectKey(testOm.Namespace, testOm.Spec.AppDB.Name()), &appDBSts)
+			require.NoError(t, err)
+			wantImage := fmt.Sprintf("quay.io/mongodb/mongodb-enterprise-server:8.0.23-%s", test.wantImageType)
+			assert.Equal(t, wantImage, findContainerImage(appDBSts.Spec.Template.Spec.Containers, util.MongodbContainerName))
+			assert.False(t, hasContainerImageTypeWarning(testOm.Status.AppDbStatus.Warnings), "AppDB status warnings: %v", testOm.Status.AppDbStatus.Warnings)
+		})
+	}
+}
+
+func TestOpsManagerAppDBContainerImageTypeAnnotationWarning(t *testing.T) {
+	tests := []struct {
+		name                string
+		defaultArchitecture architectures.DefaultArchitecture
+		imageType           string
+		wantWarning         bool
+	}{
+		{
+			name:                "supported annotation on static has no warning",
+			defaultArchitecture: architectures.Static,
+			imageType:           string(architectures.ImageTypeUBI9Slim),
+		},
+		{
+			name:                "unsupported annotation on static warns",
+			defaultArchitecture: architectures.Static,
+			imageType:           "ubi9slim",
+			wantWarning:         true,
+		},
+		{
+			name:                "supported annotation on non-static has no warning",
+			defaultArchitecture: architectures.NonStatic,
+			imageType:           string(architectures.ImageTypeUBI9Slim),
+		},
+		{
+			name:                "unsupported annotation on non-static warns",
+			defaultArchitecture: architectures.NonStatic,
+			imageType:           "ubi9slim",
+			wantWarning:         true,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			ctx := context.Background()
+			testOm := DefaultOpsManagerBuilder().SetBackup(omv1.MongoDBOpsManagerBackup{Enabled: false}).Build()
+			testOm.SetAnnotations(map[string]string{architectures.ContainerImageTypeAnnotation: test.imageType})
+
+			omConnectionFactory := om.NewDefaultCachedOMConnectionFactory()
+			reconciler, _, _ := defaultTestOmReconciler(ctx, t, nil, "", "", testOm, nil, omConnectionFactory, test.defaultArchitecture)
+
+			checkOMReconciliationSuccessful(ctx, t, reconciler, testOm, reconciler.client)
+
+			assert.Equal(t, test.wantWarning, hasContainerImageTypeWarning(testOm.Status.AppDbStatus.Warnings), "AppDB status warnings: %v", testOm.Status.AppDbStatus.Warnings)
+		})
+	}
 }
 
 func TestOpsManagerConnectionString_IsPassedAsSecretRef(t *testing.T) {
@@ -601,7 +1059,7 @@ func TestOpsManagerConnectionString_IsPassedAsSecretRef(t *testing.T) {
 		Enabled: false,
 	}).Build()
 	omConnectionFactory := om.NewDefaultCachedOMConnectionFactory()
-	reconciler, client, _ := defaultTestOmReconciler(ctx, t, nil, "", "", testOm, nil, omConnectionFactory)
+	reconciler, client, _ := defaultTestOmReconciler(ctx, t, nil, "", "", testOm, nil, omConnectionFactory, architectures.NonStatic)
 
 	checkOMReconciliationSuccessful(ctx, t, reconciler, testOm, reconciler.client)
 
@@ -647,7 +1105,7 @@ func TestOpsManagerWithKMIP(t *testing.T) {
 	}
 
 	omConnectionFactory := om.NewDefaultCachedOMConnectionFactory()
-	reconciler, client, _ := defaultTestOmReconciler(ctx, t, nil, "", "", testOm, nil, omConnectionFactory)
+	reconciler, client, _ := defaultTestOmReconciler(ctx, t, nil, "", "", testOm, nil, omConnectionFactory, architectures.NonStatic)
 	addKMIPTestResources(ctx, client, testOm, mdbName, clientCertificatePrefix)
 	configureBackupResources(ctx, client, testOm)
 
@@ -726,7 +1184,7 @@ func TestOpsManagerBackupAssignmentLabels(t *testing.T) {
 	testOm.Spec.Backup.S3Configs[0].AssignmentLabels = assignmentLabels
 
 	omConnectionFactory := om.NewDefaultCachedOMConnectionFactory()
-	reconciler, client, _ := defaultTestOmReconciler(ctx, t, nil, "", "", testOm, nil, omConnectionFactory)
+	reconciler, client, _ := defaultTestOmReconciler(ctx, t, nil, "", "", testOm, nil, omConnectionFactory, architectures.NonStatic)
 	configureBackupResources(ctx, client, testOm)
 
 	mockedAdmin := api.NewMockedAdminProvider("testUrl", "publicApiKey", "privateApiKey", true)
@@ -736,10 +1194,10 @@ func TestOpsManagerBackupAssignmentLabels(t *testing.T) {
 	require.NoError(t, err)
 
 	// when
-	reconciler.prepareBackupInOpsManager(ctx, reconcilerHelper, testOm, mockedAdmin, "", zap.S())
-	blockStoreConfigs, _ := mockedAdmin.ReadBlockStoreConfigs()
-	oplogConfigs, _ := mockedAdmin.ReadOplogStoreConfigs()
-	s3Configs, _ := mockedAdmin.ReadS3Configs()
+	reconciler.prepareBackupInOpsManager(ctx, reconcilerHelper, testOm, mockedAdmin, &AppDBConfig{}, zap.S())
+	blockStoreConfigs, _ := mockedAdmin.ReadBlockStoreConfigs(ctx)
+	oplogConfigs, _ := mockedAdmin.ReadOplogStoreConfigs(ctx)
+	s3Configs, _ := mockedAdmin.ReadS3Configs(ctx)
 	daemonConfigs, _ := mockedAdmin.(*api.MockedOmAdmin).ReadDaemonConfigs()
 
 	// then
@@ -749,28 +1207,423 @@ func TestOpsManagerBackupAssignmentLabels(t *testing.T) {
 	assert.Equal(t, assignmentLabels, daemonConfigs[0].Labels)
 }
 
+func TestOpsManagerBackupObjectLock(t *testing.T) {
+	ctx := context.Background()
+
+	testOm := DefaultOpsManagerBuilder().
+		SetVersion("8.0.19").
+		AddOplogStoreConfig("oplog-store-2", "my-user", types.NamespacedName{Name: "config-0-mdb", Namespace: mock.TestNamespace}).
+		AddS3SnapshotStore(omv1.S3Config{Name: "s3-config", S3SecretRef: &omv1.SecretRef{Name: "s3-secret"}, ObjectLockEnabled: new(true)}).
+		Build()
+
+	omConnectionFactory := om.NewDefaultCachedOMConnectionFactory()
+	reconciler, client, _ := defaultTestOmReconciler(ctx, t, nil, "", "", testOm, nil, omConnectionFactory, architectures.NonStatic)
+	configureBackupResources(ctx, client, testOm)
+
+	mockedAdmin := api.NewMockedAdminProvider("testUrl", "publicApiKey", "privateApiKey", true)
+	defer mockedAdmin.(*api.MockedOmAdmin).Reset()
+
+	reconcilerHelper, err := NewOpsManagerReconcilerHelper(ctx, reconciler, testOm, nil, zap.S())
+	require.NoError(t, err)
+
+	// when
+	reconciler.prepareBackupInOpsManager(ctx, reconcilerHelper, testOm, mockedAdmin, &AppDBConfig{}, zap.S())
+	s3Configs, _ := mockedAdmin.ReadS3Configs(ctx)
+	// then
+	assert.Equal(t, true, *s3Configs[0].ObjectLockEnabled)
+}
+
+func TestOpsManagerBackupObjectLockNotSentWhenUnset(t *testing.T) {
+	ctx := context.Background()
+
+	testOm := DefaultOpsManagerBuilder().
+		SetVersion("8.0.19").
+		AddOplogStoreConfig("oplog-store-2", "my-user", types.NamespacedName{Name: "config-0-mdb", Namespace: mock.TestNamespace}).
+		AddS3SnapshotStore(omv1.S3Config{Name: "s3-config", S3SecretRef: &omv1.SecretRef{Name: "s3-secret"}}).
+		Build()
+
+	omConnectionFactory := om.NewDefaultCachedOMConnectionFactory()
+	reconciler, client, _ := defaultTestOmReconciler(ctx, t, nil, "", "", testOm, nil, omConnectionFactory, architectures.NonStatic)
+	configureBackupResources(ctx, client, testOm)
+
+	mockedAdmin := api.NewMockedAdminProvider("testUrl", "publicApiKey", "privateApiKey", true)
+	defer mockedAdmin.(*api.MockedOmAdmin).Reset()
+
+	reconcilerHelper, err := NewOpsManagerReconcilerHelper(ctx, reconciler, testOm, nil, zap.S())
+	require.NoError(t, err)
+
+	// when
+	reconciler.prepareBackupInOpsManager(ctx, reconcilerHelper, testOm, mockedAdmin, &AppDBConfig{}, zap.S())
+	s3Configs, _ := mockedAdmin.ReadS3Configs(ctx)
+	// then
+	assert.Nil(t, s3Configs[0].ObjectLockEnabled)
+}
+
+func TestOpsManagerBackupObjectLockRetentionFields(t *testing.T) {
+	ctx := context.Background()
+
+	testOm := DefaultOpsManagerBuilder().
+		SetVersion("8.0.27").
+		AddOplogStoreConfig("oplog-store-2", "my-user", types.NamespacedName{Name: "config-0-mdb", Namespace: mock.TestNamespace}).
+		AddS3SnapshotStore(omv1.S3Config{Name: "s3-config", S3SecretRef: &omv1.SecretRef{Name: "s3-secret"}, ObjectLockEnabled: new(true), ObjectRetentionDays: new(30), ObjectRetentionMode: new("COMPLIANCE")}).
+		Build()
+
+	omConnectionFactory := om.NewDefaultCachedOMConnectionFactory()
+	reconciler, client, _ := defaultTestOmReconciler(ctx, t, nil, "", "", testOm, nil, omConnectionFactory, architectures.NonStatic)
+	configureBackupResources(ctx, client, testOm)
+
+	mockedAdmin := api.NewMockedAdminProvider("testUrl", "publicApiKey", "privateApiKey", true)
+	defer mockedAdmin.(*api.MockedOmAdmin).Reset()
+
+	reconcilerHelper, err := NewOpsManagerReconcilerHelper(ctx, reconciler, testOm, nil, zap.S())
+	require.NoError(t, err)
+
+	// when
+	reconciler.prepareBackupInOpsManager(ctx, reconcilerHelper, testOm, mockedAdmin, &AppDBConfig{}, zap.S())
+	s3Configs, _ := mockedAdmin.ReadS3Configs(ctx)
+	// then
+	require.Len(t, s3Configs, 1)
+	assert.Equal(t, true, *s3Configs[0].ObjectLockEnabled)
+	assert.Equal(t, 30, *s3Configs[0].ObjectRetentionDays)
+	assert.Equal(t, "COMPLIANCE", *s3Configs[0].ObjectRetentionMode)
+}
+
+func TestOpsManagerBackupBucketDerivedObjectLockFields(t *testing.T) {
+	ctx := context.Background()
+
+	testOm := DefaultOpsManagerBuilder().
+		SetVersion("8.0.28").
+		AddOplogStoreConfig("oplog-store-2", "my-user", types.NamespacedName{Name: "config-0-mdb", Namespace: mock.TestNamespace}).
+		AddS3SnapshotStore(omv1.S3Config{
+			Name:                  "snapshot",
+			S3SecretRef:           &omv1.SecretRef{Name: "s3-secret"},
+			ObjectLockEnabled:     new(true),
+			ObjectRetentionDays:   new(30),
+			ObjectRetentionMode:   new("GOVERNANCE"),
+			PortableBackupEnabled: new(true),
+		}).
+		Build()
+	testOm.Spec.Backup.S3OplogStoreConfigs = []omv1.S3Config{{
+		Name:                  "oplog",
+		S3SecretRef:           &omv1.SecretRef{Name: "s3-secret"},
+		ObjectLockEnabled:     new(true),
+		ObjectRetentionDays:   new(30),
+		ObjectRetentionMode:   new("GOVERNANCE"),
+		PortableBackupEnabled: new(true),
+	}}
+
+	reconciler, client, _ := defaultTestOmReconciler(ctx, t, nil, "", "", testOm, nil, om.NewDefaultCachedOMConnectionFactory(), architectures.NonStatic)
+	configureBackupResources(ctx, client, testOm)
+	mockedAdmin := api.NewMockedAdminProvider("testUrl", "publicApiKey", "privateApiKey", true)
+	defer mockedAdmin.(*api.MockedOmAdmin).Reset()
+
+	reconcilerHelper, err := NewOpsManagerReconcilerHelper(ctx, reconciler, testOm, nil, zap.S())
+	require.NoError(t, err)
+	status := reconciler.prepareBackupInOpsManager(ctx, reconcilerHelper, testOm, mockedAdmin, &AppDBConfig{}, zap.S())
+	require.True(t, status.IsOK())
+
+	snapshotConfigs, err := mockedAdmin.ReadS3Configs(ctx)
+	require.NoError(t, err)
+	require.Len(t, snapshotConfigs, 1)
+	assert.Nil(t, snapshotConfigs[0].ObjectLockEnabled)
+	assert.Nil(t, snapshotConfigs[0].ObjectRetentionDays)
+	assert.Nil(t, snapshotConfigs[0].ObjectRetentionMode)
+	assert.Equal(t, new(true), snapshotConfigs[0].PortableBackupEnabled)
+
+	oplogConfigs, err := mockedAdmin.ReadS3OplogStoreConfigs(ctx)
+	require.NoError(t, err)
+	require.Len(t, oplogConfigs, 1)
+	assert.Nil(t, oplogConfigs[0].ObjectLockEnabled)
+	assert.Nil(t, oplogConfigs[0].ObjectRetentionDays)
+	assert.Nil(t, oplogConfigs[0].ObjectRetentionMode)
+	assert.Equal(t, new(true), oplogConfigs[0].PortableBackupEnabled)
+}
+
+func TestOpsManagerBackupDeprecatedObjectLockWarningIsPersisted(t *testing.T) {
+	ctx := context.Background()
+	testOm := DefaultOpsManagerBuilder().
+		SetVersion("8.0.28").
+		AddOplogStoreConfig("oplog-store", "my-user", types.NamespacedName{Name: "config-0-mdb", Namespace: mock.TestNamespace}).
+		AddS3SnapshotStore(omv1.S3Config{Name: "s3-config", S3SecretRef: &omv1.SecretRef{Name: "s3-secret"}, ObjectLockEnabled: new(true)}).
+		Build()
+
+	reconciler, mockedClient, _ := defaultTestOmReconciler(ctx, t, nil, "", "", testOm, nil, om.NewDefaultCachedOMConnectionFactory(), architectures.NonStatic)
+	configureBackupResources(ctx, mockedClient, testOm)
+
+	// the first reconcile is requeued to configure AppDB monitoring
+	_, err := reconciler.Reconcile(ctx, requestFromObject(testOm))
+	require.NoError(t, err)
+	_, err = reconciler.Reconcile(ctx, requestFromObject(testOm))
+	require.NoError(t, err)
+
+	require.NoError(t, mockedClient.Get(ctx, kube.ObjectKeyFromApiObject(testOm), testOm))
+	assert.Equal(t, status.PhaseRunning, testOm.Status.BackupStatus.Phase)
+	require.Len(t, testOm.Status.BackupStatus.Warnings, 1)
+	assert.Contains(t, string(testOm.Status.BackupStatus.Warnings[0]), "s3Stores/s3-config")
+}
+
+func TestValidatePortableBackupUpdate(t *testing.T) {
+	tests := []struct {
+		name    string
+		current *bool
+		desired *bool
+		wantErr bool
+	}{
+		{name: "disable enabled portable backups", current: new(true), desired: new(false), wantErr: true},
+		{name: "omitted desired value preserves enabled setting", current: new(true)},
+		{name: "no transition from false", current: new(false), desired: new(false)},
+		{name: "no current portable setting", desired: new(false)},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := validatePortableBackupUpdate(
+				backup.S3Config{Id: "store", PortableBackupEnabled: tt.current},
+				backup.S3Config{Id: "store", PortableBackupEnabled: tt.desired},
+			)
+			if tt.wantErr {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), "cannot be set to false")
+			} else {
+				assert.NoError(t, err)
+			}
+		})
+	}
+}
+
 func TestTriggerOmChangedEventIfNeeded(t *testing.T) {
 	ctx := context.Background()
 	t.Run("Om changed event got triggered, major version update", func(t *testing.T) {
 		nextScheduledTime := agents.NextScheduledUpgradeTime()
-		assert.NoError(t, triggerOmChangedEventIfNeeded(ctx, omv1.NewOpsManagerBuilder().SetVersion("5.2.13").SetOMStatusVersion("4.2.13").Build(), nil, zap.S()))
+		assert.NoError(t, triggerOmChangedEventIfNeeded(ctx, omv1.NewOpsManagerBuilder().SetVersion("5.2.13").SetOMStatusVersion("4.2.13").Build(), nil, architectures.NonStatic, zap.S()))
 		assert.NotEqual(t, nextScheduledTime, agents.NextScheduledUpgradeTime())
 	})
 	t.Run("Om changed event got triggered, minor version update", func(t *testing.T) {
 		nextScheduledTime := agents.NextScheduledUpgradeTime()
-		assert.NoError(t, triggerOmChangedEventIfNeeded(ctx, omv1.NewOpsManagerBuilder().SetVersion("4.4.0").SetOMStatusVersion("4.2.13").Build(), nil, zap.S()))
+		assert.NoError(t, triggerOmChangedEventIfNeeded(ctx, omv1.NewOpsManagerBuilder().SetVersion("4.4.0").SetOMStatusVersion("4.2.13").Build(), nil, architectures.NonStatic, zap.S()))
 		assert.NotEqual(t, nextScheduledTime, agents.NextScheduledUpgradeTime())
 	})
 	t.Run("Om changed event got triggered, minor version update, candidate version", func(t *testing.T) {
 		nextScheduledTime := agents.NextScheduledUpgradeTime()
-		assert.NoError(t, triggerOmChangedEventIfNeeded(ctx, omv1.NewOpsManagerBuilder().SetVersion("4.4.0-rc2").SetOMStatusVersion("4.2.13").Build(), nil, zap.S()))
+		assert.NoError(t, triggerOmChangedEventIfNeeded(ctx, omv1.NewOpsManagerBuilder().SetVersion("4.4.0-rc2").SetOMStatusVersion("4.2.13").Build(), nil, architectures.NonStatic, zap.S()))
 		assert.NotEqual(t, nextScheduledTime, agents.NextScheduledUpgradeTime())
 	})
 	t.Run("Om changed event not triggered, patch version update", func(t *testing.T) {
 		nextScheduledTime := agents.NextScheduledUpgradeTime()
-		assert.NoError(t, triggerOmChangedEventIfNeeded(ctx, omv1.NewOpsManagerBuilder().SetVersion("4.4.10").SetOMStatusVersion("4.4.0").Build(), nil, zap.S()))
+		assert.NoError(t, triggerOmChangedEventIfNeeded(ctx, omv1.NewOpsManagerBuilder().SetVersion("4.4.10").SetOMStatusVersion("4.4.0").Build(), nil, architectures.NonStatic, zap.S()))
 		assert.Equal(t, nextScheduledTime, agents.NextScheduledUpgradeTime())
 	})
+}
+
+const stuckTerminatingFinalizer = "test.mongodb.com/keep-terminating"
+
+func backupDaemonPod(om *omv1.MongoDBOpsManager, finalizers ...string) *corev1.Pod {
+	return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+		Name:       om.BackupDaemonStatefulSetName() + "-0",
+		Namespace:  om.Namespace,
+		Labels:     map[string]string{"app": om.BackupDaemonServiceName()},
+		Finalizers: finalizers,
+	}}
+}
+
+func TestStopBackupDaemonIfNeeded(t *testing.T) {
+	tests := []struct {
+		name                  string
+		statusVersion         string
+		podFinalizers         []string
+		expectedStopped       bool
+		expectedReplicas      int32
+		expectedPodsRemaining int
+	}{
+		{
+			name:                  "version did not change",
+			statusVersion:         "7.0.0",
+			expectedStopped:       true,
+			expectedReplicas:      1,
+			expectedPodsRemaining: 1,
+		},
+		{
+			name:                  "first deployment",
+			statusVersion:         "",
+			expectedStopped:       true,
+			expectedReplicas:      1,
+			expectedPodsRemaining: 1,
+		},
+		{
+			name:             "upgrade stops the daemon",
+			statusVersion:    "6.0.0",
+			expectedStopped:  true,
+			expectedReplicas: 0,
+		},
+		{
+			name:                  "upgrade waits for a terminating daemon pod",
+			statusVersion:         "6.0.0",
+			podFinalizers:         []string{stuckTerminatingFinalizer},
+			expectedStopped:       false,
+			expectedReplicas:      0,
+			expectedPodsRemaining: 1,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			testOm := DefaultOpsManagerBuilder().SetOMStatusVersion(tt.statusVersion).Build()
+			reconciler, kubeClient, _ := defaultTestOmReconciler(ctx, t, nil, "", "", testOm, nil, om.NewDefaultCachedOMConnectionFactory(), architectures.NonStatic)
+
+			require.NoError(t, kubeClient.Create(ctx, &appsv1.StatefulSet{
+				ObjectMeta: metav1.ObjectMeta{Name: testOm.BackupDaemonStatefulSetName(), Namespace: testOm.Namespace},
+				Spec:       appsv1.StatefulSetSpec{Replicas: new(int32(1))},
+			}))
+			require.NoError(t, kubeClient.Create(ctx, backupDaemonPod(testOm, tt.podFinalizers...)))
+
+			helper, err := NewOpsManagerReconcilerHelper(ctx, reconciler, testOm, nil, zap.S())
+			require.NoError(t, err)
+
+			stopped, err := reconciler.stopBackupDaemonIfNeeded(ctx, helper)
+			require.NoError(t, err)
+
+			assert.Equal(t, tt.expectedStopped, stopped)
+
+			sts := appsv1.StatefulSet{}
+			require.NoError(t, kubeClient.Get(ctx, kube.ObjectKey(testOm.Namespace, testOm.BackupDaemonStatefulSetName()), &sts))
+			assert.Equal(t, tt.expectedReplicas, *sts.Spec.Replicas)
+
+			pods := corev1.PodList{}
+			require.NoError(t, kubeClient.List(ctx, &pods))
+			assert.Len(t, pods.Items, tt.expectedPodsRemaining)
+		})
+	}
+}
+
+// TestStopBackupDaemonIfNeeded_MultiCluster verifies that a Backup Daemon pod stuck terminating in one member cluster
+// does not prevent the Backup Daemon from being stopped in the others.
+func TestStopBackupDaemonIfNeeded_MultiCluster(t *testing.T) {
+	ctx := context.Background()
+	clusterNames := []string{"cluster-a", "cluster-b"}
+	testOm := DefaultOpsManagerBuilder().
+		SetOpsManagerTopology(omv1.ClusterTopologyMultiCluster).
+		SetOpsManagerClusterSpecList([]omv1.ClusterSpecOMItem{
+			{ClusterName: clusterNames[0], Members: 1},
+			{ClusterName: clusterNames[1], Members: 1},
+		}).
+		SetOMStatusVersion("6.0.0").
+		Build()
+
+	omConnectionFactory := om.NewDefaultCachedOMConnectionFactory()
+	memberClients := map[string]client.Client{}
+	for _, name := range clusterNames {
+		memberClients[name] = mock.NewEmptyFakeClientBuilder().
+			WithInterceptorFuncs(interceptor.Funcs{Get: mock.GetFakeClientInterceptorGetFunc(omConnectionFactory, true, true)}).
+			Build()
+	}
+
+	centralClient := kubernetesClient.NewClient(mock.NewEmptyFakeClientBuilder().
+		WithObjects(testOm.DeepCopy()).
+		WithInterceptorFuncs(interceptor.Funcs{Get: mock.GetFakeClientInterceptorGetFunc(omConnectionFactory, true, true)}).
+		Build())
+	reconciler := NewOpsManagerReconciler(ctx, centralClient, memberClients, images.ImageUrls{}, "", "", architectures.NonStatic, "", omConnectionFactory.GetConnectionFunc, &MockedInitializer{expectedOmURL: testOm.CentralURL(), t: t}, func(baseUrl string, user string, publicApiKey string, ca *string) api.OpsManagerAdmin {
+		return api.NewMockedAdminProvider(baseUrl, user, publicApiKey, true).(*api.MockedOmAdmin)
+	})
+
+	helper, err := NewOpsManagerReconcilerHelper(ctx, reconciler, testOm, memberClients, zap.S())
+	require.NoError(t, err)
+	require.Len(t, helper.getHealthyMemberClusters(), len(clusterNames))
+
+	// the first cluster is stuck terminating, the second one stops right away
+	for i, memberCluster := range helper.getHealthyMemberClusters() {
+		require.NoError(t, memberCluster.Client.Create(ctx, &appsv1.StatefulSet{
+			ObjectMeta: metav1.ObjectMeta{Name: helper.BackupDaemonStatefulSetNameForMemberCluster(memberCluster), Namespace: testOm.Namespace},
+			Spec:       appsv1.StatefulSetSpec{Replicas: new(int32(1))},
+		}))
+
+		pod := backupDaemonPod(testOm)
+		pod.Name = helper.BackupDaemonStatefulSetNameForMemberCluster(memberCluster) + "-0"
+		pod.Labels = map[string]string{"app": helper.BackupDaemonHeadlessServiceNameForMemberCluster(memberCluster)}
+		if i == 0 {
+			pod.Finalizers = []string{stuckTerminatingFinalizer}
+		}
+		require.NoError(t, memberCluster.Client.Create(ctx, pod))
+	}
+
+	stopped, err := reconciler.stopBackupDaemonIfNeeded(ctx, helper)
+	require.NoError(t, err)
+	assert.False(t, stopped)
+
+	for i, memberCluster := range helper.getHealthyMemberClusters() {
+		sts := appsv1.StatefulSet{}
+		require.NoError(t, memberCluster.Client.Get(ctx, kube.ObjectKey(testOm.Namespace, helper.BackupDaemonStatefulSetNameForMemberCluster(memberCluster)), &sts))
+		assert.Zero(t, *sts.Spec.Replicas, "Backup Daemon must be scaled down in %s", memberCluster.Name)
+
+		pods := corev1.PodList{}
+		require.NoError(t, memberCluster.Client.List(ctx, &pods, client.InNamespace(testOm.Namespace)))
+		if i == 0 {
+			assert.Len(t, pods.Items, 1, "the pod with a finalizer stays terminating in %s", memberCluster.Name)
+		} else {
+			assert.Empty(t, pods.Items, "Backup Daemon pods must be deleted in %s", memberCluster.Name)
+		}
+	}
+}
+
+func TestStopBackupDaemonIfNeeded_NoBackupDaemon(t *testing.T) {
+	ctx := context.Background()
+	testOm := DefaultOpsManagerBuilder().SetOMStatusVersion("6.0.0").Build()
+	reconciler, _, _ := defaultTestOmReconciler(ctx, t, nil, "", "", testOm, nil, om.NewDefaultCachedOMConnectionFactory(), architectures.NonStatic)
+	helper, err := NewOpsManagerReconcilerHelper(ctx, reconciler, testOm, nil, zap.S())
+	require.NoError(t, err)
+
+	stopped, err := reconciler.stopBackupDaemonIfNeeded(ctx, helper)
+	require.NoError(t, err)
+	assert.True(t, stopped)
+}
+
+func TestOpsManagerUpgrade_StopsBackupDaemonBeforeRollingOpsManager(t *testing.T) {
+	ctx := context.Background()
+	testOm := DefaultOpsManagerBuilder().AddS3Config("s3-config", "s3-secret").
+		AddOplogStoreConfig("oplog-store-0", "my-user", types.NamespacedName{Name: "config-0-mdb", Namespace: mock.TestNamespace}).
+		Build()
+	reconciler, kubeClient, _ := defaultTestOmReconciler(ctx, t, nil, "", "", testOm, nil, om.NewDefaultCachedOMConnectionFactory(), architectures.NonStatic)
+	configureBackupResources(ctx, kubeClient, testOm)
+
+	// the first reconcile requeues to configure the AppDB monitoring, the second one completes the deployment
+	for range 2 {
+		_, err := reconciler.Reconcile(ctx, requestFromObject(testOm))
+		require.NoError(t, err)
+	}
+	require.NoError(t, kubeClient.Get(ctx, kube.ObjectKeyFromApiObject(testOm), testOm))
+	require.Equal(t, "7.0.0", testOm.Status.OpsManagerStatus.Version)
+
+	// the finalizer keeps the pod around after it is deleted, as a daemon that is still draining would be
+	require.NoError(t, kubeClient.Create(ctx, backupDaemonPod(testOm, stuckTerminatingFinalizer)))
+	testOm.Spec.Version = "7.0.1"
+	require.NoError(t, kubeClient.Update(ctx, testOm))
+
+	omImage := func() string {
+		sts := appsv1.StatefulSet{}
+		require.NoError(t, kubeClient.Get(ctx, kube.ObjectKey(testOm.Namespace, testOm.OpsManagerStatefulSetName()), &sts))
+		return sts.Spec.Template.Spec.Containers[0].Image
+	}
+	backupDaemonImage := func() string {
+		sts := appsv1.StatefulSet{}
+		require.NoError(t, kubeClient.Get(ctx, kube.ObjectKey(testOm.Namespace, testOm.BackupDaemonStatefulSetName()), &sts))
+		return sts.Spec.Template.Spec.Containers[0].Image
+	}
+
+	res, err := reconciler.Reconcile(ctx, requestFromObject(testOm))
+	require.NoError(t, err)
+	assert.Positive(t, res.RequeueAfter)
+	assert.Contains(t, omImage(), "7.0.0", "Ops Manager must not be rolled while the Backup Daemon is still stopping")
+
+	daemonPod := &corev1.Pod{}
+	require.NoError(t, kubeClient.Get(ctx, kube.ObjectKeyFromApiObject(backupDaemonPod(testOm)), daemonPod))
+	assert.NotNil(t, daemonPod.DeletionTimestamp)
+
+	daemonPod.Finalizers = nil
+	require.NoError(t, kubeClient.Update(ctx, daemonPod))
+
+	_, err = reconciler.Reconcile(ctx, requestFromObject(testOm))
+	require.NoError(t, err)
+	assert.Contains(t, omImage(), "7.0.1")
+	assert.Contains(t, backupDaemonImage(), "7.0.1")
 }
 
 func TestBackupIsStillConfigured_WhenAppDBIsConfigured_WithTls(t *testing.T) {
@@ -781,7 +1634,7 @@ func TestBackupIsStillConfigured_WhenAppDBIsConfigured_WithTls(t *testing.T) {
 		Build()
 
 	omConnectionFactory := om.NewDefaultCachedOMConnectionFactory()
-	reconciler, mockedClient, _ := defaultTestOmReconciler(ctx, t, nil, "", "", testOm, nil, omConnectionFactory)
+	reconciler, mockedClient, _ := defaultTestOmReconciler(ctx, t, nil, "", "", testOm, nil, omConnectionFactory, architectures.NonStatic)
 
 	addAppDBTLSResources(ctx, mockedClient, fmt.Sprintf("%s-cert", testOm.Spec.AppDB.Name()))
 	configureBackupResources(ctx, mockedClient, testOm)
@@ -789,7 +1642,7 @@ func TestBackupIsStillConfigured_WhenAppDBIsConfigured_WithTls(t *testing.T) {
 	// initially requeued as monitoring needs to be configured
 	res, err := reconciler.Reconcile(ctx, requestFromObject(testOm))
 	assert.NoError(t, err)
-	assert.Equal(t, true, res.Requeue)
+	assert.True(t, res.RequeueAfter > 0)
 
 	// monitoring is configured successfully
 	res, err = reconciler.Reconcile(ctx, requestFromObject(testOm))
@@ -809,21 +1662,21 @@ func TestBackupConfig_ChangingName_ResultsIn_DeleteAndAdd(t *testing.T) {
 		Build()
 
 	omConnectionFactory := om.NewDefaultCachedOMConnectionFactory()
-	reconciler, mockedClient, _ := defaultTestOmReconciler(ctx, t, nil, "", "", testOm, nil, omConnectionFactory)
+	reconciler, mockedClient, _ := defaultTestOmReconciler(ctx, t, nil, "", "", testOm, nil, omConnectionFactory, architectures.NonStatic)
 
 	configureBackupResources(ctx, mockedClient, testOm)
 
 	// initially requeued as monitoring needs to be configured
 	res, err := reconciler.Reconcile(ctx, requestFromObject(testOm))
 	assert.NoError(t, err)
-	assert.Equal(t, true, res.Requeue)
+	assert.True(t, res.RequeueAfter > 0)
 
 	// monitoring is configured successfully
 	res, err = reconciler.Reconcile(ctx, requestFromObject(testOm))
 	assert.NoError(t, err)
 
 	t.Run("Configs are created successfully", func(t *testing.T) {
-		s3Configs, err := api.CurrMockedAdmin.ReadS3Configs()
+		s3Configs, err := api.CurrMockedAdmin.ReadS3Configs(ctx)
 		assert.NoError(t, err)
 		assert.Len(t, s3Configs, 3)
 	})
@@ -837,7 +1690,7 @@ func TestBackupConfig_ChangingName_ResultsIn_DeleteAndAdd(t *testing.T) {
 	assert.NoError(t, err)
 
 	t.Run("Name change resulted in a different config being created", func(t *testing.T) {
-		s3Configs, err := api.CurrMockedAdmin.ReadS3Configs()
+		s3Configs, err := api.CurrMockedAdmin.ReadS3Configs(ctx)
 		assert.NoError(t, err)
 		assert.Len(t, s3Configs, 3)
 
@@ -891,7 +1744,7 @@ func TestOpsManagerRace(t *testing.T) {
 
 	initializer := &MockedInitializer{expectedOmURL: opsManager1.CentralURL(), t: t, skipChecks: true}
 
-	reconciler := NewOpsManagerReconciler(ctx, kubeClient, nil, nil, "fake-initAppdbVersion", "fake-initOpsManagerImageVersion", omConnectionFactory.GetConnectionFunc, initializer, func(baseUrl string, user string, publicApiKey string, ca *string) api.OpsManagerAdmin {
+	reconciler := NewOpsManagerReconciler(ctx, kubeClient, nil, nil, "fake-initDatabaseVersion", "fake-initOpsManagerImageVersion", architectures.NonStatic, "", omConnectionFactory.GetConnectionFunc, initializer, func(baseUrl string, user string, publicApiKey string, ca *string) api.OpsManagerAdmin {
 		return api.NewMockedAdminProvider(baseUrl, user, publicApiKey, false).(*api.MockedOmAdmin)
 	})
 
@@ -915,14 +1768,14 @@ func TestBackupConfigs_AreRemoved_WhenRemovedFromCR(t *testing.T) {
 		Build()
 
 	omConnectionFactory := om.NewDefaultCachedOMConnectionFactory()
-	reconciler, mockedClient, _ := defaultTestOmReconciler(ctx, t, nil, "", "", testOm, nil, omConnectionFactory)
+	reconciler, mockedClient, _ := defaultTestOmReconciler(ctx, t, nil, "", "", testOm, nil, omConnectionFactory, architectures.NonStatic)
 
 	configureBackupResources(ctx, mockedClient, testOm)
 
 	// initially requeued as monitoring needs to be configured
 	res, err := reconciler.Reconcile(ctx, requestFromObject(testOm))
 	assert.NoError(t, err)
-	assert.Equal(t, true, res.Requeue)
+	assert.True(t, res.RequeueAfter > 0)
 
 	// monitoring is configured successfully
 	res, err = reconciler.Reconcile(ctx, requestFromObject(testOm))
@@ -932,15 +1785,15 @@ func TestBackupConfigs_AreRemoved_WhenRemovedFromCR(t *testing.T) {
 	assert.Equal(t, ok, res)
 
 	t.Run("Configs are created successfully", func(t *testing.T) {
-		configs, err := api.CurrMockedAdmin.ReadOplogStoreConfigs()
+		configs, err := api.CurrMockedAdmin.ReadOplogStoreConfigs(ctx)
 		assert.NoError(t, err)
 		assert.Len(t, configs, 3)
 
-		s3Configs, err := api.CurrMockedAdmin.ReadS3Configs()
+		s3Configs, err := api.CurrMockedAdmin.ReadS3Configs(ctx)
 		assert.NoError(t, err)
 		assert.Len(t, s3Configs, 3)
 
-		blockstores, err := api.CurrMockedAdmin.ReadBlockStoreConfigs()
+		blockstores, err := api.CurrMockedAdmin.ReadBlockStoreConfigs(ctx)
 		assert.NoError(t, err)
 		assert.Len(t, blockstores, 3)
 	})
@@ -963,134 +1816,24 @@ func TestBackupConfigs_AreRemoved_WhenRemovedFromCR(t *testing.T) {
 	assert.NoError(t, err)
 
 	t.Run("Configs are removed successfully", func(t *testing.T) {
-		configs, err := api.CurrMockedAdmin.ReadOplogStoreConfigs()
+		configs, err := api.CurrMockedAdmin.ReadOplogStoreConfigs(ctx)
 		assert.NoError(t, err)
 		assert.Len(t, configs, 2)
 
 		assert.Equal(t, "oplog-store-1", configs[0].Id)
 		assert.Equal(t, "oplog-store-2", configs[1].Id)
 
-		s3Configs, err := api.CurrMockedAdmin.ReadS3Configs()
+		s3Configs, err := api.CurrMockedAdmin.ReadS3Configs(ctx)
 		assert.NoError(t, err)
 		assert.Len(t, s3Configs, 2)
 
 		assert.Equal(t, "s3-config-0", s3Configs[0].Id)
 		assert.Equal(t, "s3-config-2", s3Configs[1].Id)
 
-		blockstores, err := api.CurrMockedAdmin.ReadBlockStoreConfigs()
+		blockstores, err := api.CurrMockedAdmin.ReadBlockStoreConfigs(ctx)
 		assert.NoError(t, err)
 		assert.Len(t, blockstores, 1)
 		assert.Equal(t, "block-store-config-1", blockstores[0].Id)
-	})
-}
-
-func TestEnsureResourcesForArchitectureChange(t *testing.T) {
-	ctx := context.Background()
-	opsManager := DefaultOpsManagerBuilder().Build()
-
-	omConnectionFactory := om.NewDefaultCachedOMConnectionFactory()
-
-	t.Run("When no automation config is present, there is no error", func(t *testing.T) {
-		client := mock.NewDefaultFakeClientWithOMConnectionFactory(omConnectionFactory)
-		err := ensureResourcesForArchitectureChange(ctx, client, client, opsManager)
-		assert.NoError(t, err)
-	})
-
-	t.Run("If User is not present, there is an error", func(t *testing.T) {
-		client := mock.NewDefaultFakeClientWithOMConnectionFactory(omConnectionFactory)
-		ac, err := automationconfig.NewBuilder().SetAuth(automationconfig.Auth{
-			Users: []automationconfig.MongoDBUser{
-				{
-					Username: "not-ops-manager-user",
-				},
-			},
-		}).Build()
-
-		assert.NoError(t, err)
-
-		acBytes, err := json.Marshal(ac)
-		assert.NoError(t, err)
-
-		// create the automation config secret
-		err = client.CreateSecret(ctx, secret.Builder().SetNamespace(opsManager.Namespace).SetName(opsManager.Spec.AppDB.AutomationConfigSecretName()).SetField(automationconfig.ConfigKey, string(acBytes)).Build())
-		assert.NoError(t, err)
-
-		err = ensureResourcesForArchitectureChange(ctx, client, client, opsManager)
-		assert.Error(t, err)
-	})
-
-	t.Run("If an automation config is present, all secrets are created with the correct values", func(t *testing.T) {
-		client := mock.NewDefaultFakeClientWithOMConnectionFactory(omConnectionFactory)
-		ac, err := automationconfig.NewBuilder().SetAuth(automationconfig.Auth{
-			AutoPwd: "VrBQgsUZJJs",
-			Key:     "Z8PSBtvvjnvds4zcI6iZ",
-			Users: []automationconfig.MongoDBUser{
-				{
-					Username: util.OpsManagerMongoDBUserName,
-					ScramSha256Creds: &scramcredentials.ScramCreds{
-						Salt:      "sha256-salt-value",
-						ServerKey: "sha256-serverkey-value",
-						StoredKey: "sha256-storedkey-value",
-					},
-					ScramSha1Creds: &scramcredentials.ScramCreds{
-						Salt:      "sha1-salt-value",
-						ServerKey: "sha1-serverkey-value",
-						StoredKey: "sha1-storedkey-value",
-					},
-				},
-			},
-		}).Build()
-
-		assert.NoError(t, err)
-
-		acBytes, err := json.Marshal(ac)
-		assert.NoError(t, err)
-
-		// create the automation config secret
-		err = client.CreateSecret(ctx, secret.Builder().SetNamespace(opsManager.Namespace).SetName(opsManager.Spec.AppDB.AutomationConfigSecretName()).SetField(automationconfig.ConfigKey, string(acBytes)).Build())
-		assert.NoError(t, err)
-
-		// create the old ops manager user password
-		err = client.CreateSecret(ctx, secret.Builder().SetNamespace(opsManager.Namespace).SetName(opsManager.Spec.AppDB.Name()+"-password").SetField("my-password", "jrJP7eUeyn").Build())
-		assert.NoError(t, err)
-
-		err = ensureResourcesForArchitectureChange(ctx, client, client, opsManager)
-		assert.NoError(t, err)
-
-		t.Run("Scram credentials have been created", func(t *testing.T) {
-			ctx := context.Background()
-			scramCreds, err := client.GetSecret(ctx, kube.ObjectKey(opsManager.Namespace, opsManager.Spec.AppDB.OpsManagerUserScramCredentialsName()))
-			assert.NoError(t, err)
-
-			assert.Equal(t, ac.Auth.Users[0].ScramSha256Creds.Salt, string(scramCreds.Data["sha256-salt"]))
-			assert.Equal(t, ac.Auth.Users[0].ScramSha256Creds.StoredKey, string(scramCreds.Data["sha-256-stored-key"]))
-			assert.Equal(t, ac.Auth.Users[0].ScramSha256Creds.ServerKey, string(scramCreds.Data["sha-256-server-key"]))
-
-			assert.Equal(t, ac.Auth.Users[0].ScramSha1Creds.Salt, string(scramCreds.Data["sha1-salt"]))
-			assert.Equal(t, ac.Auth.Users[0].ScramSha1Creds.StoredKey, string(scramCreds.Data["sha-1-stored-key"]))
-			assert.Equal(t, ac.Auth.Users[0].ScramSha1Creds.ServerKey, string(scramCreds.Data["sha-1-server-key"]))
-		})
-
-		t.Run("Ops Manager user password has been copied", func(t *testing.T) {
-			ctx := context.Background()
-			newOpsManagerUserPassword, err := client.GetSecret(ctx, kube.ObjectKey(opsManager.Namespace, opsManager.Spec.AppDB.GetOpsManagerUserPasswordSecretName()))
-			assert.NoError(t, err)
-			assert.Equal(t, string(newOpsManagerUserPassword.Data["my-password"]), "jrJP7eUeyn")
-		})
-
-		t.Run("Agent password has been created", func(t *testing.T) {
-			ctx := context.Background()
-			agentPasswordSecret, err := client.GetSecret(ctx, opsManager.Spec.AppDB.GetAgentPasswordSecretNamespacedName())
-			assert.NoError(t, err)
-			assert.Equal(t, ac.Auth.AutoPwd, string(agentPasswordSecret.Data[constants.AgentPasswordKey]))
-		})
-
-		t.Run("Keyfile has been created", func(t *testing.T) {
-			ctx := context.Background()
-			keyFileSecret, err := client.GetSecret(ctx, opsManager.Spec.AppDB.GetAgentKeyfileSecretNamespacedName())
-			assert.NoError(t, err)
-			assert.Equal(t, ac.Auth.Key, string(keyFileSecret.Data[constants.AgentKeyfileKey]))
-		})
 	})
 }
 
@@ -1109,14 +1852,14 @@ func TestDependentResources_AreRemoved_WhenBackupIsDisabled(t *testing.T) {
 		Build()
 
 	omConnectionFactory := om.NewDefaultCachedOMConnectionFactory()
-	reconciler, mockedClient, _ := defaultTestOmReconciler(ctx, t, nil, "", "", testOm, nil, omConnectionFactory)
+	reconciler, mockedClient, _ := defaultTestOmReconciler(ctx, t, nil, "", "", testOm, nil, omConnectionFactory, architectures.NonStatic)
 
 	configureBackupResources(ctx, mockedClient, testOm)
 
 	// initially requeued as monitoring needs to be configured
 	res, err := reconciler.Reconcile(ctx, requestFromObject(testOm))
 	assert.NoError(t, err)
-	assert.Equal(t, true, res.Requeue)
+	assert.True(t, res.RequeueAfter > 0)
 
 	// monitoring is configured successfully
 	res, err = reconciler.Reconcile(ctx, requestFromObject(testOm))
@@ -1160,6 +1903,7 @@ func TestDependentResources_AreRemoved_WhenBackupIsDisabled(t *testing.T) {
 }
 
 func TestUniqueClusterNames(t *testing.T) {
+	ctx := context.Background()
 	testOm := DefaultOpsManagerBuilder().Build()
 	testOm.Spec.AppDB.Topology = "MultiCluster"
 	testOm.Spec.AppDB.ClusterSpecList = mdbv1.ClusterSpecList{
@@ -1177,7 +1921,8 @@ func TestUniqueClusterNames(t *testing.T) {
 		},
 	}
 
-	_, err := testOm.ValidateCreate()
+	validator := &omv1.MongoDBOpsManagerValidator{}
+	_, err := validator.ValidateCreate(ctx, testOm)
 	require.Error(t, err)
 	assert.Equal(t, "Multiple clusters with the same name (abc) are not allowed", err.Error())
 }
@@ -1242,7 +1987,7 @@ func configureBackupResources(ctx context.Context, m kubernetesClient.Client, te
 	}
 }
 
-func defaultTestOmReconciler(ctx context.Context, t *testing.T, imageUrls images.ImageUrls, initAppdbVersion, initOpsManagerImageVersion string, opsManager *omv1.MongoDBOpsManager, globalMemberClustersMap map[string]client.Client, omConnectionFactory *om.CachedOMConnectionFactory) (*OpsManagerReconciler, kubernetesClient.Client, *MockedInitializer) {
+func defaultTestOmReconciler(ctx context.Context, t *testing.T, imageUrls images.ImageUrls, initDatabaseVersion, initOpsManagerImageVersion string, opsManager *omv1.MongoDBOpsManager, globalMemberClustersMap map[string]client.Client, omConnectionFactory *om.CachedOMConnectionFactory, arch architectures.DefaultArchitecture) (*OpsManagerReconciler, kubernetesClient.Client, *MockedInitializer) {
 	kubeClient := mock.NewEmptyFakeClientWithInterceptor(omConnectionFactory, opsManager.DeepCopy())
 
 	// create an admin user secret
@@ -1258,7 +2003,7 @@ func defaultTestOmReconciler(ctx context.Context, t *testing.T, imageUrls images
 
 	initializer := &MockedInitializer{expectedOmURL: opsManager.CentralURL(), t: t}
 
-	reconciler := NewOpsManagerReconciler(ctx, kubeClient, globalMemberClustersMap, imageUrls, initAppdbVersion, initOpsManagerImageVersion, omConnectionFactory.GetConnectionFunc, initializer, func(baseUrl string, user string, publicApiKey string, ca *string) api.OpsManagerAdmin {
+	reconciler := NewOpsManagerReconciler(ctx, kubeClient, globalMemberClustersMap, imageUrls, initDatabaseVersion, initOpsManagerImageVersion, arch, "", omConnectionFactory.GetConnectionFunc, initializer, func(baseUrl string, user string, publicApiKey string, ca *string) api.OpsManagerAdmin {
 		if api.CurrMockedAdmin == nil {
 			api.CurrMockedAdmin = api.NewMockedAdminProvider(baseUrl, user, publicApiKey, true).(*api.MockedOmAdmin)
 		}
@@ -1272,7 +2017,7 @@ func defaultTestOmReconciler(ctx context.Context, t *testing.T, imageUrls images
 func DefaultOpsManagerBuilder() *omv1.OpsManagerBuilder {
 	spec := omv1.MongoDBOpsManagerSpec{
 		Version:     "7.0.0",
-		AppDB:       *omv1.DefaultAppDbBuilder().Build(),
+		AppDB:       omv1.DefaultAppDbBuilder().Build(),
 		AdminSecret: "om-admin",
 	}
 	resource := omv1.MongoDBOpsManager{Spec: spec, ObjectMeta: metav1.ObjectMeta{Name: "test-om", Namespace: mock.TestNamespace}}
@@ -1290,7 +2035,7 @@ type MockedInitializer struct {
 	skipChecks        bool
 }
 
-func (o *MockedInitializer) TryCreateUser(omUrl string, _ string, user api.User, ca *string) (api.OpsManagerKeyPair, error) {
+func (o *MockedInitializer) TryCreateUser(_ context.Context, omUrl string, _ string, user api.User, ca *string) (api.OpsManagerKeyPair, error) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 
@@ -1383,6 +2128,171 @@ func addAppDBTLSResources(ctx context.Context, client client.Client, secretName 
 
 	certSecret.Data = certs
 	_ = client.Create(ctx, certSecret)
+}
+
+func withExternalAppDBRef(om *omv1.MongoDBOpsManager, ref *omv1.ExternalAppDBRef) *omv1.MongoDBOpsManager {
+	if ref.Namespace == "" {
+		ref.Namespace = om.Namespace
+	}
+	om.Spec.ExternalAppDBRef = ref
+	return om
+}
+
+func TestOpsManagerReconcile_ExternalAppDBRef_SkipsInternalAppDBReconciliation(t *testing.T) {
+	ctx := context.Background()
+
+	externalAppDB := mdbv1.NewReplicaSetBuilder().
+		SetName("test-om-db").
+		SetNamespace(mock.TestNamespace).
+		SetVersion("6.0.0").
+		Build()
+	externalAppDB.Spec.Role = mdbv1.RoleAppDB
+
+	testOm := withExternalAppDBRef(DefaultOpsManagerBuilder().Build(), &omv1.ExternalAppDBRef{
+		Name: "test-om-db",
+		Kind: "MongoDB",
+	})
+
+	omConnectionFactory := om.NewDefaultCachedOMConnectionFactory()
+	reconciler, kubeClient, _ := defaultTestOmReconciler(ctx, t, nil, "", "", testOm, nil, omConnectionFactory, architectures.NonStatic)
+	require.NoError(t, reconciler.client.Create(ctx, externalAppDB))
+
+	_, err := reconciler.Reconcile(ctx, requestFromObject(testOm))
+	require.NoError(t, err)
+
+	appDBSts := appsv1.StatefulSet{}
+	err = kubeClient.Get(ctx, kube.ObjectKey(testOm.Namespace, testOm.Spec.AppDB.Name()), &appDBSts)
+	assert.True(t, apiErrors.IsNotFound(err), "expected internal AppDB StatefulSet to not be created, got err=%v", err)
+}
+
+func TestOpsManagerReconcile_NoExternalAppDBRef_StillReconcilesInternalAppDB(t *testing.T) {
+	ctx := context.Background()
+	testOm := DefaultOpsManagerBuilder().
+		AddOplogStoreConfig("oplog-store-1", "my-user", types.NamespacedName{Name: "config-1-mdb", Namespace: mock.TestNamespace}).
+		AddBlockStoreConfig("block-store-config-1", "my-user", types.NamespacedName{Name: "config-1-mdb", Namespace: mock.TestNamespace}).
+		Build()
+	require.Nil(t, testOm.Spec.ExternalAppDBRef)
+
+	omConnectionFactory := om.NewDefaultCachedOMConnectionFactory()
+	reconciler, client, _ := defaultTestOmReconciler(ctx, t, nil, "", "", testOm, nil, omConnectionFactory, architectures.NonStatic)
+	configureBackupResources(ctx, client, testOm)
+
+	checkOMReconciliationSuccessful(ctx, t, reconciler, testOm, reconciler.client)
+
+	appDBSts := appsv1.StatefulSet{}
+	err := client.Get(ctx, kube.ObjectKey(testOm.Namespace, testOm.Spec.AppDB.Name()), &appDBSts)
+	require.NoError(t, err, "internal AppDB StatefulSet should still be created when externalApplicationDatabaseRef is not set")
+}
+
+func TestOpsManagerReconcile_InvalidExternalAppDBRef_FailsReconcile(t *testing.T) {
+	ctx := context.Background()
+
+	testOm := withExternalAppDBRef(DefaultOpsManagerBuilder().Build(), &omv1.ExternalAppDBRef{
+		Name: "wrong-name",
+		Kind: "MongoDB",
+	})
+
+	omConnectionFactory := om.NewDefaultCachedOMConnectionFactory()
+	reconciler, kubeClient, _ := defaultTestOmReconciler(ctx, t, nil, "", "", testOm, nil, omConnectionFactory, architectures.NonStatic)
+
+	res, err := reconciler.Reconcile(ctx, requestFromObject(testOm))
+	require.NoError(t, err)
+	assert.Equal(t, reconcile.Result{}, res)
+
+	require.NoError(t, kubeClient.Get(ctx, kube.ObjectKeyFromApiObject(testOm), testOm))
+	assert.Equal(t, status.PhaseFailed, testOm.GetPhase())
+
+	appDBSts := appsv1.StatefulSet{}
+	err = kubeClient.Get(ctx, kube.ObjectKey(testOm.Namespace, testOm.Spec.AppDB.Name()), &appDBSts)
+	assert.True(t, apiErrors.IsNotFound(err), "expected internal AppDB StatefulSet to not be created when validation fails")
+}
+
+func TestReconcile_ExternalAppDBRef_NeverCreatesInternalPasswordSecret(t *testing.T) {
+	ctx := context.Background()
+
+	externalAppDB := mdbv1.NewReplicaSetBuilder().
+		SetName("test-om-db").
+		SetNamespace(mock.TestNamespace).
+		SetVersion("6.0.0").
+		SetMembers(3).
+		Build()
+	externalAppDB.Spec.Role = mdbv1.RoleAppDB
+
+	testOm := withExternalAppDBRef(DefaultOpsManagerBuilder().Build(), &omv1.ExternalAppDBRef{
+		Name: "test-om-db",
+		Kind: "MongoDB",
+	})
+
+	omConnectionFactory := om.NewDefaultCachedOMConnectionFactory()
+	reconciler, kubeClient, _ := defaultTestOmReconciler(ctx, t, nil, "", "", testOm, nil, omConnectionFactory, architectures.NonStatic)
+	require.NoError(t, reconciler.client.Create(ctx, externalAppDB))
+	require.NoError(t, reconciler.client.CreateSecret(ctx, secret.Builder().
+		SetName(omv1.OpsManagerUserPasswordSecretName("test-om-db")).
+		SetNamespace(testOm.Namespace).
+		SetField(util.OpsManagerPasswordKey, "test-password").
+		Build()))
+
+	_, _ = reconciler.Reconcile(ctx, requestFromObject(testOm))
+
+	// the shared password secret ("test-om-db-om-password") is the same secret
+	// GetOpsManagerUserPasswordSecretName() would compute for internal AppDB, since
+	// externalApplicationDatabaseRef.Name is required to equal AppDBSpec.Name(). If
+	// ensureAppDbPassword had run unconditionally, it would either overwrite this
+	// value or fail to find automation-config resources it expects — asserting the
+	// pre-seeded password is unchanged proves that internal path never ran.
+	assert.Equal(t, testOm.Spec.AppDB.GetOpsManagerUserPasswordSecretName(), omv1.OpsManagerUserPasswordSecretName("test-om-db"),
+		"test assumption: internal and shared password secret names must coincide")
+
+	result := corev1.Secret{}
+	require.NoError(t, kubeClient.Get(ctx, kube.ObjectKey(testOm.Namespace, omv1.OpsManagerUserPasswordSecretName("test-om-db")), &result))
+	assert.Equal(t, "test-password", string(result.Data[util.OpsManagerPasswordKey]))
+}
+
+func TestOpsManagerReconcile_ExternalAppDBRef_TLS_MountsAppDBCAVolume(t *testing.T) {
+	ctx := context.Background()
+
+	externalAppDB := mdbv1.NewReplicaSetBuilder().
+		SetName("test-om-db").
+		SetNamespace(mock.TestNamespace).
+		SetVersion("6.0.0").
+		SetMembers(3).
+		SetSecurityTLSEnabled().
+		Build()
+	externalAppDB.Spec.Role = mdbv1.RoleAppDB
+	externalAppDB.Spec.Security.TLSConfig.CA = "app-db-issuer-ca"
+
+	testOm := withExternalAppDBRef(DefaultOpsManagerBuilder().Build(), &omv1.ExternalAppDBRef{
+		Name: "test-om-db",
+		Kind: "MongoDB",
+	})
+
+	omConnectionFactory := om.NewDefaultCachedOMConnectionFactory()
+	reconciler, kubeClient, _ := defaultTestOmReconciler(ctx, t, nil, "", "", testOm, nil, omConnectionFactory, architectures.NonStatic)
+	require.NoError(t, reconciler.client.Create(ctx, externalAppDB))
+	// the ownership gate waits for the external AppDB StatefulSet to exist before the OM deploys
+	externalAppDBSts := DefaultStatefulSetBuilder().SetName("test-om-db").SetLabels(map[string]string{util.MongoDBResourceOwnerLabel: "test-om-db"}).Build()
+	require.NoError(t, reconciler.client.Create(ctx, &externalAppDBSts))
+	require.NoError(t, reconciler.client.CreateSecret(ctx, secret.Builder().
+		SetName(omv1.OpsManagerUserPasswordSecretName("test-om-db")).
+		SetNamespace(testOm.Namespace).
+		SetField(util.OpsManagerPasswordKey, "test-password").
+		Build()))
+
+	_, err := reconciler.Reconcile(ctx, requestFromObject(testOm))
+	require.NoError(t, err)
+
+	omSts := appsv1.StatefulSet{}
+	require.NoError(t, kubeClient.Get(ctx, kube.ObjectKey(testOm.Namespace, testOm.Name), &omSts))
+
+	var caVolume *corev1.Volume
+	for i := range omSts.Spec.Template.Spec.Volumes {
+		if omSts.Spec.Template.Spec.Volumes[i].Name == "appdb-ca-certificate" {
+			caVolume = &omSts.Spec.Template.Spec.Volumes[i]
+		}
+	}
+	require.NotNil(t, caVolume, "expected appdb-ca-certificate volume on OM StatefulSet when external AppDB has TLS enabled")
+	require.NotNil(t, caVolume.ConfigMap)
+	assert.Equal(t, "app-db-issuer-ca", caVolume.ConfigMap.Name)
 }
 
 func addOMTLSResources(ctx context.Context, client client.Client, secretName string) {

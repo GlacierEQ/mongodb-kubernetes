@@ -1,4 +1,4 @@
-from typing import Dict, Optional
+from typing import Dict, Iterator, Optional
 
 import pytest
 from kubernetes import client
@@ -11,11 +11,12 @@ from kubetester import (
     get_statefulset,
     random_k8s_name,
     read_secret,
+    try_load,
 )
-from kubetester.awss3client import AwsS3Client, s3_endpoint
+from kubetester.awss3client import AwsS3Client, e2e_bucket_name, s3_endpoint
 from kubetester.certs import create_mongodb_tls_certs, create_ops_manager_tls_certs
 from kubetester.http import https_endpoint_is_reachable
-from kubetester.kubetester import KubernetesTester, assert_container_count_with_static
+from kubetester.kubetester import KubernetesTester
 from kubetester.kubetester import fixture as yaml_fixture
 from kubetester.kubetester import get_pods
 from kubetester.mongodb import MongoDB
@@ -24,13 +25,7 @@ from kubetester.opsmanager import MongoDBOpsManager
 from kubetester.phase import Phase
 from pytest import fixture, mark
 
-from ..constants import (
-    APPDB_SA_NAME,
-    AWS_REGION,
-    DATABASE_SA_NAME,
-    OM_SA_NAME,
-    OPERATOR_NAME,
-)
+from ..constants import APPDB_SA_NAME, AWS_REGION, DATABASE_SA_NAME, OM_SA_NAME, OPERATOR_NAME
 from . import assert_secret_in_vault, run_command_in_vault, store_secret_in_vault
 
 OM_NAME = "om-basic"
@@ -56,7 +51,6 @@ def new_om_s3_store(
     mdb: MongoDB,
     s3_id: str,
     s3_bucket_name: str,
-    aws_s3_client: AwsS3Client,
     assignment_enabled: bool = True,
     path_style_access_enabled: bool = True,
     user_name: Optional[str] = None,
@@ -68,14 +62,12 @@ def new_om_s3_store(
         "pathStyleAccessEnabled": path_style_access_enabled,
         "s3BucketEndpoint": s3_endpoint(AWS_REGION),
         "s3BucketName": s3_bucket_name,
-        "awsAccessKey": aws_s3_client.aws_access_key,
-        "awsSecretKey": aws_s3_client.aws_secret_access_key,
         "assignmentEnabled": assignment_enabled,
     }
 
 
 @fixture(scope="module")
-def s3_bucket(aws_s3_client: AwsS3Client, namespace: str, vault_namespace: str, vault_name: str) -> str:
+def s3_bucket(aws_s3_client: AwsS3Client, namespace: str, vault_namespace: str, vault_name: str) -> Iterator[str]:
     create_aws_secret(aws_s3_client, S3_SECRET_NAME, vault_namespace, vault_name, namespace)
     yield from create_s3_bucket(aws_s3_client, bucket_prefix="test-s3-bucket-")
 
@@ -97,7 +89,7 @@ def create_aws_secret(
 
 def create_s3_bucket(aws_s3_client, bucket_prefix: str = "test-bucket-"):
     """creates a s3 bucket and a s3 config"""
-    bucket_prefix = KubernetesTester.random_k8s_name(bucket_prefix)
+    bucket_prefix = e2e_bucket_name(bucket_prefix)
     aws_s3_client.create_s3_bucket(bucket_prefix)
     print("Created S3 bucket", bucket_prefix)
 
@@ -161,7 +153,8 @@ def ops_manager(
         },
     }
 
-    return om.create()
+    try_load(om)
+    return om
 
 
 @fixture(scope="module")
@@ -174,7 +167,8 @@ def oplog_replica_set(ops_manager, namespace, custom_mdb_version: str) -> MongoD
 
     resource.set_version(custom_mdb_version)
 
-    yield resource.create()
+    try_load(resource)
+    return resource
 
 
 @fixture(scope="module")
@@ -186,7 +180,8 @@ def s3_replica_set(ops_manager, namespace, custom_mdb_version: str) -> MongoDB:
     ).configure(ops_manager, "s3metadata")
 
     resource.set_version(custom_mdb_version)
-    yield resource.create()
+    try_load(resource)
+    return resource
 
 
 @mark.e2e_vault_setup_om_backup
@@ -242,8 +237,8 @@ def test_enable_kubernetes_auth(vault_name: str, vault_namespace: str):
 
     response = run_command_in_vault(vault_namespace, vault_name, cmd, expected_message=[])
 
-    response = response.split("\n")
-    for line in response:
+    response_lines = response.split("\n")
+    for line in response_lines:
         l = line.strip()
         if str.startswith(l, "KUBERNETES_PORT_443_TCP_ADDR"):
             cluster_ip = l.split("=")[1]
@@ -290,7 +285,7 @@ def test_put_admin_credentials_to_vault(namespace: str, vault_namespace: str, va
 
 @mark.e2e_vault_setup_om_backup
 def test_operator_install_with_vault_backend(operator_vault_secret_backend: Operator):
-    operator_vault_secret_backend.assert_is_running()
+    operator_vault_secret_backend.wait_for_operator_ready()
 
 
 @mark.e2e_vault_setup_om_backup
@@ -406,6 +401,7 @@ def test_enable_vault_role_for_database_pod(
 
 @mark.e2e_vault_setup_om_backup
 def test_om_created(ops_manager: MongoDBOpsManager):
+    ops_manager.update()
     ops_manager.backup_status().assert_reaches_phase(
         Phase.Pending,
         msg_regexp="The MongoDB object .+ doesn't exist",
@@ -429,7 +425,9 @@ def test_backup_mdbs_created(
     s3_replica_set: MongoDB,
 ):
     """Creates mongodb databases all at once"""
+    oplog_replica_set.update()
     oplog_replica_set.assert_reaches_phase(Phase.Running)
+    s3_replica_set.update()
     s3_replica_set.assert_reaches_phase(Phase.Running)
 
 
@@ -449,10 +447,10 @@ def test_no_admin_key_secret_in_kubernetes(namespace: str, ops_manager: MongoDBO
 @mark.e2e_vault_setup_om_backup
 def test_appdb_reached_running_and_pod_count(ops_manager: MongoDBOpsManager, namespace: str):
     ops_manager.appdb_status().assert_reaches_phase(Phase.Running, timeout=600)
-    # check AppDB has 4 containers(+1 because of vault-agent)
+    # check AppDB has 3 containers: mongodb-agent, mongod, vault-agent
     for pod_name in get_pods(ops_manager.name + "-db-{}", 3):
         pod = client.CoreV1Api().read_namespaced_pod(pod_name, namespace)
-        assert_container_count_with_static(len(pod.spec.containers), 4)
+        assert len(pod.spec.containers) == 3
 
 
 @mark.e2e_vault_setup_om_backup

@@ -8,15 +8,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"reflect"
 	"slices"
 	"syscall"
+	"time"
 
 	"github.com/blang/semver"
 	"go.uber.org/zap"
 	"golang.org/x/xerrors"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/cluster"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
@@ -26,14 +27,15 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	"sigs.k8s.io/controller-runtime/pkg/source"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apiErrors "k8s.io/apimachinery/pkg/api/errors"
 
-	mdbv1 "github.com/mongodb/mongodb-kubernetes/api/v1/mdb"
-	"github.com/mongodb/mongodb-kubernetes/api/v1/mdbmulti"
-	omv1 "github.com/mongodb/mongodb-kubernetes/api/v1/om"
-	mdbstatus "github.com/mongodb/mongodb-kubernetes/api/v1/status"
-	"github.com/mongodb/mongodb-kubernetes/api/v1/user"
+	mdbv1 "github.com/mongodb/mongodb-kubernetes/api/mongodb/v1/mdb"
+	"github.com/mongodb/mongodb-kubernetes/api/mongodb/v1/mdbmulti"
+	omv1 "github.com/mongodb/mongodb-kubernetes/api/mongodb/v1/om"
+	mdbstatus "github.com/mongodb/mongodb-kubernetes/api/mongodb/v1/status"
+	"github.com/mongodb/mongodb-kubernetes/api/mongodb/v1/user"
 	"github.com/mongodb/mongodb-kubernetes/controllers/om"
 	"github.com/mongodb/mongodb-kubernetes/controllers/om/api"
 	"github.com/mongodb/mongodb-kubernetes/controllers/om/apierror"
@@ -46,22 +48,21 @@ import (
 	"github.com/mongodb/mongodb-kubernetes/controllers/operator/secrets"
 	"github.com/mongodb/mongodb-kubernetes/controllers/operator/watch"
 	"github.com/mongodb/mongodb-kubernetes/controllers/operator/workflow"
-	"github.com/mongodb/mongodb-kubernetes/mongodb-community-operator/pkg/automationconfig"
-	"github.com/mongodb/mongodb-kubernetes/mongodb-community-operator/pkg/kube/annotations"
-	kubernetesClient "github.com/mongodb/mongodb-kubernetes/mongodb-community-operator/pkg/kube/client"
-	"github.com/mongodb/mongodb-kubernetes/mongodb-community-operator/pkg/kube/configmap"
-	"github.com/mongodb/mongodb-kubernetes/mongodb-community-operator/pkg/kube/secret"
-	"github.com/mongodb/mongodb-kubernetes/mongodb-community-operator/pkg/util/constants"
-	"github.com/mongodb/mongodb-kubernetes/mongodb-community-operator/pkg/util/merge"
 	"github.com/mongodb/mongodb-kubernetes/pkg/dns"
+	khandler "github.com/mongodb/mongodb-kubernetes/pkg/handler"
 	"github.com/mongodb/mongodb-kubernetes/pkg/images"
 	"github.com/mongodb/mongodb-kubernetes/pkg/kube"
+	"github.com/mongodb/mongodb-kubernetes/pkg/kube/annotations"
+	kubernetesClient "github.com/mongodb/mongodb-kubernetes/pkg/kube/client"
+	"github.com/mongodb/mongodb-kubernetes/pkg/kube/configmap"
+	"github.com/mongodb/mongodb-kubernetes/pkg/kube/secret"
 	"github.com/mongodb/mongodb-kubernetes/pkg/multicluster"
 	"github.com/mongodb/mongodb-kubernetes/pkg/statefulset"
 	"github.com/mongodb/mongodb-kubernetes/pkg/util"
 	"github.com/mongodb/mongodb-kubernetes/pkg/util/architectures"
 	"github.com/mongodb/mongodb-kubernetes/pkg/util/env"
 	"github.com/mongodb/mongodb-kubernetes/pkg/util/identifiable"
+	"github.com/mongodb/mongodb-kubernetes/pkg/util/merge"
 	"github.com/mongodb/mongodb-kubernetes/pkg/util/stringutil"
 	"github.com/mongodb/mongodb-kubernetes/pkg/util/versionutil"
 	"github.com/mongodb/mongodb-kubernetes/pkg/vault"
@@ -78,7 +79,7 @@ const (
 type S3ConfigGetter interface {
 	GetAuthenticationModes() []string
 	GetResourceName() string
-	BuildConnectionString(username, password string, scheme connectionstring.Scheme, connectionParams map[string]string) string
+	BuildConnectionString(username, password, connectionStringDatabase string, scheme connectionstring.Scheme, connectionParams map[string]string) string
 }
 
 // OpsManagerReconciler is a controller implementation.
@@ -95,15 +96,17 @@ type OpsManagerReconciler struct {
 	memberClustersMap map[string]client.Client
 
 	imageUrls                  images.ImageUrls
-	initAppdbVersion           string
+	initDatabaseVersion        string
 	initOpsManagerImageVersion string
+	defaultArchitecture        architectures.DefaultArchitecture
+	defaultImageType           architectures.ImageType
 }
 
 var _ reconcile.Reconciler = &OpsManagerReconciler{}
 
-func NewOpsManagerReconciler(ctx context.Context, kubeClient client.Client, memberClustersMap map[string]client.Client, imageUrls images.ImageUrls, initAppdbVersion, initOpsManagerImageVersion string, omFunc om.ConnectionFactory, initializer api.Initializer, adminProvider api.AdminProvider) *OpsManagerReconciler {
+func NewOpsManagerReconciler(ctx context.Context, kubeClient client.Client, memberClustersMap map[string]client.Client, imageUrls images.ImageUrls, initDatabaseVersion, initOpsManagerImageVersion string, defaultArchitecture architectures.DefaultArchitecture, defaultImageType architectures.ImageType, omFunc om.ConnectionFactory, initializer api.Initializer, adminProvider api.AdminProvider) *OpsManagerReconciler {
 	return &OpsManagerReconciler{
-		ReconcileCommonController:  NewReconcileCommonController(ctx, kubeClient),
+		ReconcileCommonController:  NewReconcileCommonController(ctx, kubeClient, nil),
 		omConnectionFactory:        omFunc,
 		omInitializer:              initializer,
 		omAdminProvider:            adminProvider,
@@ -111,17 +114,20 @@ func NewOpsManagerReconciler(ctx context.Context, kubeClient client.Client, memb
 		programmaticKeyVersion:     semver.MustParse(programmaticKeyVersion),
 		memberClustersMap:          memberClustersMap,
 		imageUrls:                  imageUrls,
-		initAppdbVersion:           initAppdbVersion,
+		initDatabaseVersion:        initDatabaseVersion,
 		initOpsManagerImageVersion: initOpsManagerImageVersion,
+		defaultArchitecture:        defaultArchitecture,
+		defaultImageType:           defaultImageType,
 	}
 }
 
 type OMDeploymentState struct {
 	CommonDeploymentState `json:",inline"`
+	LicenseSecretRef      string `json:"licenseSecretRef,omitempty"`
 }
 
 func NewOMDeploymentState() *OMDeploymentState {
-	return &OMDeploymentState{CommonDeploymentState{ClusterMapping: map[string]int{}}}
+	return &OMDeploymentState{CommonDeploymentState: CommonDeploymentState{ClusterMapping: map[string]int{}}}
 }
 
 // OpsManagerReconcilerHelper is a type containing the state and logic for a SINGLE reconcile execution.
@@ -197,7 +203,7 @@ func NewOpsManagerReconcilerHelper(ctx context.Context, opsManagerReconciler *Op
 func (r *OpsManagerReconcilerHelper) initializeStateStore(ctx context.Context, reconciler *OpsManagerReconciler, opsManager *omv1.MongoDBOpsManager, globalMemberClustersMap map[string]client.Client, log *zap.SugaredLogger, clusterNamesFromClusterSpecList []string) error {
 	r.deploymentState = NewOMDeploymentState()
 
-	r.stateStore = NewStateStore[OMDeploymentState](opsManager, reconciler.client)
+	r.stateStore = NewStateStore[OMDeploymentState](opsManager, kube.BaseOwnerReference(opsManager), reconciler.client)
 	if err := r.stateStore.read(ctx); err != nil {
 		if apiErrors.IsNotFound(err) {
 			// If the deployment state config map is missing, then it might be either:
@@ -253,6 +259,7 @@ func (r *OpsManagerReconcilerHelper) writeLegacyStateConfigMap(ctx context.Conte
 	mappingConfigMap := configmap.Builder().
 		SetName(spec.ClusterMappingConfigMapName()).
 		SetLabels(spec.GetOwnerLabels()).
+		SetOwnerReferences(kube.BaseOwnerReference(r.opsManager)).
 		SetNamespace(spec.Namespace).
 		SetData(mappingConfigMapData).
 		Build()
@@ -395,6 +402,17 @@ func (r *OpsManagerReconciler) Reconcile(ctx context.Context, request reconcile.
 		return reconcileResult, err
 	}
 
+	// Deletion runs even when reconciliation is disabled, otherwise the finalizer would hold the resource forever.
+	if !opsManager.DeletionTimestamp.IsZero() {
+		return r.reconcileLicenseDeletion(ctx, opsManager, log)
+	}
+
+	if opsManager.IsReconciliationDisabled() {
+		log.Infof("OpsManager %s/%s reconciliation disabled by %s annotation; skipping",
+			opsManager.Namespace, opsManager.Name, util.DisableReconciliationAnnotation)
+		return reconcile.Result{}, nil
+	}
+
 	log.Info("-> OpsManager.Reconcile")
 	log.Infow("OpsManager.Spec", "spec", opsManager.Spec)
 	log.Infow("OpsManager.Status", "status", opsManager.Status)
@@ -409,50 +427,33 @@ func (r *OpsManagerReconciler) Reconcile(ctx context.Context, request reconcile.
 		return r.updateStatus(ctx, opsManager, workflow.Unsupported("Ops Manager Version %s is not supported by this version of the operator. Please upgrade to a version >=%s", opsManager.Spec.Version, oldestSupportedOpsManagerVersion), log, opsManagerExtraStatusParams)
 	}
 
-	// AppDB Reconciler will be created with a nil OmAdmin, which is set below after initialization
-	appDbReconciler, err := r.createNewAppDBReconciler(ctx, opsManager, log)
-	if err != nil {
-		return r.updateStatus(ctx, opsManager, workflow.Failed(xerrors.Errorf("Error initializing AppDB reconciler: %w", err)), log, opsManagerExtraStatusParams)
-	}
-
 	if part, err := opsManager.ProcessValidationsOnReconcile(); err != nil {
 		return r.updateStatus(ctx, opsManager, workflow.Invalid("%s", err.Error()), log, mdbstatus.NewOMPartOption(part))
-	}
-
-	acClient := appDbReconciler.getMemberCluster(appDbReconciler.getNameOfFirstMemberCluster()).Client
-	if err := ensureResourcesForArchitectureChange(ctx, acClient, r.SecretClient, opsManager); err != nil {
-		return r.updateStatus(ctx, opsManager, workflow.Failed(xerrors.Errorf("Error ensuring resources for upgrade from 1 to 3 container AppDB: %w", err)), log, opsManagerExtraStatusParams)
 	}
 
 	if err := ensureSharedGlobalResources(ctx, r.client, opsManager); err != nil {
 		return r.updateStatus(ctx, opsManager, workflow.Failed(xerrors.Errorf("Error ensuring shared global resources %w", err)), log, opsManagerExtraStatusParams)
 	}
 
+	r.configureWatchersForDynamicResources(ctx, opsManager, log)
+
 	// 1. Reconcile AppDB
-	emptyResult, _ := workflow.OK().ReconcileResult()
-	retryResult := reconcile.Result{Requeue: true}
+	emptyResult := reconcile.Result{RequeueAfter: util.TWENTY_FOUR_HOURS}
+	retryResult := reconcile.Result{RequeueAfter: time.Second}
 
-	// TODO: make SetupCommonWatchers support opsmanager watcher setup
-	// The order matters here, since appDB and opsManager share the same reconcile ObjectKey being opsmanager crd
-	// That means we need to remove first, which SetupCommonWatchers does, then register additional watches
-	appDBReplicaSet := opsManager.Spec.AppDB
-	r.SetupCommonWatchers(&appDBReplicaSet, nil, nil, appDBReplicaSet.GetName())
-
-	// We need to remove the watches on the top of the reconcile since we might add resources with the same key below.
-	if opsManager.IsTLSEnabled() {
-		r.resourceWatcher.RegisterWatchedTLSResources(opsManager.ObjectKey(), opsManager.Spec.GetOpsManagerCA(), []string{opsManager.TLSCertificateSecretName()})
+	appDbReconciler, appDBReconcilerErr := r.createAppDBReconcile(ctx, opsManager, log)
+	if appDBReconcilerErr != nil {
+		return r.updateStatus(ctx, opsManager, workflow.Failed(xerrors.Errorf("Error initializing AppDB reconciler: %w", appDBReconcilerErr)), log, opsManagerExtraStatusParams)
 	}
-	// register backup
-	r.watchMongoDBResourcesReferencedByBackup(ctx, opsManager, log)
 
 	result, err := appDbReconciler.ReconcileAppDB(ctx, opsManager)
 	if err != nil || (result != emptyResult && result != retryResult) {
 		return result, err
 	}
 
-	appDBPassword, err := appDbReconciler.ensureAppDbPassword(ctx, opsManager, log)
+	appDBConfig, err := appDbReconciler.GetAppDBConfig(ctx, opsManager, log)
 	if err != nil {
-		return r.updateStatus(ctx, opsManager, workflow.Failed(xerrors.Errorf("Error getting AppDB password: %w", err)), log, opsManagerExtraStatusParams)
+		return r.updateStatus(ctx, opsManager, workflow.Failed(err), log, opsManagerExtraStatusParams)
 	}
 
 	opsManagerReconcilerHelper, err := NewOpsManagerReconcilerHelper(ctx, r, opsManager, r.memberClustersMap, log)
@@ -460,32 +461,31 @@ func (r *OpsManagerReconciler) Reconcile(ctx context.Context, request reconcile.
 		return r.updateStatus(ctx, opsManager, workflow.Failed(err), log, opsManagerExtraStatusParams)
 	}
 
-	appDBConnectionString := buildMongoConnectionUrl(opsManager, appDBPassword, appDbReconciler.getCurrentStatefulsetHostnames(opsManager))
-	for _, memberCluster := range opsManagerReconcilerHelper.getHealthyMemberClusters() {
-		if err := r.ensureAppDBConnectionStringInMemberCluster(ctx, opsManager, appDBConnectionString, memberCluster, log); err != nil {
-			return r.updateStatus(ctx, opsManager, workflow.Failed(xerrors.Errorf("error ensuring AppDB connection string in cluster %s: %w", memberCluster.Name, err)), log, opsManagerExtraStatusParams)
-		}
-	}
-
 	initOpsManagerImage := images.ContainerImage(r.imageUrls, util.InitOpsManagerImageUrl, r.initOpsManagerImageVersion)
 	opsManagerImage := images.ContainerImage(r.imageUrls, util.OpsManagerImageUrl, opsManager.Spec.Version)
 
 	// 2. Reconcile Ops Manager
-	status, omAdmin := r.reconcileOpsManager(ctx, opsManagerReconcilerHelper, opsManager, appDBConnectionString, initOpsManagerImage, opsManagerImage, log)
-	if !status.IsOK() {
-		return r.updateStatus(ctx, opsManager, status, log, opsManagerExtraStatusParams, mdbstatus.NewBaseUrlOption(opsManager.CentralURL()))
+	opsManagerStatus, omAdmin := r.reconcileOpsManager(ctx, opsManagerReconcilerHelper, opsManager, appDBConfig, initOpsManagerImage, opsManagerImage, log)
+	if !opsManagerStatus.IsOK() {
+		return r.updateStatus(ctx, opsManager, opsManagerStatus, log, opsManagerExtraStatusParams, mdbstatus.NewBaseUrlOption(opsManager.CentralURL()))
+	}
+
+	licenseStatus := r.ensureOpsManagerLicense(ctx, opsManager, omAdmin, log)
+
+	if _, err := r.updateStatus(ctx, opsManager, licenseStatus, log, mdbstatus.NewOMPartOption(mdbstatus.OpsManager), mdbstatus.NewBaseUrlOption(opsManager.CentralURL())); err != nil {
+		return reconcile.Result{}, err
 	}
 
 	// the AppDB still needs to configure monitoring, now that Ops Manager has been created
 	// we can finish this configuration.
-	if result.Requeue {
+	if result == retryResult {
 		log.Infof("Requeuing reconciliation to configure AppDB monitoring in Ops Manager.")
 		return result, nil
 	}
 
 	// 3. Reconcile Backup Daemon
-	if status := r.reconcileBackupDaemon(ctx, opsManagerReconcilerHelper, opsManager, omAdmin, appDBConnectionString, initOpsManagerImage, opsManagerImage, log); !status.IsOK() {
-		return r.updateStatus(ctx, opsManager, status, log, mdbstatus.NewOMPartOption(mdbstatus.Backup))
+	if backupStatus := r.reconcileBackupDaemon(ctx, opsManagerReconcilerHelper, opsManager, omAdmin, appDBConfig, initOpsManagerImage, opsManagerImage, log); !backupStatus.IsOK() {
+		return r.updateBackupStatus(ctx, opsManager, backupStatus, log)
 	}
 
 	annotationsToAdd, err := getAnnotationsForOpsManagerResource(opsManager)
@@ -496,17 +496,17 @@ func (r *OpsManagerReconciler) Reconcile(ctx context.Context, request reconcile.
 	if vault.IsVaultSecretBackend() {
 		vaultMap := make(map[string]string)
 		for _, s := range opsManager.GetSecretsMountedIntoPod() {
-			path := fmt.Sprintf("%s/%s/%s", r.VaultClient.OpsManagerSecretMetadataPath(), appDBReplicaSet.Namespace, s)
+			path := fmt.Sprintf("%s/%s/%s", r.VaultClient.OpsManagerSecretMetadataPath(), opsManager.Namespace, s)
 			vaultMap = merge.StringToStringMap(vaultMap, r.VaultClient.GetSecretAnnotation(path))
 		}
-		for _, s := range opsManager.Spec.AppDB.GetSecretsMountedIntoPod() {
-			path := fmt.Sprintf("%s/%s/%s", r.VaultClient.AppDBSecretMetadataPath(), appDBReplicaSet.Namespace, s)
-			vaultMap = merge.StringToStringMap(vaultMap, r.VaultClient.GetSecretAnnotation(path))
+		if opsManager.IsInternalAppDB() {
+			for _, s := range opsManager.Spec.AppDB.GetSecretsMountedIntoPod() {
+				path := fmt.Sprintf("%s/%s/%s", r.VaultClient.AppDBSecretMetadataPath(), opsManager.Namespace, s)
+				vaultMap = merge.StringToStringMap(vaultMap, r.VaultClient.GetSecretAnnotation(path))
+			}
 		}
 
-		for k, val := range vaultMap {
-			annotationsToAdd[k] = val
-		}
+		maps.Copy(annotationsToAdd, vaultMap)
 	}
 
 	if err := annotations.SetAnnotations(ctx, opsManager, annotationsToAdd, r.client); err != nil {
@@ -514,8 +514,15 @@ func (r *OpsManagerReconciler) Reconcile(ctx context.Context, request reconcile.
 	}
 	// All statuses are updated by now - we don't need to update any others - just return
 	log.Info("Finished reconciliation for MongoDbOpsManager!")
-	// success
-	return workflow.OK().ReconcileResult()
+	return licenseStatus.ReconcileResult()
+}
+
+func (r *OpsManagerReconciler) createAppDBReconcile(ctx context.Context, opsManager *omv1.MongoDBOpsManager, log *zap.SugaredLogger) (AppDBReconciler, error) {
+	if opsManager.IsInternalAppDB() {
+		return r.createNewAppDBReconciler(ctx, opsManager, log)
+	}
+
+	return r.createNewExternalAppDBReconciler(log), nil
 }
 
 // ensureSharedGlobalResources ensures that resources that are shared across watched namespaces (e.g. secrets) are in sync
@@ -546,93 +553,11 @@ func ensureSharedGlobalResources(ctx context.Context, secretGetUpdaterCreator se
 	return nil
 }
 
-// ensureResourcesForArchitectureChange ensures that the new resources expected to be present.
-func ensureResourcesForArchitectureChange(ctx context.Context, acSecretClient, secretGetUpdaterCreator secret.GetUpdateCreator, opsManager *omv1.MongoDBOpsManager) error {
-	acSecret, err := acSecretClient.GetSecret(ctx, kube.ObjectKey(opsManager.Namespace, opsManager.Spec.AppDB.AutomationConfigSecretName()))
-	// if the automation config does not exist, we are not upgrading from an existing deployment. We can create everything from scratch.
-	if err != nil {
-		if !secrets.SecretNotExist(err) {
-			return xerrors.Errorf("error getting existing automation config secret: %w", err)
-		}
-		return nil
-	}
-
-	ac, err := automationconfig.FromBytes(acSecret.Data[automationconfig.ConfigKey])
-	if err != nil {
-		return xerrors.Errorf("error unmarshalling existing automation: %w", err)
-	}
-
-	// the Ops Manager user should always exist within the automation config.
-	var omUser automationconfig.MongoDBUser
-	for _, authUser := range ac.Auth.Users {
-		if authUser.Username == util.OpsManagerMongoDBUserName {
-			omUser = authUser
-			break
-		}
-	}
-
-	if omUser.Username == "" {
-		return xerrors.Errorf("ops manager user not present in the automation config")
-	}
-
-	err = createOrUpdateSecretIfNotFound(ctx, secretGetUpdaterCreator, secret.Builder().
-		SetName(opsManager.Spec.AppDB.OpsManagerUserScramCredentialsName()).
-		SetNamespace(opsManager.Namespace).
-		SetField("sha1-salt", omUser.ScramSha1Creds.Salt).
-		SetField("sha-1-server-key", omUser.ScramSha1Creds.ServerKey).
-		SetField("sha-1-stored-key", omUser.ScramSha1Creds.StoredKey).
-		SetField("sha256-salt", omUser.ScramSha256Creds.Salt).
-		SetField("sha-256-server-key", omUser.ScramSha256Creds.ServerKey).
-		SetField("sha-256-stored-key", omUser.ScramSha256Creds.StoredKey).
-		Build())
-	if err != nil {
-		return xerrors.Errorf("failed to create/update scram credentials secret for Ops Manager user: %w", err)
-	}
-
-	// ensure that the agent password stays consistent with what it was previously
-	err = createOrUpdateSecretIfNotFound(ctx, secretGetUpdaterCreator, secret.Builder().
-		SetName(opsManager.Spec.AppDB.GetAgentPasswordSecretNamespacedName().Name).
-		SetNamespace(opsManager.Spec.AppDB.GetAgentPasswordSecretNamespacedName().Namespace).
-		SetField(constants.AgentPasswordKey, ac.Auth.AutoPwd).
-		Build())
-	if err != nil {
-		return xerrors.Errorf("failed to create/update password secret for agent user: %w", err)
-	}
-
-	// ensure that the keyfile stays consistent with what it was previously
-	err = createOrUpdateSecretIfNotFound(ctx, secretGetUpdaterCreator, secret.Builder().
-		SetName(opsManager.Spec.AppDB.GetAgentKeyfileSecretNamespacedName().Name).
-		SetNamespace(opsManager.Spec.AppDB.GetAgentKeyfileSecretNamespacedName().Namespace).
-		SetField(constants.AgentKeyfileKey, ac.Auth.Key).
-		Build())
-	if err != nil {
-		return xerrors.Errorf("failed to create/update keyfile secret for agent user: %w", err)
-	}
-
-	// there was a rename for a specific secret, `om-resource-db-password -> om-resource-db-om-password`
-	// this was done as now there are multiple secrets associated with the AppDB, and the contents of this old one correspond to the Ops Manager user.
-	oldOpsManagerUserPasswordSecret, err := secretGetUpdaterCreator.GetSecret(ctx, kube.ObjectKey(opsManager.Namespace, opsManager.Spec.AppDB.Name()+"-password"))
-	if err != nil {
-		// if it's not there, we don't want to create it. We only want to create the new secret if it is present.
-		if secrets.SecretNotExist(err) {
-			return nil
-		}
-		return err
-	}
-
-	return secret.CreateOrUpdate(ctx, secretGetUpdaterCreator, secret.Builder().
-		SetNamespace(opsManager.Namespace).
-		SetName(opsManager.Spec.AppDB.GetOpsManagerUserPasswordSecretName()).
-		SetByteData(oldOpsManagerUserPasswordSecret.Data).
-		Build(),
-	)
-}
-
 // createOrUpdateSecretIfNotFound creates the given secret if it does not exist.
 func createOrUpdateSecretIfNotFound(ctx context.Context, secretGetUpdaterCreator secret.GetUpdateCreator, desiredSecret corev1.Secret) error {
 	_, err := secretGetUpdaterCreator.GetSecret(ctx, kube.ObjectKey(desiredSecret.Namespace, desiredSecret.Name))
 	if err != nil {
-		if secrets.SecretNotExist(err) {
+		if secret.SecretNotExist(err) {
 			return secret.CreateOrUpdate(ctx, secretGetUpdaterCreator, desiredSecret)
 		}
 		return xerrors.Errorf("error getting secret %s/%s: %w", desiredSecret.Namespace, desiredSecret.Name, err)
@@ -640,11 +565,17 @@ func createOrUpdateSecretIfNotFound(ctx context.Context, secretGetUpdaterCreator
 	return nil
 }
 
-func (r *OpsManagerReconciler) reconcileOpsManager(ctx context.Context, reconcilerHelper *OpsManagerReconcilerHelper, opsManager *omv1.MongoDBOpsManager, appDBConnectionString, initOpsManagerImage, opsManagerImage string, log *zap.SugaredLogger) (workflow.Status, api.OpsManagerAdmin) {
+func (r *OpsManagerReconciler) reconcileOpsManager(ctx context.Context, reconcilerHelper *OpsManagerReconcilerHelper, opsManager *omv1.MongoDBOpsManager, appDBConfig *AppDBConfig, initOpsManagerImage, opsManagerImage string, log *zap.SugaredLogger) (workflow.Status, api.OpsManagerAdmin) {
 	var genKeySecretMap map[string][]byte
 	var err error
 	if genKeySecretMap, err = r.ensureGenKeyInOperatorCluster(ctx, opsManager, log); err != nil {
 		return workflow.Failed(xerrors.Errorf("error in ensureGenKeyInOperatorCluster: %w", err)), nil
+	}
+
+	for _, memberCluster := range reconcilerHelper.getHealthyMemberClusters() {
+		if err := r.ensureAppDBConnectionStringInMemberCluster(ctx, opsManager, appDBConfig.ConnectionString, memberCluster, log); err != nil {
+			return workflow.Failed(xerrors.Errorf("error ensuring AppDB connection string in cluster %s: %w", memberCluster.Name, err)), nil
+		}
 	}
 
 	if err := r.replicateGenKeyInMemberClusters(ctx, reconcilerHelper, genKeySecretMap); err != nil {
@@ -655,7 +586,7 @@ func (r *OpsManagerReconciler) reconcileOpsManager(ctx context.Context, reconcil
 		return workflow.Failed(xerrors.Errorf("error in replicateTLSCAInMemberClusters: %w", err)), nil
 	}
 
-	if err := r.replicateAppDBTLSCAInMemberClusters(ctx, reconcilerHelper); err != nil {
+	if err := r.replicateAppDBTLSCAInMemberClusters(ctx, reconcilerHelper, appDBConfig); err != nil {
 		return workflow.Failed(xerrors.Errorf("error in replicateAppDBTLSCAInMemberClusters: %w", err)), nil
 	}
 
@@ -671,22 +602,33 @@ func (r *OpsManagerReconciler) reconcileOpsManager(ctx context.Context, reconcil
 		return workflow.Failed(xerrors.Errorf("error in replicateQueryableBackupTLSSecretInMemberClusters: %w", err)), nil
 	}
 
+	// An old Backup Daemon running against a newer Ops Manager shuts itself down on the version mismatch. The StatefulSet then
+	// can't replace its not ready pod (https://github.com/kubernetes/kubernetes/issues/67250), so the daemon is stopped, and
+	// waited for, before Ops Manager is rolled.
+	backupDaemonStopped, err := r.stopBackupDaemonIfNeeded(ctx, reconcilerHelper)
+	if err != nil {
+		return workflow.Failed(err), nil
+	}
+	if !backupDaemonStopped {
+		return workflow.Pending("Waiting for the Backup Daemon to stop before upgrading Ops Manager"), nil
+	}
+
 	// Prepare Ops Manager StatefulSets in parallel in all member clusters
+	var workflowStatus workflow.Status = workflow.OK()
 	for _, memberCluster := range reconcilerHelper.getHealthyMemberClusters() {
-		status := r.createOpsManagerStatefulsetInMemberCluster(ctx, reconcilerHelper, appDBConnectionString, memberCluster, initOpsManagerImage, opsManagerImage, log)
-		if !status.IsOK() {
-			return status, nil
+		mutatedSts, err := r.createOpsManagerStatefulsetInMemberCluster(ctx, reconcilerHelper, appDBConfig, memberCluster, initOpsManagerImage, opsManagerImage, log)
+		if err != nil {
+			return workflow.Failed(xerrors.Errorf("error creating Ops Manager statefulset in member cluster %s: %w", memberCluster.Name, err)), nil
 		}
+
+		expectedGeneration := mutatedSts.GetGeneration()
+		statefulsetStatus := statefulset.GetStatefulSetStatus(ctx, opsManager.Namespace, reconcilerHelper.OpsManagerStatefulSetNameForMemberCluster(memberCluster), expectedGeneration, memberCluster.Client)
+		workflowStatus = workflowStatus.Merge(statefulsetStatus)
 	}
 
 	// wait for all statefulsets to become ready
-	var statefulSetStatus workflow.Status = workflow.OK()
-	for _, memberCluster := range reconcilerHelper.getHealthyMemberClusters() {
-		status := statefulset.GetStatefulSetStatus(ctx, opsManager.Namespace, reconcilerHelper.OpsManagerStatefulSetNameForMemberCluster(memberCluster), memberCluster.Client)
-		statefulSetStatus = statefulSetStatus.Merge(status)
-	}
-	if !statefulSetStatus.IsOK() {
-		return statefulSetStatus, nil
+	if !workflowStatus.IsOK() {
+		return workflowStatus, nil
 	}
 
 	opsManagerURL := opsManager.CentralURL()
@@ -699,13 +641,8 @@ func (r *OpsManagerReconciler) reconcileOpsManager(ctx context.Context, reconcil
 	}
 
 	// 4. Trigger agents upgrade if necessary
-	if err := triggerOmChangedEventIfNeeded(ctx, opsManager, r.client, log); err != nil {
+	if err := triggerOmChangedEventIfNeeded(ctx, opsManager, r.client, r.defaultArchitecture, log); err != nil {
 		log.Warn("Not triggering an Ops Manager version changed event: %s", err)
-	}
-
-	// 5. Stop backup daemon if necessary
-	if err := r.stopBackupDaemonIfNeeded(ctx, reconcilerHelper); err != nil {
-		return workflow.Failed(err), nil
 	}
 
 	statusOptions := []mdbstatus.Option{mdbstatus.NewOMPartOption(mdbstatus.OpsManager), mdbstatus.NewBaseUrlOption(opsManagerURL)}
@@ -718,7 +655,7 @@ func (r *OpsManagerReconciler) reconcileOpsManager(ctx context.Context, reconcil
 
 // triggerOmChangedEventIfNeeded triggers upgrade process for all the MongoDB agents in the system if the major/minor version upgrade
 // happened for Ops Manager
-func triggerOmChangedEventIfNeeded(ctx context.Context, opsManager *omv1.MongoDBOpsManager, c kubernetesClient.Client, log *zap.SugaredLogger) error {
+func triggerOmChangedEventIfNeeded(ctx context.Context, opsManager *omv1.MongoDBOpsManager, c kubernetesClient.Client, defaultArchitecture architectures.DefaultArchitecture, log *zap.SugaredLogger) error {
 	if opsManager.Spec.Version == opsManager.Status.OpsManagerStatus.Version || opsManager.Status.OpsManagerStatus.Version == "" {
 		return nil
 	}
@@ -732,7 +669,7 @@ func triggerOmChangedEventIfNeeded(ctx context.Context, opsManager *omv1.MongoDB
 	}
 	if newVersion.Major != oldVersion.Major || newVersion.Minor != oldVersion.Minor {
 		log.Infof("Ops Manager version has upgraded from %s to %s - scheduling the upgrade for all the Agents in the system", oldVersion, newVersion)
-		if architectures.IsRunningStaticArchitecture(opsManager.Annotations) {
+		if architectures.IsRunningStaticArchitecture(opsManager.Annotations, defaultArchitecture) {
 			mdbList := &mdbv1.MongoDBList{}
 			err := c.List(ctx, mdbList)
 			if err != nil {
@@ -760,86 +697,104 @@ func triggerOmChangedEventIfNeeded(ctx context.Context, opsManager *omv1.MongoDB
 	return nil
 }
 
-// stopBackupDaemonIfNeeded stops the backup daemon when OM is upgraded.
-// Otherwise, the backup daemon will remain in a broken state (because of version missmatch between OM and backup daemon)
-// due to this STS limitation: https://github.com/kubernetes/kubernetes/issues/67250.
-// Later, the normal reconcile process will update the STS and start the backup daemon.
-func (r *OpsManagerReconciler) stopBackupDaemonIfNeeded(ctx context.Context, reconcileHelper *OpsManagerReconcilerHelper) error {
+// stopBackupDaemonIfNeeded stops the Backup Daemon when the Ops Manager version changes: the StatefulSet is scaled down
+// and its pods are deleted, as scaling down to 0 does not terminate the pods if all of them are in an unhealthy state.
+// The normal reconcile process starts the Backup Daemon again once Ops Manager is upgraded.
+// It returns false while Backup Daemon pods are still around in any member cluster.
+func (r *OpsManagerReconciler) stopBackupDaemonIfNeeded(ctx context.Context, reconcileHelper *OpsManagerReconcilerHelper) (bool, error) {
 	opsManager := reconcileHelper.opsManager
 	if opsManager.Spec.Version == opsManager.Status.OpsManagerStatus.Version || opsManager.Status.OpsManagerStatus.Version == "" {
-		return nil
+		return true, nil
 	}
 
+	stopped := true
 	for _, memberCluster := range reconcileHelper.getHealthyMemberClusters() {
 		if _, err := r.scaleStatefulSet(ctx, opsManager.Namespace, reconcileHelper.BackupDaemonStatefulSetNameForMemberCluster(memberCluster), 0, memberCluster.Client); client.IgnoreNotFound(err) != nil {
-			return err
+			return false, err
 		}
 
-		// delete all backup daemon pods, scaling down the statefulSet to 0 does not terminate the pods,
-		// if the number of pods is greater than 1 and all of them are in an unhealthy state
-		cleanupOptions := mdbv1.MongodbCleanUpOptions{
-			Namespace: opsManager.Namespace,
-			Labels: map[string]string{
-				"app": reconcileHelper.BackupDaemonHeadlessServiceNameForMemberCluster(memberCluster),
-			},
+		podLabels := map[string]string{
+			"app": reconcileHelper.BackupDaemonHeadlessServiceNameForMemberCluster(memberCluster),
 		}
-
+		cleanupOptions := mdbv1.MongodbCleanUpOptions{Namespace: opsManager.Namespace, Labels: podLabels}
 		if err := memberCluster.Client.DeleteAllOf(ctx, &corev1.Pod{}, &cleanupOptions); client.IgnoreNotFound(err) != nil {
-			return err
+			return false, err
+		}
+
+		pods := corev1.PodList{}
+		if err := memberCluster.Client.List(ctx, &pods, client.InNamespace(opsManager.Namespace), client.MatchingLabels(podLabels)); err != nil {
+			return false, err
+		}
+
+		if len(pods.Items) != 0 {
+			stopped = false
 		}
 	}
 
-	return nil
+	return stopped, nil
 }
 
-func (r *OpsManagerReconciler) reconcileBackupDaemon(ctx context.Context, reconcilerHelper *OpsManagerReconcilerHelper, opsManager *omv1.MongoDBOpsManager, omAdmin api.OpsManagerAdmin, appDBConnectionString, initOpsManagerImage, opsManagerImage string, log *zap.SugaredLogger) workflow.Status {
+// updateBackupStatus re-applies the backup validation warnings before patching, because
+// every status patch decodes the stored resource into opsManager and drops in-memory warnings.
+func (r *OpsManagerReconciler) updateBackupStatus(ctx context.Context, opsManager *omv1.MongoDBOpsManager, st workflow.Status, log *zap.SugaredLogger) (reconcile.Result, error) {
 	backupStatusPartOption := mdbstatus.NewOMPartOption(mdbstatus.Backup)
+	opsManager.SetWarnings(opsManager.ValidationWarnings(mdbstatus.Backup), backupStatusPartOption)
+	return r.updateStatus(ctx, opsManager, st, log, backupStatusPartOption)
+}
 
+func (r *OpsManagerReconciler) reconcileBackupDaemon(ctx context.Context, reconcilerHelper *OpsManagerReconcilerHelper, opsManager *omv1.MongoDBOpsManager, omAdmin api.OpsManagerAdmin, appDBConfig *AppDBConfig, initOpsManagerImage, opsManagerImage string, log *zap.SugaredLogger) workflow.Status {
 	// If backup is not enabled, we check whether it is still configured in OM to update the status.
 	if !opsManager.Spec.Backup.Enabled {
-		var backupStatus workflow.Status
-		backupStatus = workflow.Disabled()
+		var backupStatus workflow.Status = workflow.Disabled()
 
 		for _, fqdn := range reconcilerHelper.BackupDaemonHeadlessFQDNs() {
 			// In case there is a backup daemon running still, while backup is not enabled, we check whether it is still configured in OM.
 			// We're keeping the `Running` status if still configured and marking it as `Disabled` otherwise.
 			backupStatus = workflow.OK()
-			_, err := omAdmin.ReadDaemonConfig(fqdn.hostname, util.PvcMountPathHeadDb)
+			_, err := omAdmin.ReadDaemonConfig(ctx, fqdn.hostname, util.PvcMountPathHeadDb)
 			if apierror.NewNonNil(err).ErrorBackupDaemonConfigIsNotFound() || errors.Is(err, syscall.ECONNREFUSED) {
 				backupStatus = workflow.Disabled()
 				break
 			}
 		}
 
-		_, err := r.updateStatus(ctx, opsManager, backupStatus, log, backupStatusPartOption)
-		if err != nil {
+		if _, err := r.updateBackupStatus(ctx, opsManager, backupStatus, log); err != nil {
 			return workflow.Failed(err)
 		}
+
 		return backupStatus
 	}
 
+	var workflowStatus workflow.Status = workflow.OK()
 	for _, memberCluster := range reconcilerHelper.getHealthyMemberClusters() {
 		// Prepare Backup Daemon StatefulSet (create and wait)
-		if status := r.createBackupDaemonStatefulset(ctx, reconcilerHelper, appDBConnectionString, memberCluster, initOpsManagerImage, opsManagerImage, log); !status.IsOK() {
-			return status
+		mutatedSts, err := r.createBackupDaemonStatefulset(ctx, reconcilerHelper, appDBConfig, memberCluster, initOpsManagerImage, opsManagerImage, log)
+		if err != nil {
+			// Check if it is a k8s error or a custom one
+			if statefulSetIsRecreatingError, ok := errors.AsType[create.StatefulSetIsRecreating](err); ok {
+				return workflow.Pending("%s", statefulSetIsRecreatingError.Error()).Requeue()
+			}
+
+			return workflow.Failed(xerrors.Errorf("error creating Backup Daemon statefulset in member cluster %s: %w", memberCluster.Name, err))
 		}
+
+		expectedGeneration := mutatedSts.GetGeneration()
+		stsStatus := statefulset.GetStatefulSetStatus(ctx, opsManager.Namespace, reconcilerHelper.BackupDaemonStatefulSetNameForMemberCluster(memberCluster), expectedGeneration, memberCluster.Client)
+		workflowStatus = workflowStatus.Merge(stsStatus)
 	}
 
 	// Configure Backup using API
-	if status := r.prepareBackupInOpsManager(ctx, reconcilerHelper, opsManager, omAdmin, appDBConnectionString, log); !status.IsOK() {
+	if status := r.prepareBackupInOpsManager(ctx, reconcilerHelper, opsManager, omAdmin, appDBConfig, log); !status.IsOK() {
 		return status
 	}
 
 	// StatefulSet will reach ready state eventually once backup has been configured in Ops Manager.
-
-	// wait for all statefulsets to become ready
-	for _, memberCluster := range reconcilerHelper.getHealthyMemberClusters() {
-		if status := statefulset.GetStatefulSetStatus(ctx, opsManager.Namespace, reconcilerHelper.BackupDaemonStatefulSetNameForMemberCluster(memberCluster), memberCluster.Client); !status.IsOK() {
-			return status
-		}
+	// Wait for all statefulsets to become ready
+	if !workflowStatus.IsOK() {
+		return workflowStatus
 	}
 
-	if _, err := r.updateStatus(ctx, opsManager, workflow.OK(), log, backupStatusPartOption); err != nil {
+	if _, err := r.updateBackupStatus(ctx, opsManager, workflow.OK(), log); err != nil {
 		return workflow.Failed(err)
 	}
 
@@ -858,14 +813,11 @@ func (r *OpsManagerReconciler) readOpsManagerResource(ctx context.Context, reque
 
 // ensureAppDBConnectionString ensures that the AppDB Connection String exists in a secret.
 func (r *OpsManagerReconciler) ensureAppDBConnectionStringInMemberCluster(ctx context.Context, opsManager *omv1.MongoDBOpsManager, computedConnectionString string, memberCluster multicluster.MemberCluster, log *zap.SugaredLogger) error {
-	var opsManagerSecretPath string
-	if r.VaultClient != nil {
-		opsManagerSecretPath = r.VaultClient.OpsManagerSecretPath()
-	}
+	opsManagerSecretPath := r.VaultClient.OpsManagerSecretPathOrEmpty()
 
 	_, err := memberCluster.SecretClient.ReadSecret(ctx, kube.ObjectKey(opsManager.Namespace, opsManager.AppDBMongoConnectionStringSecretName()), opsManagerSecretPath)
 	if err != nil {
-		if secrets.SecretNotExist(err) {
+		if secret.SecretNotExist(err) {
 			log.Debugf("AppDB connection string secret was not found in cluster %s, creating %s now", memberCluster.Name, kube.ObjectKey(opsManager.Namespace, opsManager.AppDBMongoConnectionStringSecretName()))
 			// assume the secret was not found, need to create it
 
@@ -898,10 +850,10 @@ func hashConnectionString(connectionString string) string {
 	return base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(hashBytes[:])
 }
 
-func (r *OpsManagerReconciler) createOpsManagerStatefulsetInMemberCluster(ctx context.Context, reconcilerHelper *OpsManagerReconcilerHelper, appDBConnectionString string, memberCluster multicluster.MemberCluster, initOpsManagerImage, opsManagerImage string, log *zap.SugaredLogger) workflow.Status {
+func (r *OpsManagerReconciler) createOpsManagerStatefulsetInMemberCluster(ctx context.Context, reconcilerHelper *OpsManagerReconcilerHelper, appDBConfig *AppDBConfig, memberCluster multicluster.MemberCluster, initOpsManagerImage, opsManagerImage string, log *zap.SugaredLogger) (*appsv1.StatefulSet, error) {
 	opsManager := reconcilerHelper.opsManager
 
-	r.ensureConfiguration(reconcilerHelper, log)
+	r.ensureConfiguration(reconcilerHelper, appDBConfig, log)
 
 	var vaultConfig vault.VaultConfiguration
 	if r.VaultClient != nil {
@@ -917,26 +869,24 @@ func (r *OpsManagerReconciler) createOpsManagerStatefulsetInMemberCluster(ctx co
 	sts, err := construct.OpsManagerStatefulSet(ctx, r.SecretClient, opsManager, memberCluster, log,
 		construct.WithInitOpsManagerImage(initOpsManagerImage),
 		construct.WithOpsManagerImage(opsManagerImage),
-		construct.WithConnectionStringHash(hashConnectionString(appDBConnectionString)),
+		construct.WithConnectionStringHash(hashConnectionString(appDBConfig.ConnectionString)),
 		construct.WithVaultConfig(vaultConfig),
-		construct.WithKmipConfig(ctx, opsManager, memberCluster.Client, log),
+		construct.WithKmipConfig(ctx, opsManager, r.client, log),
 		construct.WithStsOverride(clusterSpecItem.GetStatefulSetSpecOverride()),
 		construct.WithReplicas(reconcilerHelper.OpsManagerMembersForMemberCluster(memberCluster)),
 		construct.WithDebugPort(debugPort),
+		construct.WithOMDefaultArchitecture(r.defaultArchitecture),
+		construct.WithAppDBTLSCAConfigMapName(appDBConfig.CAConfigMapName),
 	)
 	if err != nil {
-		return workflow.Failed(xerrors.Errorf("error building OpsManager stateful set: %w", err))
+		return nil, xerrors.Errorf("error building OpsManager stateful set: %w", err)
 	}
 
-	if err := create.OpsManagerInKubernetes(ctx, memberCluster, opsManager, sts, log); err != nil {
-		return workflow.Failed(err)
-	}
-
-	return workflow.OK()
+	return create.OpsManagerInKubernetes(ctx, memberCluster, opsManager, sts, log)
 }
 
-func AddOpsManagerController(ctx context.Context, mgr manager.Manager, memberClustersMap map[string]cluster.Cluster, imageUrls images.ImageUrls, initAppdbVersion, initOpsManagerImageVersion string) error {
-	reconciler := NewOpsManagerReconciler(ctx, mgr.GetClient(), multicluster.ClustersMapToClientMap(memberClustersMap), imageUrls, initAppdbVersion, initOpsManagerImageVersion, om.NewOpsManagerConnection, &api.DefaultInitializer{}, api.NewOmAdmin)
+func AddOpsManagerController(ctx context.Context, mgr manager.Manager, memberClustersMap map[string]cluster.Cluster, imageUrls images.ImageUrls, initDatabaseVersion, initOpsManagerImageVersion string, defaultArchitecture architectures.DefaultArchitecture, defaultImageType architectures.ImageType) error {
+	reconciler := NewOpsManagerReconciler(ctx, mgr.GetClient(), multicluster.ClustersMapToClientMap(memberClustersMap), imageUrls, initDatabaseVersion, initOpsManagerImageVersion, defaultArchitecture, defaultImageType, om.NewOpsManagerConnection, &api.DefaultInitializer{}, api.NewOmAdmin)
 	c, err := controller.New(util.MongoDbOpsManagerController, mgr, controller.Options{Reconciler: reconciler, MaxConcurrentReconciles: env.ReadIntOrDefault(util.MaxConcurrentReconcilesEnv, 1)}) // nolint:forbidigo
 	if err != nil {
 		return err
@@ -968,6 +918,12 @@ func AddOpsManagerController(ctx context.Context, mgr manager.Manager, memberClu
 		return err
 	}
 
+	err = c.Watch(source.Kind[client.Object](mgr.GetCache(), &mdbmulti.MongoDBMultiCluster{},
+		&watch.ResourcesHandler{ResourceType: watch.MongoDBMultiCluster, ResourceWatcher: reconciler.resourceWatcher}))
+	if err != nil {
+		return err
+	}
+
 	// if vault secret backend is enabled watch for Vault secret change and trigger reconcile
 	if vault.IsVaultSecretBackend() {
 		eventChannel := make(chan event.GenericEvent)
@@ -978,19 +934,35 @@ func AddOpsManagerController(ctx context.Context, mgr manager.Manager, memberClu
 			zap.S().Errorf("Failed to watch for vault secret changes: %v", err)
 		}
 	}
+	for clusterName, memberCluster := range memberClustersMap {
+		err = c.Watch(source.Kind[client.Object](memberCluster.GetCache(), &appsv1.StatefulSet{}, &khandler.EnqueueRequestForOwnerMultiCluster{}, watch.PredicatesForMultiStatefulSet()))
+		if err != nil {
+			return xerrors.Errorf("failed to set AppDB StatefulSet watch on member cluster %s: %w", clusterName, err)
+		}
+	}
+
+	err = c.Watch(
+		source.Kind[client.Object](mgr.GetCache(), &appsv1.StatefulSet{},
+			handler.EnqueueRequestForOwner(mgr.GetScheme(), mgr.GetRESTMapper(), &omv1.MongoDBOpsManager{}, handler.OnlyControllerOwner()),
+			watch.PredicatesForOpsManagerStatefulSet()))
+	if err != nil {
+		return err
+	}
+
 	zap.S().Infof("Registered controller %s", util.MongoDbOpsManagerController)
 	return nil
 }
 
 // ensureConfiguration makes sure the mandatory configuration is specified.
-func (r *OpsManagerReconciler) ensureConfiguration(reconcilerHelper *OpsManagerReconcilerHelper, log *zap.SugaredLogger) {
+func (r *OpsManagerReconciler) ensureConfiguration(reconcilerHelper *OpsManagerReconcilerHelper, appDBConfig *AppDBConfig, log *zap.SugaredLogger) {
 	// update the central URL
 	setConfigProperty(reconcilerHelper.opsManager, util.MmsCentralUrlPropKey, reconcilerHelper.opsManager.CentralURL(), log)
 
-	if reconcilerHelper.opsManager.Spec.AppDB.Security.IsTLSEnabled() {
+	if appDBConfig.IsTLSEnabled {
 		setConfigProperty(reconcilerHelper.opsManager, util.MmsMongoSSL, "true", log)
 	}
-	if reconcilerHelper.opsManager.Spec.AppDB.GetCAConfigMapName() != "" {
+
+	if appDBConfig.CAConfigMapName != "" {
 		setConfigProperty(reconcilerHelper.opsManager, util.MmsMongoCA, omv1.GetAppDBCaPemPath(), log)
 	}
 
@@ -1009,44 +981,81 @@ func (r *OpsManagerReconciler) ensureConfiguration(reconcilerHelper *OpsManagerR
 // Note, that the idea of creating two statefulsets for Ops Manager and Backup Daemon in parallel hasn't worked out
 // as the daemon in this case just hangs silently (in practice it's ok to start it in ~1 min after start of OM though
 // we will just start them sequentially)
-func (r *OpsManagerReconciler) createBackupDaemonStatefulset(ctx context.Context, reconcilerHelper *OpsManagerReconcilerHelper, appDBConnectionString string, memberCluster multicluster.MemberCluster, initOpsManagerImage, opsManagerImage string, log *zap.SugaredLogger) workflow.Status {
-	if !reconcilerHelper.opsManager.Spec.Backup.Enabled {
-		return workflow.OK()
+func (r *OpsManagerReconciler) createBackupDaemonStatefulset(ctx context.Context, reconcilerHelper *OpsManagerReconcilerHelper, appDBConfig *AppDBConfig, memberCluster multicluster.MemberCluster, initOpsManagerImage, opsManagerImage string, log *zap.SugaredLogger) (*appsv1.StatefulSet, error) {
+	if err := r.ensureAppDBConnectionStringInMemberCluster(ctx, reconcilerHelper.opsManager, appDBConfig.ConnectionString, memberCluster, log); err != nil {
+		return nil, xerrors.Errorf("error ensuring AppDB connection string in cluster %s: %w", memberCluster.Name, err)
 	}
 
-	if err := r.ensureAppDBConnectionStringInMemberCluster(ctx, reconcilerHelper.opsManager, appDBConnectionString, memberCluster, log); err != nil {
-		return workflow.Failed(err)
-	}
-
-	r.ensureConfiguration(reconcilerHelper, log)
+	r.ensureConfiguration(reconcilerHelper, appDBConfig, log)
 
 	var vaultConfig vault.VaultConfiguration
 	if r.VaultClient != nil {
 		vaultConfig = r.VaultClient.VaultConfig
 	}
+
 	clusterSpecItem := reconcilerHelper.getClusterSpecOMItem(memberCluster.Name)
 	sts, err := construct.BackupDaemonStatefulSet(ctx, r.SecretClient, reconcilerHelper.opsManager, memberCluster, log,
 		construct.WithInitOpsManagerImage(initOpsManagerImage),
 		construct.WithOpsManagerImage(opsManagerImage),
-		construct.WithConnectionStringHash(hashConnectionString(appDBConnectionString)),
+		construct.WithConnectionStringHash(hashConnectionString(appDBConfig.ConnectionString)),
 		construct.WithVaultConfig(vaultConfig),
-		// TODO KMIP support will not work across clusters
-		construct.WithKmipConfig(ctx, reconcilerHelper.opsManager, memberCluster.Client, log),
+		construct.WithKmipConfig(ctx, reconcilerHelper.opsManager, r.client, log),
 		construct.WithStsOverride(clusterSpecItem.GetBackupStatefulSetSpecOverride()),
 		construct.WithReplicas(reconcilerHelper.BackupDaemonMembersForMemberCluster(memberCluster)),
+		construct.WithOMDefaultArchitecture(r.defaultArchitecture),
+		construct.WithAppDBTLSCAConfigMapName(appDBConfig.CAConfigMapName),
 	)
 	if err != nil {
-		return workflow.Failed(xerrors.Errorf("error building stateful set: %w", err))
+		return nil, xerrors.Errorf("error building stateful set: %w", err)
 	}
 
-	needToRequeue, err := create.BackupDaemonInKubernetes(ctx, memberCluster.Client, reconcilerHelper.opsManager, sts, log)
+	mutatedSts, err := create.BackupDaemonInKubernetes(ctx, memberCluster.Client, reconcilerHelper.opsManager, sts, log)
 	if err != nil {
-		return workflow.Failed(err)
+		return nil, xerrors.Errorf("error creating Backup Daemon stateful set: %w", err)
 	}
-	if needToRequeue {
-		return workflow.OK().Requeue()
+
+	return mutatedSts, nil
+}
+
+func (r *OpsManagerReconciler) configureWatchersForDynamicResources(ctx context.Context, opsManager *omv1.MongoDBOpsManager, log *zap.SugaredLogger) {
+	// The order matters here, since appDB and opsManager share the same reconcile ObjectKey being opsmanager crd
+	// That means we need to remove first, which SetupCommonWatchers or RemoveDependentWatchedResources does, then register additional watches
+	if opsManager.IsInternalAppDB() {
+		r.SetupCommonWatchers(opsManager.Spec.AppDB, nil, nil, opsManager.Spec.AppDB.GetName())
+	} else {
+		r.resourceWatcher.RemoveDependentWatchedResources(opsManager.ObjectKey())
+
+		watchedType := watch.MongoDB
+		if opsManager.Spec.ExternalAppDBRef.Kind == omv1.ExternalAppDBRefKindMongoDBMultiCluster {
+			watchedType = watch.MongoDBMultiCluster
+		}
+
+		r.resourceWatcher.AddWatchedResourceIfNotAdded(opsManager.Spec.ExternalAppDBRef.Name, opsManager.Namespace, watchedType, kube.ObjectKeyFromApiObject(opsManager))
 	}
-	return workflow.OK()
+
+	if opsManager.IsTLSEnabled() {
+		r.resourceWatcher.RegisterWatchedTLSResources(opsManager.ObjectKey(), opsManager.Spec.GetOpsManagerCA(), []string{opsManager.TLSCertificateSecretName()})
+	}
+
+	r.watchMongoDBResourcesReferencedByBackup(ctx, opsManager, log)
+	r.watchLicenseSecrets(opsManager)
+}
+
+func (r *OpsManagerReconciler) watchLicenseSecrets(opsManager *omv1.MongoDBOpsManager) {
+	spec := opsManager.Spec.License
+	if spec == nil {
+		return
+	}
+	key := kube.ObjectKeyFromApiObject(opsManager)
+	watchSecret := func(name string) {
+		r.resourceWatcher.AddWatchedResourceIfNotAdded(name, opsManager.Namespace, watch.Secret, key)
+	}
+	if spec.LicenseProvided() {
+		watchSecret(spec.SecretRef.Name)
+	}
+	for _, entry := range spec.ReleasedLicenses {
+		watchSecret(entry.SecretRef.Name)
+	}
 }
 
 func (r *OpsManagerReconciler) watchMongoDBResourcesReferencedByKmip(ctx context.Context, opsManager *omv1.MongoDBOpsManager, log *zap.SugaredLogger) {
@@ -1140,21 +1149,6 @@ func (r *OpsManagerReconciler) watchMongoDBResourcesReferencedByBackup(ctx conte
 	r.watchCaReferencedByKmip(opsManager)
 }
 
-// buildMongoConnectionUrl returns a connection URL to the appdb.
-//
-// Note, that it overrides the default authMechanism (which internally depends
-// on the mongodb version).
-func buildMongoConnectionUrl(opsManager *omv1.MongoDBOpsManager, password string, multiClusterHostnames []string) string {
-	connectionString := opsManager.Spec.AppDB.BuildConnectionURL(
-		util.OpsManagerMongoDBUserName,
-		password,
-		connectionstring.SchemeMongoDB,
-		map[string]string{"authMechanism": "SCRAM-SHA-256"},
-		multiClusterHostnames)
-
-	return connectionString
-}
-
 func setConfigProperty(opsManager *omv1.MongoDBOpsManager, key, value string, log *zap.SugaredLogger) {
 	if opsManager.AddConfigIfDoesntExist(key, value) {
 		if key == util.MmsMongoUri {
@@ -1167,16 +1161,13 @@ func setConfigProperty(opsManager *omv1.MongoDBOpsManager, key, value string, lo
 
 func (r *OpsManagerReconciler) ensureGenKeyInOperatorCluster(ctx context.Context, om *omv1.MongoDBOpsManager, log *zap.SugaredLogger) (map[string][]byte, error) {
 	objectKey := kube.ObjectKey(om.Namespace, om.Name+"-gen-key")
-	var opsManagerSecretPath string
-	if r.VaultClient != nil {
-		opsManagerSecretPath = r.VaultClient.OpsManagerSecretPath()
-	}
+	opsManagerSecretPath := r.VaultClient.OpsManagerSecretPathOrEmpty()
 	genKeySecretMap, err := r.ReadBinarySecret(ctx, objectKey, opsManagerSecretPath)
 	if err == nil {
 		return genKeySecretMap, nil
 	}
 
-	if secrets.SecretNotExist(err) {
+	if secret.SecretNotExist(err) {
 		// todo if the key is not found but the AppDB is initialized - OM will fail to start as preflight
 		// check will complain that keys are different - we need to validate against this here
 
@@ -1208,10 +1199,7 @@ func (r *OpsManagerReconciler) replicateGenKeyInMemberClusters(ctx context.Conte
 		return nil
 	}
 	objectKey := kube.ObjectKey(reconcileHelper.opsManager.Namespace, reconcileHelper.opsManager.Name+"-gen-key")
-	var opsManagerSecretPath string
-	if r.VaultClient != nil {
-		opsManagerSecretPath = r.VaultClient.OpsManagerSecretPath()
-	}
+	opsManagerSecretPath := r.VaultClient.OpsManagerSecretPathOrEmpty()
 
 	genKeySecret := secret.Builder().
 		SetName(objectKey.Name).
@@ -1242,10 +1230,7 @@ func (r *OpsManagerReconciler) replicateQueryableBackupTLSSecretInMemberClusters
 
 func (r *OpsManagerReconciler) replicateSecretInMemberClusters(ctx context.Context, reconcileHelper *OpsManagerReconcilerHelper, namespace string, secretName string) error {
 	objectKey := kube.ObjectKey(namespace, secretName)
-	var opsManagerSecretPath string
-	if r.VaultClient != nil {
-		opsManagerSecretPath = r.VaultClient.OpsManagerSecretPath()
-	}
+	opsManagerSecretPath := r.VaultClient.OpsManagerSecretPathOrEmpty()
 	secretMap, err := r.ReadSecret(ctx, objectKey, opsManagerSecretPath)
 	if err != nil {
 		return xerrors.Errorf("failed to read secret %s: %w", secretName, err)
@@ -1308,12 +1293,12 @@ func (r *OpsManagerReconciler) replicateLogBackInMemberClusters(ctx context.Cont
 	return nil
 }
 
-func (r *OpsManagerReconciler) replicateAppDBTLSCAInMemberClusters(ctx context.Context, reconcileHelper *OpsManagerReconcilerHelper) error {
-	if !reconcileHelper.opsManager.Spec.IsMultiCluster() || reconcileHelper.opsManager.Spec.GetAppDbCA() == "" {
+func (r *OpsManagerReconciler) replicateAppDBTLSCAInMemberClusters(ctx context.Context, reconcileHelper *OpsManagerReconcilerHelper, appDBConfig *AppDBConfig) error {
+	if !reconcileHelper.opsManager.Spec.IsMultiCluster() || appDBConfig.CAConfigMapName == "" {
 		return nil
 	}
 
-	return r.replicateConfigMapInMemberClusters(ctx, reconcileHelper, reconcileHelper.opsManager.Namespace, reconcileHelper.opsManager.Spec.GetAppDbCA())
+	return r.replicateConfigMapInMemberClusters(ctx, reconcileHelper, reconcileHelper.opsManager.Namespace, appDBConfig.CAConfigMapName)
 }
 
 func (r *OpsManagerReconciler) replicateKMIPCAInMemberClusters(ctx context.Context, reconcileHelper *OpsManagerReconcilerHelper) error {
@@ -1352,11 +1337,7 @@ func (r *OpsManagerReconciler) replicateConfigMapInMemberClusters(ctx context.Co
 }
 
 func (r *OpsManagerReconciler) getOpsManagerAPIKeySecretName(ctx context.Context, opsManager *omv1.MongoDBOpsManager) (string, workflow.Status) {
-	var operatorVaultSecretPath string
-	if r.VaultClient != nil {
-		operatorVaultSecretPath = r.VaultClient.OperatorSecretPath()
-	}
-	APISecretName, err := opsManager.APIKeySecretName(ctx, r.SecretClient, operatorVaultSecretPath)
+	APISecretName, err := opsManager.APIKeySecretName(ctx, r.SecretClient, r.VaultClient.OperatorSecretPathOrEmpty())
 	if err != nil {
 		return "", workflow.Failed(xerrors.Errorf("failed to get ops-manager API key secret name: %w", err)).WithRetry(10)
 	}
@@ -1370,6 +1351,24 @@ func detailedAPIErrorMsg(adminKeySecretName types.NamespacedName) string {
 		util.OmPrivateKey)
 }
 
+// opsManagerCA returns the CA used to reach Ops Manager, when a custom one is configured.
+func (r *OpsManagerReconciler) opsManagerCA(ctx context.Context, opsManager *omv1.MongoDBOpsManager, log *zap.SugaredLogger) (*string, error) {
+	if !opsManager.IsTLSEnabled() {
+		return nil, nil
+	}
+	opsManagerCA := opsManager.Spec.GetOpsManagerCA()
+	if opsManagerCA == "" {
+		log.Info("Custom CA was not provided, will use host root CA")
+		return nil, nil
+	}
+	cm, err := r.client.GetConfigMap(ctx, kube.ObjectKey(opsManager.Namespace, opsManagerCA))
+	if err != nil {
+		return nil, err
+	}
+	ca := cm.Data["mms-ca.crt"]
+	return &ca, nil
+}
+
 // prepareOpsManager ensures the admin user is created and the admin public key exists. It returns the instance of
 // api.OpsManagerAdmin to perform future Ops Manager configuration
 // Note the exception handling logic - if the controller fails to save the public API key secret - it cannot fix this
@@ -1380,16 +1379,12 @@ func detailedAPIErrorMsg(adminKeySecretName types.NamespacedName) string {
 func (r *OpsManagerReconciler) prepareOpsManager(ctx context.Context, opsManager *omv1.MongoDBOpsManager, centralURL string, log *zap.SugaredLogger) (workflow.Status, api.OpsManagerAdmin) {
 	// We won't support cross-namespace secrets until CLOUDP-46636 is resolved
 	adminObjectKey := kube.ObjectKey(opsManager.Namespace, opsManager.Spec.AdminSecret)
-
-	var operatorVaultPath string
-	if r.VaultClient != nil {
-		operatorVaultPath = r.VaultClient.OperatorSecretPath()
-	}
+	operatorVaultPath := r.VaultClient.OperatorSecretPathOrEmpty()
 
 	// 1. Read the admin secret
 	userData, err := r.ReadSecret(ctx, adminObjectKey, operatorVaultPath)
 
-	if secrets.SecretNotExist(err) {
+	if secret.SecretNotExist(err) {
 		// This requires user actions - let's wait a bit longer than 10 seconds
 		return workflow.Failed(xerrors.Errorf("the secret %s doesn't exist - you need to create it to finish Ops Manager initialization", adminObjectKey)).WithRetry(60), nil
 	} else if err != nil {
@@ -1404,15 +1399,9 @@ func (r *OpsManagerReconciler) prepareOpsManager(ctx context.Context, opsManager
 	var ca *string
 	if opsManager.IsTLSEnabled() {
 		log.Debug("TLS is enabled, creating the first user with the mms-ca.crt")
-		opsManagerCA := opsManager.Spec.GetOpsManagerCA()
-		if opsManagerCA == "" {
-			log.Info("Custom CA was not provided, will use host root CA")
-		} else {
-			cm, err := r.client.GetConfigMap(ctx, kube.ObjectKey(opsManager.Namespace, opsManagerCA))
-			if err != nil {
-				return workflow.Failed(xerrors.Errorf("failed to retrieve om ca certificate to create the initial user: %w", err)).WithRetry(30), nil
-			}
-			ca = ptr.To(cm.Data["mms-ca.crt"])
+		ca, err = r.opsManagerCA(ctx, opsManager, log)
+		if err != nil {
+			return workflow.Failed(xerrors.Errorf("failed to retrieve om ca certificate to create the initial user: %w", err)).WithRetry(30), nil
 		}
 	}
 
@@ -1426,8 +1415,8 @@ func (r *OpsManagerReconciler) prepareOpsManager(ctx context.Context, opsManager
 	// the first one will have GLOBAL_ADMIN permission. So we should avoid the situation when the admin changes the
 	// user secret and reconciles OM resource and the new user (non admin one) is created overriding the previous API secret
 	_, err = r.ReadSecret(ctx, adminKeySecretName, operatorVaultPath)
-	if secrets.SecretNotExist(err) {
-		apiKey, err := r.omInitializer.TryCreateUser(centralURL, opsManager.Spec.Version, newUser, ca)
+	if secret.SecretNotExist(err) {
+		apiKey, err := r.omInitializer.TryCreateUser(ctx, centralURL, opsManager.Spec.Version, newUser, ca)
 		if err != nil {
 			// Will wait more than usual (10 seconds) as most of all the problem needs to get fixed by the user
 			// by modifying the credentials secret
@@ -1441,7 +1430,7 @@ func (r *OpsManagerReconciler) prepareOpsManager(ctx context.Context, opsManager
 			// The structure matches the structure of a credentials secret used by normal mongodb resources
 			secretData := map[string]string{util.OmPublicApiKey: apiKey.PublicKey, util.OmPrivateKey: apiKey.PrivateKey}
 
-			if err = r.client.DeleteSecret(ctx, adminKeySecretName); err != nil && !secrets.SecretNotExist(err) {
+			if err = r.client.DeleteSecret(ctx, adminKeySecretName); err != nil && !secret.SecretNotExist(err) {
 				// TODO our desired behavior is not to fail but just append the warning to the status (CLOUDP-51340)
 				return workflow.Failed(xerrors.Errorf("failed to replace a secret for admin public api key. %s. The error : %w",
 					detailedAPIErrorMsg(adminKeySecretName), err)).WithRetry(300), nil
@@ -1471,28 +1460,36 @@ func (r *OpsManagerReconciler) prepareOpsManager(ctx context.Context, opsManager
 		}
 		return "", true
 	}
-	if found, msg := util.DoAndRetry(readAdminKeySecretFunc, log, 10, 5); !found {
+	if found, msg := util.DoAndRetry(ctx, readAdminKeySecretFunc, log, 10, 5); !found {
 		return workflow.Failed(xerrors.Errorf("admin API key secret for Ops Manager doesn't exist - was it removed accidentally? %s. The error: %s",
 			detailedAPIErrorMsg(adminKeySecretName), msg)).WithRetry(30), nil
 	}
 
+	admin, err := r.opsManagerAdmin(ctx, opsManager, centralURL, ca, log)
+	if err != nil {
+		return workflow.Failed(err), nil
+	}
+	return workflow.OK(), admin
+}
+
+// opsManagerAdmin builds the admin client from the api key Secret the operator created.
+func (r *OpsManagerReconciler) opsManagerAdmin(ctx context.Context, opsManager *omv1.MongoDBOpsManager, centralURL string, ca *string, log *zap.SugaredLogger) (api.OpsManagerAdmin, error) {
+	operatorVaultPath := r.VaultClient.OperatorSecretPathOrEmpty()
 	// Ops Manager api key Secret has the same structure as the MongoDB credentials secret
 	APIKeySecretName, err := opsManager.APIKeySecretName(ctx, r.SecretClient, operatorVaultPath)
 	if err != nil {
-		return workflow.Failed(err), nil
+		return nil, err
 	}
 
 	cred, err := project.ReadCredentials(ctx, r.SecretClient, kube.ObjectKey(operatorNamespace(), APIKeySecretName), log)
 	if err != nil {
-		return workflow.Failed(xerrors.Errorf("failed to locate the api key secret. The error : %w", err)), nil
+		return nil, xerrors.Errorf("failed to locate the api key secret. The error : %w", err)
 	}
-
-	admin := r.omAdminProvider(centralURL, cred.PublicAPIKey, cred.PrivateAPIKey, ca)
-	return workflow.OK(), admin
+	return r.omAdminProvider(centralURL, cred.PublicAPIKey, cred.PrivateAPIKey, ca), nil
 }
 
 // prepareBackupInOpsManager makes the changes to backup admin configuration based on the Ops Manager spec
-func (r *OpsManagerReconciler) prepareBackupInOpsManager(ctx context.Context, reconcileHelper *OpsManagerReconcilerHelper, opsManager *omv1.MongoDBOpsManager, omAdmin api.OpsManagerAdmin, appDBConnectionString string, log *zap.SugaredLogger) workflow.Status {
+func (r *OpsManagerReconciler) prepareBackupInOpsManager(ctx context.Context, reconcileHelper *OpsManagerReconcilerHelper, opsManager *omv1.MongoDBOpsManager, omAdmin api.OpsManagerAdmin, appDBConfig *AppDBConfig, log *zap.SugaredLogger) workflow.Status {
 	if !opsManager.Spec.Backup.Enabled {
 		return workflow.OK()
 	}
@@ -1500,11 +1497,11 @@ func (r *OpsManagerReconciler) prepareBackupInOpsManager(ctx context.Context, re
 	// 1. Enabling Daemon Config if necessary
 	backupFQDNs := reconcileHelper.BackupDaemonHeadlessFQDNs()
 	for _, fqdn := range backupFQDNs {
-		dc, err := omAdmin.ReadDaemonConfig(fqdn.hostname, util.PvcMountPathHeadDb)
+		dc, err := omAdmin.ReadDaemonConfig(ctx, fqdn.hostname, util.PvcMountPathHeadDb)
 		if apierror.NewNonNil(err).ErrorBackupDaemonConfigIsNotFound() {
 			log.Infow("Backup Daemon is not configured, enabling it", "hostname", fqdn.hostname, "headDB", util.PvcMountPathHeadDb)
 
-			err = omAdmin.CreateDaemonConfig(fqdn.hostname, util.PvcMountPathHeadDb, opsManager.GetMemberClusterBackupAssignmentLabels(fqdn.memberClusterName))
+			err = omAdmin.CreateDaemonConfig(ctx, fqdn.hostname, util.PvcMountPathHeadDb, opsManager.GetMemberClusterBackupAssignmentLabels(fqdn.memberClusterName))
 			if apierror.NewNonNil(err).ErrorBackupDaemonConfigIsNotFound() {
 				// Unfortunately by this time backup daemon may not have been started yet, and we don't have proper
 				// mechanism to ensure this using readiness probe, so we just retry
@@ -1521,7 +1518,7 @@ func (r *OpsManagerReconciler) prepareBackupInOpsManager(ctx context.Context, re
 			assignmentLabels := opsManager.GetMemberClusterBackupAssignmentLabels(fqdn.memberClusterName)
 			if !reflect.DeepEqual(assignmentLabels, dc.Labels) {
 				dc.Labels = assignmentLabels
-				err = omAdmin.UpdateDaemonConfig(dc)
+				err = omAdmin.UpdateDaemonConfig(ctx, dc)
 				if err != nil {
 					return workflow.Failed(xerrors.New(err.Error()))
 				}
@@ -1533,16 +1530,16 @@ func (r *OpsManagerReconciler) prepareBackupInOpsManager(ctx context.Context, re
 	status := r.ensureOplogStoresInOpsManager(ctx, opsManager, omAdmin, log)
 
 	// 3. S3 Oplog Configs
-	status = status.Merge(r.ensureS3OplogStoresInOpsManager(ctx, opsManager, omAdmin, appDBConnectionString, log))
+	status = status.Merge(r.ensureS3OplogStoresInOpsManager(ctx, opsManager, omAdmin, appDBConfig, log))
 
 	// 4. S3 Configs
-	status = status.Merge(r.ensureS3ConfigurationInOpsManager(ctx, opsManager, omAdmin, appDBConnectionString, log))
+	status = status.Merge(r.ensureS3ConfigurationInOpsManager(ctx, opsManager, omAdmin, appDBConfig, log))
 
 	// 5. Block store configs
 	status = status.Merge(r.ensureBlockStoresInOpsManager(ctx, opsManager, omAdmin, log))
 
 	// 6. FileSystem store configs
-	status = status.Merge(r.ensureFileSystemStoreConfigurationInOpsManager(opsManager, omAdmin))
+	status = status.Merge(r.ensureFileSystemStoreConfigurationInOpsManager(ctx, opsManager, omAdmin))
 	if len(opsManager.Spec.Backup.S3Configs) == 0 && len(opsManager.Spec.Backup.BlockStoreConfigs) == 0 && len(opsManager.Spec.Backup.FileSystemStoreConfigs) == 0 {
 		return status.Merge(workflow.Invalid("Either S3 or Blockstore or FileSystem Snapshot configuration is required for backup").WithTargetPhase(mdbstatus.PhasePending))
 	}
@@ -1559,7 +1556,7 @@ func (r *OpsManagerReconciler) ensureOplogStoresInOpsManager(ctx context.Context
 		return workflow.OK()
 	}
 
-	opsManagerOplogConfigs, err := omAdmin.ReadOplogStoreConfigs()
+	opsManagerOplogConfigs, err := omAdmin.ReadOplogStoreConfigs(ctx)
 	if err != nil {
 		return workflow.Failed(xerrors.New(err.Error()))
 	}
@@ -1572,8 +1569,8 @@ func (r *OpsManagerReconciler) ensureOplogStoresInOpsManager(ctx context.Context
 		if !status.IsOK() {
 			return status
 		}
-		log.Debugw("Creating Oplog Store in Ops Manager", "config", omConfig)
-		if err = omAdmin.CreateOplogStoreConfig(omConfig); err != nil {
+		log.Debugw("Creating Oplog Store in Ops Manager", "id", omConfig.Id, "ssl", omConfig.UseSSL)
+		if err = omAdmin.CreateOplogStoreConfig(ctx, omConfig); err != nil {
 			return workflow.Failed(xerrors.New(err.Error()))
 		}
 	}
@@ -1592,8 +1589,8 @@ func (r *OpsManagerReconciler) ensureOplogStoresInOpsManager(ctx context.Context
 		// Now we need to merge the Operator version into the OM one overriding only the fields that the Operator
 		// "owns"
 		configToUpdate := operatorView.MergeIntoOpsManagerConfig(omConfig)
-		log.Debugw("Updating Oplog Store in Ops Manager", "config", configToUpdate)
-		if err = omAdmin.UpdateOplogStoreConfig(configToUpdate); err != nil {
+		log.Debugw("Updating Oplog Store in Ops Manager", "id", configToUpdate.Id, "ssl", configToUpdate.UseSSL)
+		if err = omAdmin.UpdateOplogStoreConfig(ctx, configToUpdate); err != nil {
 			return workflow.Failed(xerrors.New(err.Error()))
 		}
 	}
@@ -1602,7 +1599,7 @@ func (r *OpsManagerReconciler) ensureOplogStoresInOpsManager(ctx context.Context
 	configsToRemove := identifiable.SetDifferenceGeneric(opsManagerOplogConfigs, opsManager.Spec.Backup.OplogStoreConfigs)
 	for _, v := range configsToRemove {
 		log.Debugf("Removing Oplog Store %s from Ops Manager", v.Identifier())
-		if err = omAdmin.DeleteOplogStoreConfig(v.Identifier().(string)); err != nil {
+		if err = omAdmin.DeleteOplogStoreConfig(ctx, v.Identifier().(string)); err != nil {
 			return workflow.Failed(xerrors.New(err.Error()))
 		}
 	}
@@ -1614,12 +1611,12 @@ func (r *OpsManagerReconciler) ensureOplogStoresInOpsManager(ctx context.Context
 	return workflow.OK()
 }
 
-func (r *OpsManagerReconciler) ensureS3OplogStoresInOpsManager(ctx context.Context, opsManager *omv1.MongoDBOpsManager, s3OplogAdmin api.S3OplogStoreAdmin, appDBConnectionString string, log *zap.SugaredLogger) workflow.Status {
+func (r *OpsManagerReconciler) ensureS3OplogStoresInOpsManager(ctx context.Context, opsManager *omv1.MongoDBOpsManager, s3OplogAdmin api.S3OplogStoreAdmin, appDBConfig *AppDBConfig, log *zap.SugaredLogger) workflow.Status {
 	if !opsManager.Spec.Backup.Enabled {
 		return workflow.OK()
 	}
 
-	opsManagerS3OpLogConfigs, err := s3OplogAdmin.ReadS3OplogStoreConfigs()
+	opsManagerS3OpLogConfigs, err := s3OplogAdmin.ReadS3OplogStoreConfigs(ctx)
 	if err != nil {
 		return workflow.Failed(xerrors.New(err.Error()))
 	}
@@ -1628,12 +1625,12 @@ func (r *OpsManagerReconciler) ensureS3OplogStoresInOpsManager(ctx context.Conte
 	s3OperatorOplogConfigs := opsManager.Spec.Backup.S3OplogStoreConfigs
 	configsToCreate := identifiable.SetDifferenceGeneric(s3OperatorOplogConfigs, opsManagerS3OpLogConfigs)
 	for _, v := range configsToCreate {
-		omConfig, status := r.buildOMS3Config(ctx, opsManager, v.(omv1.S3Config), true, appDBConnectionString)
+		omConfig, status := r.buildOMS3Config(ctx, opsManager, v.(omv1.S3Config), true, appDBConfig)
 		if !status.IsOK() {
 			return status
 		}
-		log.Infow("Creating S3 Oplog Store in Ops Manager", "config", omConfig)
-		if err = s3OplogAdmin.CreateS3OplogStoreConfig(omConfig); err != nil {
+		log.Infow("Creating S3 Oplog Store in Ops Manager", "id", omConfig.Id)
+		if err = s3OplogAdmin.CreateS3OplogStoreConfig(ctx, omConfig); err != nil {
 			return workflow.Failed(xerrors.New(err.Error()))
 		}
 	}
@@ -1644,16 +1641,19 @@ func (r *OpsManagerReconciler) ensureS3OplogStoresInOpsManager(ctx context.Conte
 	for _, v := range configsToUpdate {
 		omConfig := v[0].(backup.S3Config)
 		operatorConfig := v[1].(omv1.S3Config)
-		operatorView, status := r.buildOMS3Config(ctx, opsManager, operatorConfig, true, appDBConnectionString)
+		operatorView, status := r.buildOMS3Config(ctx, opsManager, operatorConfig, true, appDBConfig)
 		if !status.IsOK() {
 			return status
+		}
+		if err := validatePortableBackupUpdate(omConfig, operatorView); err != nil {
+			return workflow.Failed(err)
 		}
 
 		// Now we need to merge the Operator version into the OM one overriding only the fields that the Operator
 		// "owns"
 		configToUpdate := operatorView.MergeIntoOpsManagerConfig(omConfig)
-		log.Infow("Updating S3 Oplog Store in Ops Manager", "config", configToUpdate)
-		if err = s3OplogAdmin.UpdateS3OplogConfig(configToUpdate); err != nil {
+		log.Infow("Updating S3 Oplog Store in Ops Manager", "id", configToUpdate.Id)
+		if err = s3OplogAdmin.UpdateS3OplogConfig(ctx, configToUpdate); err != nil {
 			return workflow.Failed(xerrors.New(err.Error()))
 		}
 	}
@@ -1662,7 +1662,7 @@ func (r *OpsManagerReconciler) ensureS3OplogStoresInOpsManager(ctx context.Conte
 	configsToRemove := identifiable.SetDifferenceGeneric(opsManagerS3OpLogConfigs, opsManager.Spec.Backup.S3OplogStoreConfigs)
 	for _, v := range configsToRemove {
 		log.Infof("Removing Oplog Store %s from Ops Manager", v.Identifier())
-		if err = s3OplogAdmin.DeleteS3OplogStoreConfig(v.Identifier().(string)); err != nil {
+		if err = s3OplogAdmin.DeleteS3OplogStoreConfig(ctx, v.Identifier().(string)); err != nil {
 			return workflow.Failed(xerrors.New(err.Error()))
 		}
 	}
@@ -1683,7 +1683,7 @@ func (r *OpsManagerReconciler) ensureBlockStoresInOpsManager(ctx context.Context
 		return workflow.OK()
 	}
 
-	opsManagerBlockStoreConfigs, err := omAdmin.ReadBlockStoreConfigs()
+	opsManagerBlockStoreConfigs, err := omAdmin.ReadBlockStoreConfigs(ctx)
 	if err != nil {
 		return workflow.Failed(xerrors.New(err.Error()))
 	}
@@ -1696,8 +1696,8 @@ func (r *OpsManagerReconciler) ensureBlockStoresInOpsManager(ctx context.Context
 		if !status.IsOK() {
 			return status
 		}
-		log.Debugw("Creating Block Store in Ops Manager", "config", omConfig)
-		if err = omAdmin.CreateBlockStoreConfig(omConfig); err != nil {
+		log.Debugw("Creating Block Store in Ops Manager", "id", omConfig.Id, "ssl", omConfig.UseSSL)
+		if err = omAdmin.CreateBlockStoreConfig(ctx, omConfig); err != nil {
 			return workflow.Failed(xerrors.New(err.Error()))
 		}
 	}
@@ -1716,8 +1716,8 @@ func (r *OpsManagerReconciler) ensureBlockStoresInOpsManager(ctx context.Context
 		// Now we need to merge the Operator version into the OM one overriding only the fields that the Operator
 		// "owns"
 		configToUpdate := operatorView.MergeIntoOpsManagerConfig(omConfig)
-		log.Debugw("Updating Block Store in Ops Manager", "config", configToUpdate)
-		if err = omAdmin.UpdateBlockStoreConfig(configToUpdate); err != nil {
+		log.Debugw("Updating Block Store in Ops Manager", "id", configToUpdate.Id, "ssl", configToUpdate.UseSSL)
+		if err = omAdmin.UpdateBlockStoreConfig(ctx, configToUpdate); err != nil {
 			return workflow.Failed(xerrors.New(err.Error()))
 		}
 	}
@@ -1726,19 +1726,19 @@ func (r *OpsManagerReconciler) ensureBlockStoresInOpsManager(ctx context.Context
 	configsToRemove := identifiable.SetDifferenceGeneric(opsManagerBlockStoreConfigs, opsManager.Spec.Backup.BlockStoreConfigs)
 	for _, v := range configsToRemove {
 		log.Debugf("Removing Block Store %s from Ops Manager", v.Identifier())
-		if err = omAdmin.DeleteBlockStoreConfig(v.Identifier().(string)); err != nil {
+		if err = omAdmin.DeleteBlockStoreConfig(ctx, v.Identifier().(string)); err != nil {
 			return workflow.Failed(xerrors.New(err.Error()))
 		}
 	}
 	return workflow.OK()
 }
 
-func (r *OpsManagerReconciler) ensureS3ConfigurationInOpsManager(ctx context.Context, opsManager *omv1.MongoDBOpsManager, omAdmin api.S3StoreBlockStoreAdmin, appDBConnectionString string, log *zap.SugaredLogger) workflow.Status {
+func (r *OpsManagerReconciler) ensureS3ConfigurationInOpsManager(ctx context.Context, opsManager *omv1.MongoDBOpsManager, omAdmin api.S3StoreBlockStoreAdmin, appDBConfig *AppDBConfig, log *zap.SugaredLogger) workflow.Status {
 	if !opsManager.Spec.Backup.Enabled {
 		return workflow.OK()
 	}
 
-	opsManagerS3Configs, err := omAdmin.ReadS3Configs()
+	opsManagerS3Configs, err := omAdmin.ReadS3Configs(ctx)
 	if err != nil {
 		return workflow.Failed(xerrors.New(err.Error()))
 	}
@@ -1746,13 +1746,13 @@ func (r *OpsManagerReconciler) ensureS3ConfigurationInOpsManager(ctx context.Con
 	operatorS3Configs := opsManager.Spec.Backup.S3Configs
 	configsToCreate := identifiable.SetDifferenceGeneric(operatorS3Configs, opsManagerS3Configs)
 	for _, config := range configsToCreate {
-		omConfig, status := r.buildOMS3Config(ctx, opsManager, config.(omv1.S3Config), false, appDBConnectionString)
+		omConfig, status := r.buildOMS3Config(ctx, opsManager, config.(omv1.S3Config), false, appDBConfig)
 		if !status.IsOK() {
 			return status
 		}
 
-		log.Infow("Creating S3Config in Ops Manager", "config", omConfig)
-		if err := omAdmin.CreateS3Config(omConfig); err != nil {
+		log.Infow("Creating S3Config in Ops Manager", "id", omConfig.Id)
+		if err := omAdmin.CreateS3Config(ctx, omConfig); err != nil {
 			return workflow.Failed(xerrors.New(err.Error()))
 		}
 	}
@@ -1763,16 +1763,19 @@ func (r *OpsManagerReconciler) ensureS3ConfigurationInOpsManager(ctx context.Con
 	for _, v := range configsToUpdate {
 		omConfig := v[0].(backup.S3Config)
 		operatorConfig := v[1].(omv1.S3Config)
-		operatorView, status := r.buildOMS3Config(ctx, opsManager, operatorConfig, false, appDBConnectionString)
+		operatorView, status := r.buildOMS3Config(ctx, opsManager, operatorConfig, false, appDBConfig)
 		if !status.IsOK() {
 			return status
+		}
+		if err := validatePortableBackupUpdate(omConfig, operatorView); err != nil {
+			return workflow.Failed(err)
 		}
 
 		// Now we need to merge the Operator version into the OM one overriding only the fields that the Operator
 		// "owns"
 		configToUpdate := operatorView.MergeIntoOpsManagerConfig(omConfig)
-		log.Infow("Updating S3Config in Ops Manager", "config", configToUpdate)
-		if err = omAdmin.UpdateS3Config(configToUpdate); err != nil {
+		log.Infow("Updating S3Config in Ops Manager", "id", configToUpdate.Id)
+		if err = omAdmin.UpdateS3Config(ctx, configToUpdate); err != nil {
 			return workflow.Failed(xerrors.New(err.Error()))
 		}
 	}
@@ -1780,7 +1783,7 @@ func (r *OpsManagerReconciler) ensureS3ConfigurationInOpsManager(ctx context.Con
 	configsToRemove := identifiable.SetDifferenceGeneric(opsManagerS3Configs, operatorS3Configs)
 	for _, config := range configsToRemove {
 		log.Infof("Removing S3Config %s from Ops Manager", config.Identifier())
-		if err := omAdmin.DeleteS3Config(config.Identifier().(string)); err != nil {
+		if err := omAdmin.DeleteS3Config(ctx, config.Identifier().(string)); err != nil {
 			return workflow.Failed(xerrors.New(err.Error()))
 		}
 	}
@@ -1791,12 +1794,7 @@ func (r *OpsManagerReconciler) ensureS3ConfigurationInOpsManager(ctx context.Con
 // readS3Credentials reads the access and secret keys from the awsCredentials secret specified
 // in the resource
 func (r *OpsManagerReconciler) readS3Credentials(ctx context.Context, s3SecretName, namespace string) (*backup.S3Credentials, error) {
-	var operatorSecretPath string
-	if r.VaultClient != nil {
-		operatorSecretPath = r.VaultClient.OperatorSecretPath()
-	}
-
-	s3SecretData, err := r.ReadSecret(ctx, kube.ObjectKey(namespace, s3SecretName), operatorSecretPath)
+	s3SecretData, err := r.ReadSecret(ctx, kube.ObjectKey(namespace, s3SecretName), r.VaultClient.OperatorSecretPathOrEmpty())
 	if err != nil {
 		return nil, xerrors.New(err.Error())
 	}
@@ -1819,8 +1817,8 @@ func (r *OpsManagerReconciler) readS3Credentials(ctx context.Context, s3SecretNa
 
 // ensureFileSystemStoreConfigurationInOpsManage makes sure that the FileSystem snapshot stores specified in the
 // MongoDB CR are configured correctly in OpsManager.
-func (r *OpsManagerReconciler) ensureFileSystemStoreConfigurationInOpsManager(opsManager *omv1.MongoDBOpsManager, omAdmin api.OpsManagerAdmin) workflow.Status {
-	opsManagerFSStoreConfigs, err := omAdmin.ReadFileSystemStoreConfigs()
+func (r *OpsManagerReconciler) ensureFileSystemStoreConfigurationInOpsManager(ctx context.Context, opsManager *omv1.MongoDBOpsManager, omAdmin api.OpsManagerAdmin) workflow.Status {
+	opsManagerFSStoreConfigs, err := omAdmin.ReadFileSystemStoreConfigs(ctx)
 	if err != nil {
 		return workflow.Failed(xerrors.New(err.Error()))
 	}
@@ -1851,7 +1849,7 @@ func shouldUseAppDb(config omv1.S3Config) bool {
 }
 
 // buildAppDbOMS3Config creates a backup.S3Config which is configured to use The AppDb.
-func (r *OpsManagerReconciler) buildAppDbOMS3Config(ctx context.Context, om *omv1.MongoDBOpsManager, config omv1.S3Config, isOpLog bool, appDBConnectionString string) (backup.S3Config, workflow.Status) {
+func (r *OpsManagerReconciler) buildAppDbOMS3Config(ctx context.Context, om *omv1.MongoDBOpsManager, config omv1.S3Config, isOpLog bool, connectionString string, caConfigMapName string) (backup.S3Config, workflow.Status) {
 	var s3Creds *backup.S3Credentials
 
 	if !config.IRSAEnabled {
@@ -1867,17 +1865,17 @@ func (r *OpsManagerReconciler) buildAppDbOMS3Config(ctx context.Context, om *omv
 		Name:     config.S3BucketName,
 	}
 
-	customCAOpts, err := r.readCustomCAFilePathsAndContents(ctx, om, isOpLog)
+	customCAOpts, err := r.readCustomCAFilePathsAndContents(ctx, om, caConfigMapName, isOpLog)
 	if err != nil {
 		return backup.S3Config{}, workflow.Failed(xerrors.New(err.Error()))
 	}
 
-	return backup.NewS3Config(om, config, appDBConnectionString, customCAOpts, bucket, s3Creds), workflow.OK()
+	return backup.NewS3Config(om, config, connectionString, customCAOpts, bucket, s3Creds), workflow.OK()
 }
 
 // buildMongoDbOMS3Config creates a backup.S3Config which is configured to use a referenced
 // MongoDB resource.
-func (r *OpsManagerReconciler) buildMongoDbOMS3Config(ctx context.Context, opsManager *omv1.MongoDBOpsManager, config omv1.S3Config, isOpLog bool) (backup.S3Config, workflow.Status) {
+func (r *OpsManagerReconciler) buildMongoDbOMS3Config(ctx context.Context, opsManager *omv1.MongoDBOpsManager, config omv1.S3Config, isOpLog bool, caConfigMapName string) (backup.S3Config, workflow.Status) {
 	mongodb, status := r.getMongoDbForS3Config(ctx, opsManager, config)
 	if !status.IsOK() {
 		return backup.S3Config{}, status
@@ -1887,7 +1885,7 @@ func (r *OpsManagerReconciler) buildMongoDbOMS3Config(ctx context.Context, opsMa
 		return backup.S3Config{}, status
 	}
 
-	userName, password, status := r.getS3MongoDbUserNameAndPassword(ctx, mongodb.GetAuthenticationModes(), opsManager.Namespace, config)
+	userName, password, connectionStringDatabase, status := r.getS3MongoDbUserNameAndPassword(ctx, mongodb.GetAuthenticationModes(), opsManager.Namespace, config)
 	if !status.IsOK() {
 		return backup.S3Config{}, status
 	}
@@ -1902,14 +1900,14 @@ func (r *OpsManagerReconciler) buildMongoDbOMS3Config(ctx context.Context, opsMa
 		}
 	}
 
-	uri := mongodb.BuildConnectionString(userName, password, connectionstring.SchemeMongoDB, map[string]string{})
+	uri := mongodb.BuildConnectionString(userName, password, connectionStringDatabase, connectionstring.SchemeMongoDB, map[string]string{})
 
 	bucket := backup.S3Bucket{
 		Endpoint: config.S3BucketEndpoint,
 		Name:     config.S3BucketName,
 	}
 
-	customCAOpts, err := r.readCustomCAFilePathsAndContents(ctx, opsManager, isOpLog)
+	customCAOpts, err := r.readCustomCAFilePathsAndContents(ctx, opsManager, caConfigMapName, isOpLog)
 	if err != nil {
 		return backup.S3Config{}, workflow.Failed(err)
 	}
@@ -1919,7 +1917,7 @@ func (r *OpsManagerReconciler) buildMongoDbOMS3Config(ctx context.Context, opsMa
 
 // readCustomCAFilePathsAndContents returns the filepath and contents of the custom CA which is used to configure
 // the S3Store.
-func (r *OpsManagerReconciler) readCustomCAFilePathsAndContents(ctx context.Context, opsManager *omv1.MongoDBOpsManager, isOpLog bool) ([]backup.S3CustomCertificate, error) {
+func (r *OpsManagerReconciler) readCustomCAFilePathsAndContents(ctx context.Context, opsManager *omv1.MongoDBOpsManager, caConfigMapName string, isOpLog bool) ([]backup.S3CustomCertificate, error) {
 	var customCertificates []backup.S3CustomCertificate
 	var err error
 
@@ -1933,8 +1931,8 @@ func (r *OpsManagerReconciler) readCustomCAFilePathsAndContents(ctx context.Cont
 		return customCertificates, err
 	}
 
-	if opsManager.Spec.GetAppDbCA() != "" {
-		cmContents, err := configmap.ReadKey(ctx, r.client, "ca-pem", kube.ObjectKey(opsManager.Namespace, opsManager.Spec.GetAppDbCA()))
+	if caConfigMapName != "" {
+		cmContents, err := configmap.ReadKey(ctx, r.client, "ca-pem", kube.ObjectKey(opsManager.Namespace, caConfigMapName))
 		if err != nil {
 			return []backup.S3CustomCertificate{}, xerrors.New(err.Error())
 		}
@@ -1969,11 +1967,19 @@ func getCAs(ctx context.Context, s3Config []omv1.S3Config, ns string, client sec
 
 // buildOMS3Config builds the OM API S3 config from the Operator OM CR configuration. This involves some logic to
 // get the mongo URI, which points to either the external resource or to the AppDB
-func (r *OpsManagerReconciler) buildOMS3Config(ctx context.Context, opsManager *omv1.MongoDBOpsManager, config omv1.S3Config, isOpLog bool, appDBConnectionString string) (backup.S3Config, workflow.Status) {
+func (r *OpsManagerReconciler) buildOMS3Config(ctx context.Context, opsManager *omv1.MongoDBOpsManager, config omv1.S3Config, isOpLog bool, appDBConfig *AppDBConfig) (backup.S3Config, workflow.Status) {
 	if shouldUseAppDb(config) {
-		return r.buildAppDbOMS3Config(ctx, opsManager, config, isOpLog, appDBConnectionString)
+		return r.buildAppDbOMS3Config(ctx, opsManager, config, isOpLog, appDBConfig.ConnectionString, appDBConfig.CAConfigMapName)
 	}
-	return r.buildMongoDbOMS3Config(ctx, opsManager, config, isOpLog)
+	return r.buildMongoDbOMS3Config(ctx, opsManager, config, isOpLog, appDBConfig.CAConfigMapName)
+}
+
+func validatePortableBackupUpdate(current, desired backup.S3Config) error {
+	if current.PortableBackupEnabled != nil && *current.PortableBackupEnabled &&
+		desired.PortableBackupEnabled != nil && !*desired.PortableBackupEnabled {
+		return fmt.Errorf("portableBackupEnabled cannot be set to false for S3 store %q because Ops Manager does not allow portable backups to be disabled once enabled", desired.Id)
+	}
+	return nil
 }
 
 // getMongoDbForS3Config returns the referenced MongoDB resource which should be used when configuring the backup config.
@@ -1983,12 +1989,12 @@ func (r *OpsManagerReconciler) getMongoDbForS3Config(ctx context.Context, opsMan
 
 	err := r.client.Get(ctx, mongodbObjectKey, mongodb)
 	if err != nil {
-		if secrets.SecretNotExist(err) {
+		if secret.SecretNotExist(err) {
 
 			// try to fetch mongodbMulti if it exists
 			err = r.client.Get(ctx, mongodbObjectKey, mongodbMulti)
 			if err != nil {
-				if secrets.SecretNotExist(err) {
+				if secret.SecretNotExist(err) {
 					// Returning pending as the user may create the mongodb resource soon
 					return nil, workflow.Pending("The MongoDB object %s doesn't exist", mongodbObjectKey)
 				}
@@ -2003,28 +2009,30 @@ func (r *OpsManagerReconciler) getMongoDbForS3Config(ctx context.Context, opsMan
 	return mongodb, workflow.OK()
 }
 
-// getS3MongoDbUserNameAndPassword returns userName and password if MongoDB resource has scram-sha enabled.
+// getS3MongoDbUserNameAndPassword returns userName, password, connectionStringDatabase,
+// and status if MongoDB resource has scram-sha enabled.
 // Note, that we don't worry if the 'mongodbUserRef' is specified but SCRAM-SHA is not enabled - we just ignore the
 // user.
-func (r *OpsManagerReconciler) getS3MongoDbUserNameAndPassword(ctx context.Context, modes []string, namespace string, config omv1.S3Config) (string, string, workflow.Status) {
+func (r *OpsManagerReconciler) getS3MongoDbUserNameAndPassword(ctx context.Context, modes []string, namespace string, config omv1.S3Config) (string, string, string, workflow.Status) {
 	if !stringutil.Contains(modes, util.SCRAM) {
-		return "", "", workflow.OK()
+		return "", "", "", workflow.OK()
 	}
 	mongodbUser := &user.MongoDBUser{}
 	mongodbUserObjectKey := config.MongodbUserObjectKey(namespace)
 	err := r.client.Get(ctx, mongodbUserObjectKey, mongodbUser)
-	if secrets.SecretNotExist(err) {
-		return "", "", workflow.Pending("The MongoDBUser object %s doesn't exist", mongodbUserObjectKey)
+	if secret.SecretNotExist(err) {
+		return "", "", "", workflow.Pending("The MongoDBUser object %s doesn't exist", mongodbUserObjectKey)
 	}
 	if err != nil {
-		return "", "", workflow.Failed(xerrors.Errorf("Failed to fetch the user %s: %w", mongodbUserObjectKey, err))
+		return "", "", "", workflow.Failed(xerrors.Errorf("Failed to fetch the user %s: %w", mongodbUserObjectKey, err))
 	}
 	userName := mongodbUser.Spec.Username
+	connectionStringDatabase := mongodbUser.Spec.ConnectionStringDatabase
 	password, err := mongodbUser.GetPassword(ctx, r.SecretClient)
 	if err != nil {
-		return "", "", workflow.Failed(xerrors.Errorf("Failed to read password for the user %s: %w", mongodbUserObjectKey, err))
+		return "", "", "", workflow.Failed(xerrors.Errorf("Failed to read password for the user %s: %w", mongodbUserObjectKey, err))
 	}
-	return userName, password, workflow.OK()
+	return userName, password, connectionStringDatabase, workflow.OK()
 }
 
 // buildOMDatastoreConfig builds the OM API datastore config based on the Kubernetes OM resource one.
@@ -2035,7 +2043,7 @@ func (r *OpsManagerReconciler) buildOMDatastoreConfig(ctx context.Context, opsMa
 
 	err := r.client.Get(ctx, mongodbObjectKey, mongodb)
 	if err != nil {
-		if secrets.SecretNotExist(err) {
+		if secret.SecretNotExist(err) {
 			// Returning pending as the user may create the mongodb resource soon
 			return backup.DataStoreConfig{}, workflow.Pending("The MongoDB object %s doesn't exist", mongodbObjectKey)
 		}
@@ -2050,18 +2058,19 @@ func (r *OpsManagerReconciler) buildOMDatastoreConfig(ctx context.Context, opsMa
 	// If MongoDB resource has scram-sha enabled then we need to read the username and the password.
 	// Note, that we don't worry if the 'mongodbUserRef' is specified but SCRAM-SHA is not enabled - we just ignore the
 	// user
-	var userName, password string
+	var userName, password, connectionStringDatabase string
 	if stringutil.Contains(mongodb.Spec.Security.Authentication.GetModes(), util.SCRAM) {
 		mongodbUser := &user.MongoDBUser{}
 		mongodbUserObjectKey := operatorConfig.MongodbUserObjectKey(opsManager.Namespace)
 		err := r.client.Get(ctx, mongodbUserObjectKey, mongodbUser)
-		if secrets.SecretNotExist(err) {
+		if secret.SecretNotExist(err) {
 			return backup.DataStoreConfig{}, workflow.Pending("The MongoDBUser object %s doesn't exist", operatorConfig.MongodbResourceObjectKey(opsManager.Namespace))
 		}
 		if err != nil {
 			return backup.DataStoreConfig{}, workflow.Failed(xerrors.Errorf("Failed to fetch the user %s: %w", operatorConfig.MongodbResourceObjectKey(opsManager.Namespace), err))
 		}
 		userName = mongodbUser.Spec.Username
+		connectionStringDatabase = mongodbUser.Spec.ConnectionStringDatabase
 		password, err = mongodbUser.GetPassword(ctx, r.SecretClient)
 		if err != nil {
 			return backup.DataStoreConfig{}, workflow.Failed(xerrors.Errorf("Failed to read password for the user %s: %w", mongodbUserObjectKey, err))
@@ -2069,7 +2078,7 @@ func (r *OpsManagerReconciler) buildOMDatastoreConfig(ctx context.Context, opsMa
 	}
 
 	tls := mongodb.Spec.Security.TLSConfig.Enabled
-	mongoUri := mongodb.BuildConnectionString(userName, password, connectionstring.SchemeMongoDB, map[string]string{})
+	mongoUri := mongodb.BuildConnectionString(userName, password, connectionStringDatabase, connectionstring.SchemeMongoDB, map[string]string{})
 	return backup.NewDataStoreConfig(operatorConfig.Name, mongoUri, tls, operatorConfig.AssignmentLabels), workflow.OK()
 }
 
@@ -2114,41 +2123,50 @@ func newUserFromSecret(data map[string]string) (api.User, error) {
 
 // OnDelete cleans up Ops Manager related resources on CR removal.
 // it's used in MongoDBOpsManagerEventHandler
-func (r *OpsManagerReconciler) OnDelete(ctx context.Context, obj interface{}, log *zap.SugaredLogger) {
+func (r *OpsManagerReconciler) OnDelete(ctx context.Context, obj any, log *zap.SugaredLogger) {
 	opsManager := obj.(*omv1.MongoDBOpsManager)
+	if opsManager.IsReconciliationDisabled() {
+		log.Infof("OpsManager %s/%s OnDelete skipped due to %s annotation",
+			opsManager.Namespace, opsManager.Name, util.DisableReconciliationAnnotation)
+		return
+	}
 	helper, err := NewOpsManagerReconcilerHelper(ctx, r, opsManager, r.memberClustersMap, log)
 	if err != nil {
 		log.Errorf("Error initializing OM reconciler helper: %s", err)
 		return
 	}
 
-	appDbReconciler, err := r.createNewAppDBReconciler(ctx, opsManager, log)
-	if err != nil {
-		log.Errorf("Error initializing AppDB reconciler: %s", err)
-		return
-	}
-
-	// delete the OpsManager resources from each of the member cluster. We need to delete the
-	// resource explicitly in case of multi-cluster because we can't set owner reference cross cluster
-	for _, memberCluster := range helper.getHealthyMemberClusters() {
-		if err := r.deleteClusterResources(ctx, memberCluster.Client, memberCluster.Name, opsManager, log); err != nil {
-			log.Warnf("Failed to delete dependant OpsManager resources in cluster %s: %s", memberCluster.Name, err)
+	// Delete resources explicitly only in multi-cluster mode where we can't set owner references cross cluster.
+	// In single-cluster deployments, OwnerReferences handle cleanup automatically via Kubernetes garbage collection.
+	if opsManager.Spec.IsMultiCluster() {
+		for _, memberCluster := range helper.getHealthyMemberClusters() {
+			if err := r.deleteClusterResources(ctx, memberCluster.Client, memberCluster.Name, opsManager, log); err != nil {
+				log.Warnf("Failed to delete dependant OpsManager resources in cluster %s: %s", memberCluster.Name, err)
+			}
 		}
 	}
 
-	// delete the AppDB resources from each of the member cluster. We need to delete the
-	// resource explicitly in case of multi-cluster because we can't set owner reference cross cluster
-	for _, memberCluster := range appDbReconciler.GetHealthyMemberClusters() {
-		if err := r.deleteClusterResources(ctx, memberCluster.Client, memberCluster.Name, opsManager, log); err != nil {
-			log.Warnf("Failed to delete dependant AppDB resources in cluster %s: %s", memberCluster.Name, err.Error())
+	if opsManager.IsInternalAppDB() && opsManager.Spec.AppDB.IsMultiCluster() {
+		appDbHelper, err := NewReadOnlyAppDBReconcilerHelper(ctx, opsManager, r.ReconcileCommonController, r.memberClustersMap, log)
+		if err != nil {
+			log.Errorf("Error initializing AppDB reconciler helper: %s", err)
+			return
+		}
+
+		for _, memberCluster := range appDbHelper.GetHealthyMemberClusters() {
+			if err := r.deleteClusterResources(ctx, memberCluster.Client, memberCluster.Name, opsManager, log); err != nil {
+				log.Warnf("Failed to delete dependant AppDB resources in cluster %s: %s", memberCluster.Name, err.Error())
+			}
 		}
 	}
+
+	r.resourceWatcher.RemoveDependentWatchedResources(opsManager.ObjectKey())
 
 	log.Info("Cleaned up Ops Manager related resources.")
 }
 
-func (r *OpsManagerReconciler) createNewAppDBReconciler(ctx context.Context, opsManager *omv1.MongoDBOpsManager, log *zap.SugaredLogger) (*ReconcileAppDbReplicaSet, error) {
-	return NewAppDBReplicaSetReconciler(ctx, r.imageUrls, r.initAppdbVersion, opsManager.Spec.AppDB, r.ReconcileCommonController, r.omConnectionFactory, opsManager.Annotations, r.memberClustersMap, log)
+func (r *OpsManagerReconciler) createNewAppDBReconciler(ctx context.Context, opsManager *omv1.MongoDBOpsManager, log *zap.SugaredLogger) (AppDBReconciler, error) {
+	return NewAppDBReplicaSetReconciler(ctx, r.imageUrls, r.initDatabaseVersion, opsManager, r.ReconcileCommonController, r.omConnectionFactory, r.memberClustersMap, r.defaultArchitecture, r.defaultImageType, log)
 }
 
 // getAnnotationsForOpsManagerResource returns all the annotations that should be applied to the resource

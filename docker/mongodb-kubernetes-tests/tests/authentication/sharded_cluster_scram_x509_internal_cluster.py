@@ -1,3 +1,4 @@
+from kubetester import try_load
 from kubetester.automation_config_tester import AutomationConfigTester
 from kubetester.certs import (
     ISSUER_CA_NAME,
@@ -41,17 +42,19 @@ def sharded_cluster(namespace: str, server_certs, agent_certs: str, issuer_ca_co
         namespace=namespace,
     )
     resource["spec"]["security"]["tls"]["ca"] = issuer_ca_configmap
-    yield resource.create()
+    try_load(resource)
+    return resource
 
 
 @mark.e2e_sharded_cluster_scram_x509_internal_cluster
 class TestReplicaSetScramX509Internal(KubernetesTester):
     def test_create_resource(self, sharded_cluster: MongoDB):
+        sharded_cluster.update()
         sharded_cluster.assert_reaches_phase(Phase.Running, timeout=1200)
 
     def test_ops_manager_state_was_updated_correctly(self):
         ac_tester = AutomationConfigTester(self.get_automation_config())
-        ac_tester.assert_authentication_enabled()
+        ac_tester.assert_authentication_enabled(expected_num_deployment_auth_mechanisms=2)
         ac_tester.assert_authentication_mechanism_enabled("SCRAM-SHA-256")
         ac_tester.assert_internal_cluster_authentication_enabled()
 

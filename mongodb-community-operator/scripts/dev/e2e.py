@@ -45,7 +45,11 @@ def _prepare_test_environment(namespace) -> None:
 
     print("Creating Namespace")
     k8s_conditions.ignore_if_already_exists(
-        lambda: corev1.create_namespace(client.V1Namespace(metadata=dict(name=namespace)))
+        lambda: corev1.create_namespace(
+            client.V1Namespace(
+                metadata=dict(name=namespace, labels={"pod-security.kubernetes.io/enforce": "restricted"})
+            )
+        )
     )
 
     print("Creating Cluster Role Binding and Service Account for test pod")
@@ -75,6 +79,12 @@ def create_test_pod(args: argparse.Namespace, namespace: str) -> None:
             "labels": {"e2e-test": "true"},
         },
         "spec": {
+            "securityContext": {
+                "runAsNonRoot": True,
+                "runAsUser": 2000,
+                "fsGroup": 2000,
+                "seccompProfile": {"type": "RuntimeDefault"},
+            },
             "restartPolicy": "Never",
             "serviceAccountName": "e2e-test",
             "volumes": [{"name": "results", "emptyDir": {}}],
@@ -84,6 +94,22 @@ def create_test_pod(args: argparse.Namespace, namespace: str) -> None:
                     "image": f"{os.getenv('REGISTRY')}/mongodb-community-tests:{os.getenv('OPERATOR_VERSION')}",
                     "imagePullPolicy": "Always",
                     "env": [
+                        {
+                            "name": "GOCACHE",
+                            "value": "/tmp/go-cache",
+                        },
+                        {
+                            "name": "HELM_CACHE_HOME",
+                            "value": "/tmp/helm-cache",
+                        },
+                        {
+                            "name": "HELM_CONFIG_HOME",
+                            "value": "/tmp/helm-config",
+                        },
+                        {
+                            "name": "HELM_DATA_HOME",
+                            "value": "/tmp/helm-data",
+                        },
                         {
                             "name": "CLUSTER_WIDE",
                             "value": f"{args.cluster_wide}",
@@ -117,22 +143,43 @@ def create_test_pod(args: argparse.Namespace, namespace: str) -> None:
                             "value": f"{os.getenv('MDB_COMMUNITY_IMAGE')}",
                         },
                         {
+                            "name": "MDB_COMMUNITY_CHANGE_VERSION_INITIAL_VERSION",
+                            "value": f"{os.getenv('MDB_COMMUNITY_CHANGE_VERSION_INITIAL_VERSION')}",
+                        },
+                        {
+                            "name": "MDB_COMMUNITY_CHANGE_VERSION_UPGRADED_VERSION",
+                            "value": f"{os.getenv('MDB_COMMUNITY_CHANGE_VERSION_UPGRADED_VERSION')}",
+                        },
+                        {
+                            "name": "MDB_COMMUNITY_CHANGE_VERSION_UPGRADED_PATCH_VERSION",
+                            "value": f"{os.getenv('MDB_COMMUNITY_CHANGE_VERSION_UPGRADED_PATCH_VERSION')}",
+                        },
+                        {
                             "name": "PERFORM_CLEANUP",
                             "value": f"{args.perform_cleanup}",
                         },
                     ],
                     "command": [
-                        "sh",
+                        "bash",
                         "-c",
-                        f"go test -v -timeout=45m -failfast ./mongodb-community-operator/test/e2e/{args.test} | tee -a /tmp/results/result.suite",
+                        # Use pipefail to return go test's exit code instead of tee's
+                        f"set -o pipefail; go test -tags=community_e2e -v -timeout=45m ./mongodb-community-operator/test/e2e/{args.test} 2>&1 | tee -a /tmp/results/result.suite",
                     ],
                     "volumeMounts": [{"name": "results", "mountPath": "/tmp/results"}],
+                    "securityContext": {
+                        "allowPrivilegeEscalation": False,
+                        "capabilities": {"drop": ["ALL"]},
+                    },
                 },
                 {
                     "name": "keepalive",
                     "image": "busybox",
                     "command": ["sh", "-c", "sleep inf"],
                     "volumeMounts": [{"name": "results", "mountPath": "/tmp/results"}],
+                    "securityContext": {
+                        "allowPrivilegeEscalation": False,
+                        "capabilities": {"drop": ["ALL"]},
+                    },
                 },
             ],
         },
@@ -250,10 +297,11 @@ def main() -> int:
     prepare_and_run_test(args, namespace)
 
     corev1 = client.CoreV1Api()
+    # Wait for the e2e-test container to terminate (any exit code)
     if not k8s_conditions.wait(
         lambda: corev1.read_namespaced_pod(TEST_POD_NAME, namespace),
         lambda pod: any(
-            container.state.terminated and container.state.terminated.exit_code == 0
+            container.state.terminated is not None
             for container in pod.status.container_statuses
             if container.name == "e2e-test"
         ),
@@ -261,9 +309,20 @@ def main() -> int:
         timeout=60,
         exceptions_to_ignore=ApiException,
     ):
+        print("Timed out waiting for e2e-test container to terminate")
         return 1
+
+    # Get the actual exit code from the container
+    pod = corev1.read_namespaced_pod(TEST_POD_NAME, namespace)
+    exit_code = 1  # Default to failure if we can't find the container
+    for container in pod.status.container_statuses:
+        if container.name == "e2e-test" and container.state.terminated:
+            exit_code = container.state.terminated.exit_code
+            print(f"e2e-test container exited with code: {exit_code}")
+            break
+
     _delete_test_environment(namespace)
-    return 0
+    return exit_code
 
 
 if __name__ == "__main__":

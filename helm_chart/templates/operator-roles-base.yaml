@@ -45,6 +45,7 @@ rules:
       - apps
     resources:
       - statefulsets
+      - deployments
     verbs:
       - create
       - get
@@ -52,6 +53,16 @@ rules:
       - watch
       - delete
       - update
+  - apiGroups:
+      - batch
+    resources:
+      - jobs
+    verbs:
+      - create
+      - get
+      - list
+      - watch
+      - delete
   - apiGroups:
       - ''
     resources:
@@ -91,6 +102,14 @@ rules:
       - opsmanagers/status
       - mongodbmulticluster/status
       - mongodbsearch/status
+  - apiGroups:
+      - ai.mongodb.com
+    verbs:
+      - '*'
+    resources:
+      - voyageais
+      - voyageais/finalizers
+      - voyageais/status
 {{- if eq $roleScope "ClusterRole" }}
   - apiGroups:
       - ''

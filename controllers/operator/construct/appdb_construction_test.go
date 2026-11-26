@@ -1,19 +1,25 @@
 package construct
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 
-	v1 "k8s.io/api/apps/v1"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 
-	mdbv1 "github.com/mongodb/mongodb-kubernetes/api/v1/mdb"
-	omv1 "github.com/mongodb/mongodb-kubernetes/api/v1/om"
+	v1 "github.com/mongodb/mongodb-kubernetes/api/mongodb/v1"
+	mdbv1 "github.com/mongodb/mongodb-kubernetes/api/mongodb/v1/mdb"
+	omv1 "github.com/mongodb/mongodb-kubernetes/api/mongodb/v1/om"
 	"github.com/mongodb/mongodb-kubernetes/controllers/operator/construct/scalers"
-	"github.com/mongodb/mongodb-kubernetes/mongodb-community-operator/api/v1/common"
+	"github.com/mongodb/mongodb-kubernetes/pkg/handler"
+	"github.com/mongodb/mongodb-kubernetes/pkg/kube/container"
 	"github.com/mongodb/mongodb-kubernetes/pkg/multicluster"
+	"github.com/mongodb/mongodb-kubernetes/pkg/util"
+	"github.com/mongodb/mongodb-kubernetes/pkg/util/architectures"
 	"github.com/mongodb/mongodb-kubernetes/pkg/util/env"
 )
 
@@ -30,11 +36,248 @@ func TestAppDBAgentFlags(t *testing.T) {
 	om := omv1.NewOpsManagerBuilderDefault().Build()
 	om.Spec.AppDB.AutomationAgent.StartupParameters = agentStartupParameters
 	sts, err := AppDbStatefulSet(*om, &env.PodEnvVars{ProjectID: "abcd"},
-		AppDBStatefulSetOptions{}, scalers.GetAppDBScaler(om, multicluster.LegacyCentralClusterName, 0, nil), v1.OnDeleteStatefulSetStrategyType, nil)
+		AppDBStatefulSetOptions{}, scalers.GetAppDBScaler(om, multicluster.LegacyCentralClusterName, 0, nil), appsv1.OnDeleteStatefulSetStrategyType, architectures.NonStatic, nil)
 	assert.NoError(t, err)
 
 	command := sts.Spec.Template.Spec.Containers[0].Command
 	assert.Contains(t, command[len(command)-1], "-Key1=Value1", "-Key2=Value2")
+}
+
+func TestAppDBMultiClusterPerClusterStatefulSetOverride(t *testing.T) {
+	hostAliasesA := []corev1.HostAlias{{IP: "127.0.0.1", Hostnames: []string{"appdb-a.example.com"}}}
+	hostAliasesB := []corev1.HostAlias{{IP: "127.0.0.1", Hostnames: []string{"appdb-b.example.com"}}}
+
+	clusterSpecList := mdbv1.ClusterSpecList{
+		{
+			ClusterName: "cluster-a",
+			Members:     2,
+			StatefulSetConfiguration: &v1.StatefulSetConfiguration{
+				SpecWrapper: v1.StatefulSetSpecWrapper{
+					Spec: appsv1.StatefulSetSpec{
+						Template: corev1.PodTemplateSpec{
+							Spec: corev1.PodSpec{HostAliases: hostAliasesA},
+						},
+					},
+				},
+			},
+		},
+		{
+			ClusterName: "cluster-b",
+			Members:     1,
+			StatefulSetConfiguration: &v1.StatefulSetConfiguration{
+				SpecWrapper: v1.StatefulSetSpecWrapper{
+					Spec: appsv1.StatefulSetSpec{
+						Template: corev1.PodTemplateSpec{
+							Spec: corev1.PodSpec{HostAliases: hostAliasesB},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	om := omv1.NewOpsManagerBuilderDefault().
+		SetAppDBTopology(omv1.ClusterTopologyMultiCluster).
+		SetAppDBClusterSpecList(clusterSpecList).
+		Build()
+
+	stsA, err := AppDbStatefulSet(*om, &env.PodEnvVars{ProjectID: "abcd"},
+		AppDBStatefulSetOptions{}, scalers.GetAppDBScaler(om, "cluster-a", 0, nil), appsv1.OnDeleteStatefulSetStrategyType, architectures.NonStatic, nil)
+	assert.NoError(t, err)
+	assert.Equal(t, hostAliasesA, stsA.Spec.Template.Spec.HostAliases)
+
+	stsB, err := AppDbStatefulSet(*om, &env.PodEnvVars{ProjectID: "abcd"},
+		AppDBStatefulSetOptions{}, scalers.GetAppDBScaler(om, "cluster-b", 1, nil), appsv1.OnDeleteStatefulSetStrategyType, architectures.NonStatic, nil)
+	assert.NoError(t, err)
+	assert.Equal(t, hostAliasesB, stsB.Spec.Template.Spec.HostAliases)
+
+	// The per-cluster override only sets hostAliases, so fields set by the base
+	// construction (Replicas, ServiceName) must not be overwritten by the merge.
+	assert.NotNil(t, stsA.Spec.Replicas)
+	assert.Equal(t, int32(2), *stsA.Spec.Replicas)
+	assert.NotEmpty(t, stsA.Spec.ServiceName)
+	assert.NotNil(t, stsB.Spec.Replicas)
+	assert.Equal(t, int32(1), *stsB.Spec.Replicas)
+	assert.NotEmpty(t, stsB.Spec.ServiceName)
+}
+
+func TestAppDbStatefulSet_SingleAgentContainer(t *testing.T) {
+	t.Setenv(util.OpsManagerMonitorAppDB, "true")
+	om := omv1.NewOpsManagerBuilderDefault().Build()
+	scaler := scalers.GetAppDBScaler(om, multicluster.LegacyCentralClusterName, 0, nil)
+	podVars := &env.PodEnvVars{ProjectID: "proj-123", AgentAPIKey: "key"}
+
+	sts, err := AppDbStatefulSet(*om, podVars, AppDBStatefulSetOptions{}, scaler, appsv1.OnDeleteStatefulSetStrategyType, architectures.NonStatic, zap.S())
+	require.NoError(t, err)
+
+	containerNames := make([]string, 0)
+	for _, c := range sts.Spec.Template.Spec.Containers {
+		containerNames = append(containerNames, c.Name)
+	}
+	assert.Contains(t, containerNames, util.AgentContainerName)
+	assert.NotContains(t, containerNames, monitoringAgentContainerName)
+}
+
+func TestAppDbStatefulSet_SingleAgentContainer_MonitoringDisabled(t *testing.T) {
+	om := omv1.NewOpsManagerBuilderDefault().Build()
+	scaler := scalers.GetAppDBScaler(om, multicluster.LegacyCentralClusterName, 0, nil)
+
+	sts, err := AppDbStatefulSet(*om, nil, AppDBStatefulSetOptions{}, scaler, appsv1.OnDeleteStatefulSetStrategyType, architectures.NonStatic, zap.S())
+	require.NoError(t, err)
+
+	for _, c := range sts.Spec.Template.Spec.Containers {
+		assert.NotEqual(t, monitoringAgentContainerName, c.Name)
+	}
+}
+
+func TestAppDbStatefulSet_MonitoringCredentialsAsCLIFlags(t *testing.T) {
+	t.Setenv(util.OpsManagerMonitorAppDB, "true")
+	om := omv1.NewOpsManagerBuilderDefault().Build()
+	scaler := scalers.GetAppDBScaler(om, multicluster.LegacyCentralClusterName, 0, nil)
+	podVars := &env.PodEnvVars{ProjectID: "proj-123", AgentAPIKey: "key"}
+
+	sts, err := AppDbStatefulSet(*om, podVars, AppDBStatefulSetOptions{}, scaler, appsv1.OnDeleteStatefulSetStrategyType, architectures.NonStatic, zap.S())
+	require.NoError(t, err)
+
+	agent := findContainerByName(t, sts.Spec.Template.Spec.Containers, util.AgentContainerName)
+	command := agent.Command[len(agent.Command)-1]
+	assert.Contains(t, command, "-mmsGroupId=proj-123")
+	assert.Contains(t, command, "-mmsApiKey=${AGENT_API_KEY}")
+	assert.Contains(t, command, `AGENT_API_KEY="$(cat /mongodb-automation/agent-api-key/agentApiKey)"`)
+
+	assert.NotNil(t, findVolumeByName(sts.Spec.Template.Spec.Volumes, AgentAPIKeyVolumeName),
+		"agent-api-key volume must be present when monitoring is enabled")
+	assert.True(t, containerMountsVolume(agent.VolumeMounts, AgentAPIKeyVolumeName),
+		"agent container must mount the agent-api-key volume when monitoring is enabled")
+}
+
+func TestAppDbStatefulSet_StripsUserOwnerLabels(t *testing.T) {
+	om := omv1.NewOpsManagerBuilderDefault().Build()
+	om.Labels = map[string]string{
+		"app":                                    "demo",
+		util.MongoDBResourceOwnerLabel:           "spoofed-mdb",
+		util.MongoDBOpsManagerResourceOwnerLabel: "spoofed-om",
+	}
+	scaler := scalers.GetAppDBScaler(om, multicluster.LegacyCentralClusterName, 0, nil)
+
+	sts, err := AppDbStatefulSet(*om, nil, AppDBStatefulSetOptions{}, scaler, appsv1.OnDeleteStatefulSetStrategyType, architectures.NonStatic, zap.S())
+	require.NoError(t, err)
+
+	assert.Equal(t, "demo", sts.Labels["app"], "non-reserved user label must survive")
+	assert.NotContains(t, sts.Labels, util.MongoDBResourceOwnerLabel, "user-supplied participant key must be stripped")
+	assert.Equal(t, om.GetOwnerLabels()[util.MongoDBOpsManagerResourceOwnerLabel], sts.Labels[util.MongoDBOpsManagerResourceOwnerLabel],
+		"user-supplied OpsManager owner label value must be replaced by GetOwnerLabels")
+
+	ownerLabels := om.GetOwnerLabels()
+	require.NotEmpty(t, ownerLabels)
+	for k, v := range ownerLabels {
+		assert.Equal(t, v, sts.Labels[k], "owner label %s from GetOwnerLabels must be present", k)
+	}
+}
+
+func TestAppDbStatefulSet_NoMonitoringCredentialsWhenDisabled(t *testing.T) {
+	om := omv1.NewOpsManagerBuilderDefault().Build()
+	scaler := scalers.GetAppDBScaler(om, multicluster.LegacyCentralClusterName, 0, nil)
+
+	// nil podVars => ShouldEnableMonitoring returns false
+	sts, err := AppDbStatefulSet(*om, nil, AppDBStatefulSetOptions{}, scaler, appsv1.OnDeleteStatefulSetStrategyType, architectures.NonStatic, zap.S())
+	require.NoError(t, err)
+
+	agent := findContainerByName(t, sts.Spec.Template.Spec.Containers, util.AgentContainerName)
+	command := agent.Command[len(agent.Command)-1]
+	assert.NotContains(t, command, "-mmsGroupId=")
+	assert.NotContains(t, command, "-mmsApiKey=")
+	assert.NotContains(t, command, "AGENT_API_KEY=")
+
+	assert.Nil(t, findVolumeByName(sts.Spec.Template.Spec.Volumes, AgentAPIKeyVolumeName),
+		"agent-api-key volume must be absent when monitoring is disabled")
+	assert.False(t, containerMountsVolume(agent.VolumeMounts, AgentAPIKeyVolumeName),
+		"agent container must not mount the agent-api-key volume when monitoring is disabled")
+}
+
+func findContainerByName(t *testing.T, containers []corev1.Container, name string) corev1.Container {
+	t.Helper()
+	for _, c := range containers {
+		if c.Name == name {
+			return c
+		}
+	}
+	t.Fatalf("container %q not found", name)
+	return corev1.Container{}
+}
+
+func findVolumeByName(volumes []corev1.Volume, name string) *corev1.Volume {
+	for i := range volumes {
+		if volumes[i].Name == name {
+			return &volumes[i]
+		}
+	}
+	return nil
+}
+
+func containerMountsVolume(mounts []corev1.VolumeMount, name string) bool {
+	for _, m := range mounts {
+		if m.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
+func TestAppDbStatefulSet_UserTemplateMonitoringContainerStripped(t *testing.T) {
+	monitoringContainer := corev1.Container{Name: monitoringAgentContainerName}
+	podTemplate := corev1.PodTemplateSpec{}
+	podTemplate.Spec.Containers = []corev1.Container{monitoringContainer}
+	om := omv1.NewOpsManagerBuilderDefault().Build()
+	om.Spec.AppDB.PodSpec.PodTemplateWrapper = v1.PodTemplateSpecWrapper{
+		PodTemplate: &podTemplate,
+	}
+
+	scaler := scalers.GetAppDBScaler(om, multicluster.LegacyCentralClusterName, 0, nil)
+	sts, err := AppDbStatefulSet(*om, nil, AppDBStatefulSetOptions{}, scaler, appsv1.OnDeleteStatefulSetStrategyType, architectures.NonStatic, zap.S())
+	require.NoError(t, err)
+
+	for _, c := range sts.Spec.Template.Spec.Containers {
+		assert.NotEqual(t, monitoringAgentContainerName, c.Name, "monitoring container should be stripped from user template")
+	}
+}
+
+// TestAppDbStatefulSet_MultiClusterIdentity verifies that in multi-cluster mode the AppDB
+// StatefulSet carries no ownerReference (preventing cross-cluster GC orphan deletion) and
+// does carry MongoDBMultiResourceAnnotation (so watch predicates and the OM connection
+// factory can map the StatefulSet back to its parent MongoDBOpsManager CR).
+func TestAppDbStatefulSet_MultiClusterIdentity(t *testing.T) {
+	clusterSpecList := mdbv1.ClusterSpecList{
+		{ClusterName: "cluster-a", Members: 1},
+		{ClusterName: "cluster-b", Members: 1},
+	}
+
+	t.Run("multi-cluster mode: no ownerReferences, annotation set", func(t *testing.T) {
+		om := omv1.NewOpsManagerBuilderDefault().
+			SetAppDBTopology(omv1.ClusterTopologyMultiCluster).
+			SetAppDBClusterSpecList(clusterSpecList).
+			Build()
+
+		sts, err := AppDbStatefulSet(*om, &env.PodEnvVars{ProjectID: "abcd"},
+			AppDBStatefulSetOptions{}, scalers.GetAppDBScaler(om, "cluster-a", 0, nil), appsv1.OnDeleteStatefulSetStrategyType, architectures.NonStatic, nil)
+		assert.NoError(t, err)
+		assert.Empty(t, sts.OwnerReferences,
+			"StatefulSet in a remote member cluster must not carry an ownerReference pointing to the MongoDBOpsManager CR")
+		assert.Equal(t, om.Name, sts.Annotations[handler.MongoDBMultiResourceAnnotation],
+			"StatefulSet must carry MongoDBMultiResourceAnnotation so watch predicates and the OM connection factory can map it back to its parent CR")
+	})
+
+	t.Run("single-cluster mode: ownerReference set, no multi-cluster annotation", func(t *testing.T) {
+		om := omv1.NewOpsManagerBuilderDefault().Build()
+
+		sts, err := AppDbStatefulSet(*om, &env.PodEnvVars{ProjectID: "abcd"},
+			AppDBStatefulSetOptions{}, scalers.GetAppDBScaler(om, multicluster.LegacyCentralClusterName, 0, nil), appsv1.OnDeleteStatefulSetStrategyType, architectures.NonStatic, nil)
+		assert.NoError(t, err)
+		assert.Len(t, sts.OwnerReferences, 1,
+			"StatefulSet in single-cluster mode must carry an ownerReference so Kubernetes GC can clean it up")
+		assert.Empty(t, sts.Annotations[handler.MongoDBMultiResourceAnnotation],
+			"StatefulSet in single-cluster mode must not carry MongoDBMultiResourceAnnotation")
+	})
 }
 
 func TestResourceRequirements(t *testing.T) {
@@ -50,7 +293,7 @@ func TestResourceRequirements(t *testing.T) {
 		},
 	}
 
-	om.Spec.AppDB.PodSpec.PodTemplateWrapper = common.PodTemplateSpecWrapper{
+	om.Spec.AppDB.PodSpec.PodTemplateWrapper = v1.PodTemplateSpecWrapper{
 		PodTemplate: &corev1.PodTemplateSpec{
 			Spec: corev1.PodSpec{
 				Containers: []corev1.Container{
@@ -64,7 +307,7 @@ func TestResourceRequirements(t *testing.T) {
 	}
 
 	sts, err := AppDbStatefulSet(*om, &env.PodEnvVars{ProjectID: "abcd"},
-		AppDBStatefulSetOptions{}, scalers.GetAppDBScaler(om, "central", 0, nil), v1.OnDeleteStatefulSetStrategyType, nil)
+		AppDBStatefulSetOptions{}, scalers.GetAppDBScaler(om, "central", 0, nil), appsv1.OnDeleteStatefulSetStrategyType, architectures.NonStatic, nil)
 	assert.NoError(t, err)
 
 	for _, c := range sts.Spec.Template.Spec.Containers {
@@ -72,4 +315,216 @@ func TestResourceRequirements(t *testing.T) {
 			assert.Equal(t, agentResourceRequirements, c.Resources)
 		}
 	}
+}
+
+func TestCustomAgentURL(t *testing.T) {
+	const customURL = "https://example.com/mongodb-mms-automation-agent-108.0.26.9047-1.rhel8_x86_64.tar.gz"
+
+	t.Run("Database StatefulSet has MDB_CUSTOM_AGENT_URL env var", func(t *testing.T) {
+		rs := mdbv1.NewReplicaSetBuilder().Build()
+		optsFunc := ReplicaSetOptions(GetPodEnvOptions())
+		sts := DatabaseStatefulSet(*rs, func(mdb mdbv1.MongoDB) DatabaseStatefulSetOptions {
+			opts := optsFunc(mdb)
+			opts.CustomAgentURL = customURL
+			return opts
+		}, zap.S())
+
+		envMap := env.ToMap(sts.Spec.Template.Spec.Containers[0].Env...)
+		assert.Equal(t, customURL, envMap[util.EnvVarCustomAgentURL])
+	})
+
+	t.Run("AppDB StatefulSet has MDB_CUSTOM_AGENT_URL env var", func(t *testing.T) {
+		om := omv1.NewOpsManagerBuilderDefault().Build()
+		sts, err := AppDbStatefulSet(*om, &env.PodEnvVars{ProjectID: "abcd"},
+			AppDBStatefulSetOptions{CustomAgentURL: customURL},
+			scalers.GetAppDBScaler(om, multicluster.LegacyCentralClusterName, 0, nil),
+			appsv1.OnDeleteStatefulSetStrategyType, architectures.NonStatic, zap.S())
+		assert.NoError(t, err)
+
+		for _, c := range sts.Spec.Template.Spec.Containers {
+			envMap := env.ToMap(c.Env...)
+			if _, ok := envMap[util.EnvVarCustomAgentURL]; ok {
+				assert.Equal(t, customURL, envMap[util.EnvVarCustomAgentURL])
+				return
+			}
+		}
+		t.Fatal("MDB_CUSTOM_AGENT_URL not found in any AppDB container")
+	})
+
+	t.Run("AppDB StatefulSet static has env var but no download snippet", func(t *testing.T) {
+		om := omv1.NewOpsManagerBuilderDefault().Build()
+		sts, err := AppDbStatefulSet(*om, &env.PodEnvVars{ProjectID: "abcd"},
+			AppDBStatefulSetOptions{CustomAgentURL: customURL},
+			scalers.GetAppDBScaler(om, multicluster.LegacyCentralClusterName, 0, nil),
+			appsv1.OnDeleteStatefulSetStrategyType, architectures.Static, zap.S())
+		assert.NoError(t, err)
+
+		// Env var is still set in static mode.
+		found := false
+		for _, c := range sts.Spec.Template.Spec.Containers {
+			envMap := env.ToMap(c.Env...)
+			if v, ok := envMap[util.EnvVarCustomAgentURL]; ok {
+				assert.Equal(t, customURL, v)
+				found = true
+			}
+		}
+		assert.True(t, found, "MDB_CUSTOM_AGENT_URL should be set in static mode too")
+
+		// Download snippet must not be in the command.
+		for _, c := range sts.Spec.Template.Spec.Containers {
+			if len(c.Command) > 2 {
+				assert.NotContains(t, c.Command[2], "agent_binary=/tmp/mongodb-agent",
+					"static mode should not include download snippet")
+			}
+		}
+	})
+
+	t.Run("AppDB StatefulSet without CustomAgentURL has no env var", func(t *testing.T) {
+		om := omv1.NewOpsManagerBuilderDefault().Build()
+		sts, err := AppDbStatefulSet(*om, &env.PodEnvVars{ProjectID: "abcd"},
+			AppDBStatefulSetOptions{},
+			scalers.GetAppDBScaler(om, multicluster.LegacyCentralClusterName, 0, nil),
+			appsv1.OnDeleteStatefulSetStrategyType, architectures.NonStatic, zap.S())
+		assert.NoError(t, err)
+
+		for _, c := range sts.Spec.Template.Spec.Containers {
+			envMap := env.ToMap(c.Env...)
+			_, ok := envMap[util.EnvVarCustomAgentURL]
+			assert.False(t, ok, "MDB_CUSTOM_AGENT_URL should not be set when CustomAgentURL is empty")
+		}
+	})
+}
+
+func TestAppDbStatefulSet_ImagePullPolicy(t *testing.T) {
+	// mongod and the single non-static init container have no explicit policy
+	unmanaged := map[string]bool{util.MongodbContainerName: true, InitAppDbContainerName: true}
+
+	for _, arch := range []architectures.DefaultArchitecture{architectures.NonStatic, architectures.Static} {
+		t.Run(string(arch), func(t *testing.T) {
+			t.Setenv(util.ImagePullPolicyEnv, string(corev1.PullIfNotPresent))
+
+			om := omv1.NewOpsManagerBuilderDefault().Build()
+			sts, err := AppDbStatefulSet(*om, &env.PodEnvVars{ProjectID: "abcd"},
+				AppDBStatefulSetOptions{},
+				scalers.GetAppDBScaler(om, multicluster.LegacyCentralClusterName, 0, nil),
+				appsv1.OnDeleteStatefulSetStrategyType, arch, zap.S())
+			require.NoError(t, err)
+
+			checked := 0
+			for _, c := range append(sts.Spec.Template.Spec.Containers, sts.Spec.Template.Spec.InitContainers...) {
+				if unmanaged[c.Name] {
+					continue
+				}
+				assert.Equal(t, corev1.PullIfNotPresent, c.ImagePullPolicy, "container %s", c.Name)
+				checked++
+			}
+			assert.Positive(t, checked)
+		})
+	}
+}
+
+func TestAutomationAgentCommandStaticVsNonStatic(t *testing.T) {
+	logLevel := v1.LogLevel("INFO")
+	logFile := "/var/log/mongodb-mms-automation/automation-agent.log"
+	maxLogFileDurationHours := 24
+
+	t.Run("non-static includes download snippet", func(t *testing.T) {
+		cmd := AutomationAgentCommand(false, false, logLevel, logFile, maxLogFileDurationHours)
+		assert.Equal(t, "/bin/bash", cmd[0])
+		assert.Equal(t, "-c", cmd[1])
+		assert.Contains(t, cmd[2], "MDB_CUSTOM_AGENT_URL")
+		assert.Contains(t, cmd[2], "agent_binary=/tmp/mongodb-agent")
+		assert.Contains(t, cmd[2], "${agent_binary:-agent/mongodb-agent}")
+		assert.NotContains(t, cmd[2], "image volume support")
+	})
+
+	t.Run("static excludes download snippet", func(t *testing.T) {
+		cmd := AutomationAgentCommand(true, false, logLevel, logFile, maxLogFileDurationHours)
+		assert.Equal(t, "/bin/bash", cmd[0])
+		assert.Equal(t, "-c", cmd[1])
+		assert.NotContains(t, cmd[2], "MDB_CUSTOM_AGENT_URL")
+		assert.NotContains(t, cmd[2], "agent_binary=/tmp/mongodb-agent")
+		assert.Contains(t, cmd[2], "${agent_binary:-agent/mongodb-agent}")
+		assert.NotContains(t, cmd[2], "setup-agent-files.sh")
+		assert.True(t, strings.HasPrefix(cmd[2], initDatabaseImageVolumeCheck(staticDatabaseReadinessProbeCmd)), "static must fail early when the image volume is empty")
+	})
+}
+
+func TestAppDbStatefulSet_StaticMountsInitDatabaseImage(t *testing.T) {
+	om := omv1.NewOpsManagerBuilderDefault().Build()
+	scaler := scalers.GetAppDBScaler(om, multicluster.LegacyCentralClusterName, 0, nil)
+	sts, err := AppDbStatefulSet(*om, nil, AppDBStatefulSetOptions{InitAppDBImage: "init-appdb:1.0"}, scaler, appsv1.OnDeleteStatefulSetStrategyType, architectures.Static, zap.S())
+	require.NoError(t, err)
+
+	spec := sts.Spec.Template.Spec
+	for _, c := range spec.Containers {
+		assert.NotEqual(t, util.AgentContainerUtilitiesName, c.Name)
+	}
+
+	volume := findVolumeByName(spec.Volumes, initDatabaseVolumeName)
+	require.NotNil(t, volume)
+	require.NotNil(t, volume.Image)
+	assert.Equal(t, "init-appdb:1.0", volume.Image.Reference)
+
+	agent := container.GetByName(util.AgentContainerName, spec.Containers)
+	require.NotNil(t, agent)
+	assert.Contains(t, agent.VolumeMounts, initDatabaseImageVolumeMount())
+	assert.Equal(t, []string{staticDatabaseReadinessProbeCmd}, agent.ReadinessProbe.Exec.Command)
+}
+
+func TestAppDbStatefulSet_StaticIgnoresHolderContainerInPodTemplate(t *testing.T) {
+	podTemplate := corev1.PodTemplateSpec{}
+	podTemplate.Spec.Containers = []corev1.Container{{Name: util.AgentContainerUtilitiesName}, {Name: "my-sidecar", Image: "sidecar:1.0"}}
+	om := omv1.NewOpsManagerBuilderDefault().Build()
+	om.Spec.AppDB.PodSpec.PodTemplateWrapper = v1.PodTemplateSpecWrapper{PodTemplate: &podTemplate}
+
+	scaler := scalers.GetAppDBScaler(om, multicluster.LegacyCentralClusterName, 0, nil)
+	sts, err := AppDbStatefulSet(*om, nil, AppDBStatefulSetOptions{}, scaler, appsv1.OnDeleteStatefulSetStrategyType, architectures.Static, zap.S())
+	require.NoError(t, err)
+
+	assert.Nil(t, container.GetByName(util.AgentContainerUtilitiesName, sts.Spec.Template.Spec.Containers))
+	assert.NotNil(t, container.GetByName("my-sidecar", sts.Spec.Template.Spec.Containers))
+	assert.Len(t, podTemplate.Spec.Containers, 2, "the resource's pod template must not be modified")
+}
+
+// TestAppDbStatefulSet_LabelsNotPropagatedToVolumeClaimTemplates asserts that the Ops Manager
+// resource labels reach the AppDB StatefulSet metadata but not its volume claim templates, which are
+// immutable and would wedge the StatefulSet on every label change (CLOUDP-208587).
+func TestAppDbStatefulSet_LabelsNotPropagatedToVolumeClaimTemplates(t *testing.T) {
+	labels := map[string]string{"label1": "val1"}
+
+	buildStatefulSet := func(t *testing.T, om *omv1.MongoDBOpsManager) appsv1.StatefulSet {
+		om.Labels = labels
+		scaler := scalers.GetAppDBScaler(om, multicluster.LegacyCentralClusterName, 0, nil)
+		sts, err := AppDbStatefulSet(*om, nil, AppDBStatefulSetOptions{}, scaler, appsv1.OnDeleteStatefulSetStrategyType, architectures.NonStatic, zap.S())
+		require.NoError(t, err)
+		return sts
+	}
+
+	assertNoClaimLabels := func(t *testing.T, sts appsv1.StatefulSet, expectedClaims int) {
+		assert.Equal(t, "val1", sts.Labels["label1"], "the statefulset metadata is mutable and still gets the labels")
+		require.Len(t, sts.Spec.VolumeClaimTemplates, expectedClaims)
+		for _, claim := range sts.Spec.VolumeClaimTemplates {
+			assert.Empty(t, claim.Labels, "volume claim template %s must not carry the resource labels", claim.Name)
+		}
+	}
+
+	t.Run("single volume", func(t *testing.T) {
+		sts := buildStatefulSet(t, omv1.NewOpsManagerBuilderDefault().Build())
+		assertNoClaimLabels(t, sts, 1)
+	})
+
+	t.Run("separate data, logs and journal volumes", func(t *testing.T) {
+		om := omv1.NewOpsManagerBuilderDefault().SetAppDbPodSpec(mdbv1.MongoDbPodSpec{
+			Persistence: &v1.Persistence{
+				MultipleConfig: &v1.MultiplePersistenceConfig{
+					Data:    &v1.PersistenceConfig{Storage: "1G"},
+					Logs:    &v1.PersistenceConfig{Storage: "1G"},
+					Journal: &v1.PersistenceConfig{Storage: "1G"},
+				},
+			},
+		}).Build()
+		sts := buildStatefulSet(t, om)
+		assertNoClaimLabels(t, sts, 3)
+	})
 }

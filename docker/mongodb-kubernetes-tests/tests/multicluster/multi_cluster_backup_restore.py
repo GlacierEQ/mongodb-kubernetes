@@ -27,11 +27,7 @@ from kubetester.operator import Operator
 from kubetester.opsmanager import MongoDBOpsManager
 from kubetester.phase import Phase
 from pytest import fixture, mark
-from tests.conftest import (
-    assert_data_got_restored,
-    update_coredns_hosts,
-    wait_for_primary,
-)
+from tests.conftest import assert_data_got_restored, update_coredns_hosts, wait_for_primary
 
 TEST_DATA = {"_id": "unique_id", "name": "John", "address": "Highway 37", "age": 30}
 
@@ -42,6 +38,51 @@ HEAD_PATH = "/head/"
 OPLOG_RS_NAME = "my-mongodb-oplog"
 BLOCKSTORE_RS_NAME = "my-mongodb-blockstore"
 USER_PASSWORD = "/qwerty@!#:"
+
+
+def interconnected_hostname(ops_manager: MongoDBOpsManager) -> str:
+    return f"om-backup.{ops_manager.namespace}.interconnected"
+
+
+def interconnected_base_url(ops_manager: MongoDBOpsManager) -> str:
+    """OM address that resolves in the member clusters and in the central cluster, see expose_om_to_member_clusters."""
+    return f"https://{interconnected_hostname(ops_manager)}:8443"
+
+
+def expose_om_to_member_clusters(
+    ops_manager: MongoDBOpsManager,
+    central_cluster_client: kubernetes.client.ApiClient,
+    member_cluster_clients: List[MultiClusterClient],
+):
+    """Points CoreDNS of every cluster at OM's LoadBalancer IP and switches mms.centralUrl to that address,
+    so agents running in member clusters (and the test) can reach OM."""
+    ops_manager.load()
+    external_svc_name = ops_manager.external_svc_name()
+    svc = read_service(ops_manager.namespace, external_svc_name, api_client=central_cluster_client)
+    # we have no hostName, but the ip is resolvable.
+    ip = svc.status.load_balancer.ingress[0].ip
+
+    interconnected_field = interconnected_hostname(ops_manager)
+
+    # let's make sure that every client can connect to OM.
+    for c in member_cluster_clients:
+        update_coredns_hosts(
+            host_mappings=[(ip, interconnected_field)],
+            api_client=c.api_client,
+            cluster_name=c.cluster_name,
+        )
+
+    # let's make sure that the operator can connect to OM via that given address.
+    update_coredns_hosts(
+        host_mappings=[(ip, interconnected_field)],
+        api_client=central_cluster_client,
+        cluster_name="central-cluster",
+    )
+
+    # updating the central url app setting to point at the external address,
+    # this allows agents in other clusters to communicate correctly with this OM instance.
+    ops_manager["spec"]["configuration"]["mms.centralUrl"] = interconnected_base_url(ops_manager)
+    ops_manager.update()
 
 
 @fixture(scope="module")
@@ -69,8 +110,10 @@ def ops_manager_certs(
 
 def create_project_config_map(om: MongoDBOpsManager, mdb_name, project_name, client, custom_ca):
     name = f"{mdb_name}-config"
-    data = {
-        "baseUrl": om.om_status().get_url(),
+    base_url = om.om_status().get_url()
+    assert base_url is not None, "OpsManager URL must not be None"
+    data: dict[str, str] = {
+        "baseUrl": base_url,
         "projectName": project_name,
         "sslMMSCAConfigMap": custom_ca,
         "orgId": "",
@@ -155,7 +198,8 @@ def oplog_replica_set(
     resource["spec"]["security"] = {"authentication": {"enabled": True, "modes": ["SCRAM"]}}
 
     resource.api = kubernetes.client.CustomObjectsApi(central_cluster_client)
-    yield resource.update()
+    try_load(resource)
+    return resource
 
 
 @fixture(scope="module")
@@ -184,7 +228,8 @@ def blockstore_replica_set(
 
     resource.set_version(custom_mdb_version)
     resource.api = kubernetes.client.CustomObjectsApi(central_cluster_client)
-    yield resource.update()
+    try_load(resource)
+    return resource
 
 
 @fixture(scope="module")
@@ -208,7 +253,8 @@ def blockstore_user(
     )
 
     resource.api = kubernetes.client.CustomObjectsApi(central_cluster_client)
-    yield resource.update()
+    try_load(resource)
+    return resource
 
 
 @fixture(scope="module")
@@ -238,12 +284,13 @@ def oplog_user(
     )
 
     resource.api = kubernetes.client.CustomObjectsApi(central_cluster_client)
-    yield resource.update()
+    try_load(resource)
+    return resource
 
 
 @mark.e2e_multi_cluster_backup_restore
 def test_deploy_operator(multi_cluster_operator: Operator):
-    multi_cluster_operator.assert_is_running()
+    multi_cluster_operator.wait_for_operator_ready()
 
 
 @mark.e2e_multi_cluster_backup_restore
@@ -310,10 +357,13 @@ class TestBackupDatabasesAdded:
         blockstore_replica_set: MongoDB,
     ):
         """Creates mongodb databases all at once"""
+        oplog_replica_set.update()
         oplog_replica_set.assert_reaches_phase(Phase.Running)
+        blockstore_replica_set.update()
         blockstore_replica_set.assert_reaches_phase(Phase.Running)
 
     def test_oplog_user_created(self, oplog_user: MongoDBUser):
+        oplog_user.update()
         oplog_user.assert_reaches_phase(Phase.Updated)
 
     def test_om_failed_oplog_no_user_ref(self, ops_manager: MongoDBOpsManager):
@@ -348,10 +398,7 @@ class TestBackupForMongodb:
         The base_url makes OM accessible from member clusters via a special interconnected dns address.
         This address only works for member clusters.
         """
-        interconnected_field = f"https://om-backup.{ops_manager.namespace}.interconnected"
-        new_address = f"{interconnected_field}:8443"
-
-        return new_address
+        return interconnected_base_url(ops_manager)
 
     @fixture(scope="module")
     def project_one(
@@ -427,7 +474,8 @@ class TestBackupForMongodb:
             api_client=central_cluster_client,
         )
 
-        return resource.update()
+        try_load(resource)
+        return resource
 
     @mark.e2e_multi_cluster_backup_restore
     def test_setup_om_connection(
@@ -439,37 +487,11 @@ class TestBackupForMongodb:
         """
         The base_url makes OM accessible from member clusters via a special interconnected dns address.
         """
-        ops_manager.load()
-        external_svc_name = ops_manager.external_svc_name()
-        svc = read_service(ops_manager.namespace, external_svc_name, api_client=central_cluster_client)
-        # we have no hostName, but the ip is resolvable.
-        ip = svc.status.load_balancer.ingress[0].ip
-
-        interconnected_field = f"om-backup.{ops_manager.namespace}.interconnected"
-
-        # let's make sure that every client can connect to OM.
-        for c in member_cluster_clients:
-            update_coredns_hosts(
-                host_mappings=[(ip, interconnected_field)],
-                api_client=c.api_client,
-                cluster_name=c.cluster_name,
-            )
-
-        # let's make sure that the operator can connect to OM via that given address.
-        update_coredns_hosts(
-            host_mappings=[(ip, interconnected_field)],
-            api_client=central_cluster_client,
-            cluster_name="central-cluster",
-        )
-
-        new_address = f"https://{interconnected_field}:8443"
-        # updating the central url app setting to point at the external address,
-        # this allows agents in other clusters to communicate correctly with this OM instance.
-        ops_manager["spec"]["configuration"]["mms.centralUrl"] = new_address
-        ops_manager.update()
+        expose_om_to_member_clusters(ops_manager, central_cluster_client, member_cluster_clients)
 
     @mark.e2e_multi_cluster_backup_restore
     def test_mongodb_multi_one_running_state(self, mongodb_multi_one: MongoDBMulti):
+        mongodb_multi_one.update()
         # we might fail connection in the beginning since we set a custom dns in coredns
         mongodb_multi_one.assert_reaches_phase(Phase.Running, ignore_errors=True, timeout=1200)
 
@@ -485,14 +507,14 @@ class TestBackupForMongodb:
 
     @mark.e2e_multi_cluster_backup_restore
     def test_change_mdb_data(self, mongodb_multi_one_collection):
-        now_millis = time_to_millis(datetime.datetime.now())
+        now_millis = time_to_millis(datetime.datetime.now(tz=datetime.timezone.utc))
         print("\nCurrent time (millis): {}".format(now_millis))
         time.sleep(30)
         mongodb_multi_one_collection.insert_one({"foo": "bar"})
 
     @mark.e2e_multi_cluster_backup_restore
     def test_pit_restore(self, project_one: OMTester):
-        now_millis = time_to_millis(datetime.datetime.now())
+        now_millis = time_to_millis(datetime.datetime.now(tz=datetime.timezone.utc))
         print("\nCurrent time (millis): {}".format(now_millis))
 
         backup_completion_time = project_one.get_latest_backup_completion_time()
@@ -511,6 +533,6 @@ class TestBackupForMongodb:
 
 def time_to_millis(date_time) -> int:
     """https://stackoverflow.com/a/11111177/614239"""
-    epoch = datetime.datetime.utcfromtimestamp(0)
+    epoch = datetime.datetime.fromtimestamp(0, tz=datetime.timezone.utc)
     pit_millis = (date_time - epoch).total_seconds() * 1000
     return pit_millis

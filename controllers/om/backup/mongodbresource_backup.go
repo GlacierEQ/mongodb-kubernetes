@@ -3,6 +3,8 @@ package backup
 import (
 	"context"
 	"reflect"
+	"strings"
+	"time"
 
 	"go.uber.org/zap"
 	"golang.org/x/xerrors"
@@ -10,9 +12,9 @@ import (
 
 	apiErrors "k8s.io/apimachinery/pkg/api/errors"
 
-	v1 "github.com/mongodb/mongodb-kubernetes/api/v1"
-	mdbv1 "github.com/mongodb/mongodb-kubernetes/api/v1/mdb"
-	"github.com/mongodb/mongodb-kubernetes/api/v1/status"
+	v1 "github.com/mongodb/mongodb-kubernetes/api/mongodb/v1"
+	mdbv1 "github.com/mongodb/mongodb-kubernetes/api/mongodb/v1/mdb"
+	"github.com/mongodb/mongodb-kubernetes/api/mongodb/v1/status"
 	"github.com/mongodb/mongodb-kubernetes/controllers/operator/secrets"
 	"github.com/mongodb/mongodb-kubernetes/controllers/operator/workflow"
 	"github.com/mongodb/mongodb-kubernetes/pkg/util"
@@ -27,14 +29,14 @@ type ConfigReaderUpdater interface {
 
 // EnsureBackupConfigurationInOpsManager updates the backup configuration based on the MongoDB resource
 // specification.
-func EnsureBackupConfigurationInOpsManager(ctx context.Context, mdb ConfigReaderUpdater, secretsReader secrets.SecretClient, projectId string, configReadUpdater ConfigHostReadUpdater, groupConfigReader GroupConfigReader, groupConfigUpdater GroupConfigUpdater, log *zap.SugaredLogger) (workflow.Status, []status.Option) {
+func EnsureBackupConfigurationInOpsManager(ctx context.Context, mdb ConfigReaderUpdater, secretsReader secrets.SecretClient, projectId string, configReadUpdater ConfigHostReadUpdater, groupConfigReader GroupConfigReader, groupConfigUpdater GroupConfigUpdater, log *zap.SugaredLogger, backupEnableDelay time.Duration) (workflow.Status, []status.Option) {
 	if mdb.GetBackupSpec() == nil {
 		return workflow.OK(), nil
 	}
 
 	desiredConfig := getMongoDBBackupConfig(mdb.GetBackupSpec(), projectId)
 
-	configs, err := configReadUpdater.ReadBackupConfigs()
+	configs, err := configReadUpdater.ReadBackupConfigs(ctx)
 	if err != nil {
 		return workflow.Failed(err), nil
 	}
@@ -50,7 +52,7 @@ func EnsureBackupConfigurationInOpsManager(ctx context.Context, mdb ConfigReader
 		return workflow.Failed(err), nil
 	}
 
-	return ensureBackupConfigStatuses(mdb, projectConfigs, desiredConfig, log, configReadUpdater)
+	return ensureBackupConfigStatuses(ctx, mdb, projectConfigs, desiredConfig, log, configReadUpdater, backupEnableDelay)
 }
 
 func ensureGroupConfig(ctx context.Context, mdb ConfigReaderUpdater, secretsReader secrets.SecretClient, reader GroupConfigReader, updater GroupConfigUpdater) error {
@@ -61,7 +63,7 @@ func ensureGroupConfig(ctx context.Context, mdb ConfigReaderUpdater, secretsRead
 	assignmentLabels := mdb.GetBackupSpec().AssignmentLabels
 	kmip := mdb.GetBackupSpec().GetKmip()
 
-	config, err := reader.ReadGroupBackupConfig()
+	config, err := reader.ReadGroupBackupConfig(ctx)
 	if err != nil {
 		return err
 	}
@@ -99,19 +101,22 @@ func ensureGroupConfig(ctx context.Context, mdb ConfigReaderUpdater, secretsRead
 	}
 
 	if requiresUpdate {
-		_, err = updater.UpdateGroupBackupConfig(config)
+		_, err = updater.UpdateGroupBackupConfig(ctx, config)
 	}
 	return err
 }
 
 // ensureBackupConfigStatuses makes sure that every config in the project has reached the desired state.
-func ensureBackupConfigStatuses(mdb ConfigReaderUpdater, projectConfigs []*Config, desiredConfig *Config, log *zap.SugaredLogger, configReadUpdater ConfigHostReadUpdater) (workflow.Status, []status.Option) {
-	result := workflow.OK()
-
+func ensureBackupConfigStatuses(ctx context.Context, mdb ConfigReaderUpdater, projectConfigs []*Config, desiredConfig *Config, log *zap.SugaredLogger, configReadUpdater ConfigHostReadUpdater, backupEnableDelay time.Duration) (workflow.Status, []status.Option) {
+	// Status of the config that matches this resource when there is nothing to change in Ops Manager. Backup might
+	// have been configured outside the operator (e.g. started in the Ops Manager UI), the CR status must still show it.
+	var currentStatusOpts []status.Option
 	for _, config := range projectConfigs {
+		var result workflow.Status = workflow.OK()
+
 		desiredConfig.ClusterId = config.ClusterId
 
-		cluster, err := configReadUpdater.ReadHostCluster(config.ClusterId)
+		cluster, err := configReadUpdater.ReadHostCluster(ctx, config.ClusterId)
 		if err != nil {
 			return workflow.Failed(err), nil
 		}
@@ -146,7 +151,7 @@ func ensureBackupConfigStatuses(mdb ConfigReaderUpdater, projectConfigs []*Confi
 
 		intermediateStepRequired := desiredStatus != desiredConfig.Status
 		if intermediateStepRequired {
-			result.Requeue()
+			result = workflow.Pending("Backup configuration %s requires intermediate step to reach desired status", config.ClusterId).Requeue()
 		}
 
 		desiredConfig.Status = desiredStatus
@@ -155,6 +160,7 @@ func ensureBackupConfigStatuses(mdb ConfigReaderUpdater, projectConfigs []*Confi
 		// we don't send this state to OM, or we will get
 		// CANNOT_STOP_BACKUP_INVALID_STATE, Detail: Cannot stop backup unless the cluster is in the STARTED state.
 		if desiredConfig.Status == Stopped && config.Status == Inactive {
+			currentStatusOpts = []status.Option{status.NewBackupStatusOption(string(config.Status))}
 			continue
 		}
 
@@ -162,7 +168,7 @@ func ensureBackupConfigStatuses(mdb ConfigReaderUpdater, projectConfigs []*Confi
 		// so the first run will be skipped. Update will be executed again at the end of this method when the backup reaches valid status.
 		// When the backup is already configured (not in INACTIVE state) and it is not changing its status, then this execution will update snapshot schedule.
 		// When both status and snapshot schedule is changing (e.g. backup starting from stopped), then this method will update snapshot schedule twice, which is harmless.
-		if err := updateSnapshotSchedule(mdb.GetBackupSpec().SnapshotSchedule, configReadUpdater, config, log); err != nil {
+		if err := updateSnapshotSchedule(ctx, mdb.GetBackupSpec().SnapshotSchedule, configReadUpdater, config, log); err != nil {
 			return workflow.Failed(err), nil
 		}
 
@@ -172,19 +178,26 @@ func ensureBackupConfigStatuses(mdb ConfigReaderUpdater, projectConfigs []*Confi
 			// we are already in the desired state, nothing to change
 			// if we attempt to send the desired state again we get
 			// CANNOT_START_BACKUP_INVALID_STATE: Cannot start backup unless the cluster is in the INACTIVE or STOPPED state.
+			currentStatusOpts = []status.Option{status.NewBackupStatusOption(string(config.Status))}
 			continue
 		}
 
-		updatedConfig, err := configReadUpdater.UpdateBackupConfig(desiredConfig)
+		if isShardedCluster && (desiredConfig.Status == Started && (config.Status == Inactive || config.Status == Stopped)) {
+			if s := applyShardedClusterBackupEnableDelay(mdb, backupEnableDelay, log); !s.IsOK() {
+				return s, nil
+			}
+		}
+
+		updatedConfig, err := configReadUpdater.UpdateBackupConfig(ctx, desiredConfig)
 		if err != nil {
 			return workflow.Failed(err), nil
 		}
 
 		log.Debugw("Project Backup Configuration", "desiredConfig", desiredConfig, "updatedConfig", updatedConfig)
 
-		if ok, msg := waitUntilBackupReachesStatus(configReadUpdater, updatedConfig, desiredConfig.Status, log); !ok {
+		if ok, msg := waitUntilBackupReachesStatus(ctx, configReadUpdater, updatedConfig, desiredConfig.Status, log); !ok {
 			log.Debugf("wait error message: %s", msg)
-			statusOpts, err := getCurrentBackupStatusOption(configReadUpdater, config.ClusterId)
+			statusOpts, err := getCurrentBackupStatusOption(ctx, configReadUpdater, config.ClusterId)
 			if err != nil {
 				return workflow.Failed(err), nil
 			}
@@ -194,21 +207,51 @@ func ensureBackupConfigStatuses(mdb ConfigReaderUpdater, projectConfigs []*Confi
 		log.Debugf("Backup has reached the desired state of %s", desiredConfig.Status)
 
 		// second run for cases when backup was inactive (see comment above)
-		if err := updateSnapshotSchedule(mdb.GetBackupSpec().SnapshotSchedule, configReadUpdater, desiredConfig, log); err != nil {
+		if err := updateSnapshotSchedule(ctx, mdb.GetBackupSpec().SnapshotSchedule, configReadUpdater, desiredConfig, log); err != nil {
 			return workflow.Failed(err), nil
 		}
 
-		backupOpts, err := getCurrentBackupStatusOption(configReadUpdater, desiredConfig.ClusterId)
+		backupOpts, err := getCurrentBackupStatusOption(ctx, configReadUpdater, desiredConfig.ClusterId)
 		if err != nil {
 			return workflow.Failed(err), nil
 		}
+
 		return result, backupOpts
 	}
 
-	return result, nil
+	return workflow.OK(), currentStatusOpts
 }
 
-func updateSnapshotSchedule(specSnapshotSchedule *mdbv1.SnapshotSchedule, configReadUpdater ConfigHostReadUpdater, config *Config, log *zap.SugaredLogger) error {
+// applyShardedClusterBackupEnableDelay waits before enabling backup for sharded clusters.
+// It uses the CR's LastTransition timestamp to measure elapsed time across reconciles.
+// See CLOUDP-389867.
+func applyShardedClusterBackupEnableDelay(mdb status.Reader, backupEnableDelay time.Duration, log *zap.SugaredLogger) workflow.Status {
+	if backupEnableDelay <= 0 {
+		return workflow.OK()
+	}
+
+	commonStatus := mdb.GetCommonStatus()
+	if commonStatus.Phase == status.PhasePending && strings.Contains(commonStatus.Message, BackupEnableDelayPendingMessage) {
+		// Already in waiting state — check whether the delay has elapsed using LastTransition.
+		startTime, err := time.Parse(time.RFC3339, commonStatus.LastTransition)
+		if err != nil {
+			// Cannot parse timestamp; treat delay as elapsed to avoid getting stuck in the delay loop.
+			log.Errorf("Backup enable delay: could not parse LastTransition timestamp: %s", err)
+			return workflow.OK()
+		}
+		if remaining := max(time.Until(startTime.Add(backupEnableDelay)), 0); remaining > 0 {
+			return workflow.Pending(BackupEnableDelayPendingMessage)
+		}
+		log.Debugf("Backup enable delay has elapsed, proceeding with backup enable")
+		return workflow.OK()
+	}
+
+	// First entry into the waiting state — return Pending so the controller writes the status and
+	// records LastTransition. The next reconcile will measure elapsed time from that timestamp.
+	return workflow.Pending(BackupEnableDelayPendingMessage)
+}
+
+func updateSnapshotSchedule(ctx context.Context, specSnapshotSchedule *mdbv1.SnapshotSchedule, configReadUpdater ConfigHostReadUpdater, config *Config, log *zap.SugaredLogger) error {
 	if specSnapshotSchedule == nil {
 		return nil
 	}
@@ -219,7 +262,7 @@ func updateSnapshotSchedule(specSnapshotSchedule *mdbv1.SnapshotSchedule, config
 		return nil
 	}
 
-	omSnapshotSchedule, err := configReadUpdater.ReadSnapshotSchedule(config.ClusterId)
+	omSnapshotSchedule, err := configReadUpdater.ReadSnapshotSchedule(ctx, config.ClusterId)
 	if err != nil {
 		return xerrors.Errorf("failed to read snapshot schedule: %w", err)
 	}
@@ -228,7 +271,7 @@ func updateSnapshotSchedule(specSnapshotSchedule *mdbv1.SnapshotSchedule, config
 
 	// we need to use DeepEqual in order to compare pointers' underlying values
 	if !reflect.DeepEqual(snapshotSchedule, *omSnapshotSchedule) {
-		if err := configReadUpdater.UpdateSnapshotSchedule(snapshotSchedule.ClusterID, &snapshotSchedule); err != nil {
+		if err := configReadUpdater.UpdateSnapshotSchedule(ctx, snapshotSchedule.ClusterID, &snapshotSchedule); err != nil {
 			return xerrors.Errorf("failed to update backup snapshot schedule for cluster %s: %w", config.ClusterId, err)
 		}
 		log.Debugf("Updated backup snapshot schedule with: %s", snapshotSchedule)
@@ -241,8 +284,8 @@ func updateSnapshotSchedule(specSnapshotSchedule *mdbv1.SnapshotSchedule, config
 
 // getCurrentBackupStatusOption fetches the latest information from the backup config
 // with the given cluster id and returns the relevant status Options.
-func getCurrentBackupStatusOption(configReader ConfigReader, clusterId string) ([]status.Option, error) {
-	config, err := configReader.ReadBackupConfig(clusterId)
+func getCurrentBackupStatusOption(ctx context.Context, configReader ConfigReader, clusterId string) ([]status.Option, error) {
+	config, err := configReader.ReadBackupConfig(ctx, clusterId)
 	if err != nil {
 		return nil, err
 	}

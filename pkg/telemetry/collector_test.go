@@ -13,20 +13,21 @@ import (
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/rest"
-	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-	mdbv1 "github.com/mongodb/mongodb-kubernetes/api/v1/mdb"
-	"github.com/mongodb/mongodb-kubernetes/api/v1/mdbmulti"
-	omv1 "github.com/mongodb/mongodb-kubernetes/api/v1/om"
-	searchv1 "github.com/mongodb/mongodb-kubernetes/api/v1/search"
-	userv1 "github.com/mongodb/mongodb-kubernetes/api/v1/user"
+	v1 "github.com/mongodb/mongodb-kubernetes/api/mongodb/v1"
+	mdbv1 "github.com/mongodb/mongodb-kubernetes/api/mongodb/v1/mdb"
+	"github.com/mongodb/mongodb-kubernetes/api/mongodb/v1/mdbmulti"
+	omv1 "github.com/mongodb/mongodb-kubernetes/api/mongodb/v1/om"
+	searchv1 "github.com/mongodb/mongodb-kubernetes/api/mongodb/v1/search"
+	userv1 "github.com/mongodb/mongodb-kubernetes/api/mongodb/v1/user"
 	"github.com/mongodb/mongodb-kubernetes/controllers/operator/mock"
-	mcov1 "github.com/mongodb/mongodb-kubernetes/mongodb-community-operator/api/v1"
-	mockClient "github.com/mongodb/mongodb-kubernetes/mongodb-community-operator/pkg/kube/client"
+	mcov1 "github.com/mongodb/mongodb-kubernetes/mongodb-community-operator/api/v1" //nolint:depguard
+	mockClient "github.com/mongodb/mongodb-kubernetes/pkg/kube/client"
 	"github.com/mongodb/mongodb-kubernetes/pkg/util"
 	"github.com/mongodb/mongodb-kubernetes/pkg/util/architectures"
 )
@@ -126,7 +127,7 @@ func TestCollectDeploymentsSnapshot(t *testing.T) {
 			objects: []client.Object{
 				&omv1.MongoDBOpsManager{
 					Spec: omv1.MongoDBOpsManagerSpec{
-						AppDB:    omv1.AppDBSpec{},
+						AppDB:    &omv1.AppDBSpec{},
 						Topology: "Single",
 					},
 					ObjectMeta: metav1.ObjectMeta{
@@ -202,7 +203,7 @@ func TestCollectDeploymentsSnapshot(t *testing.T) {
 				},
 				&omv1.MongoDBOpsManager{
 					Spec: omv1.MongoDBOpsManagerSpec{
-						AppDB:    omv1.AppDBSpec{},
+						AppDB:    &omv1.AppDBSpec{},
 						Topology: "Single",
 					},
 					ObjectMeta: metav1.ObjectMeta{
@@ -215,7 +216,7 @@ func TestCollectDeploymentsSnapshot(t *testing.T) {
 				},
 				&omv1.MongoDBOpsManager{
 					Spec: omv1.MongoDBOpsManagerSpec{
-						AppDB:    omv1.AppDBSpec{},
+						AppDB:    &omv1.AppDBSpec{},
 						Topology: "Single",
 					},
 					ObjectMeta: metav1.ObjectMeta{
@@ -375,7 +376,7 @@ func TestCollectDeploymentsSnapshot(t *testing.T) {
 				},
 				&omv1.MongoDBOpsManager{
 					Spec: omv1.MongoDBOpsManagerSpec{
-						AppDB: omv1.AppDBSpec{
+						AppDB: &omv1.AppDBSpec{
 							ClusterSpecList: []mdbv1.ClusterSpecItem{
 								{
 									ClusterName: "cluster1",
@@ -465,7 +466,7 @@ func TestCollectDeploymentsSnapshot(t *testing.T) {
 							ResourceType: mdbv1.ReplicaSet,
 							Topology:     mdbv1.ClusterTopologySingleCluster,
 							ExternalAccessConfiguration: &mdbv1.ExternalAccessConfiguration{
-								ExternalDomain: ptr.To("some.default.domain"),
+								ExternalDomain: new("some.default.domain"),
 							},
 						},
 					}, ObjectMeta: metav1.ObjectMeta{
@@ -479,7 +480,7 @@ func TestCollectDeploymentsSnapshot(t *testing.T) {
 							ResourceType: mdbv1.ReplicaSet,
 							Topology:     mdbv1.ClusterTopologyMultiCluster,
 							ExternalAccessConfiguration: &mdbv1.ExternalAccessConfiguration{
-								ExternalDomain: ptr.To("some.default.domain"),
+								ExternalDomain: new("some.default.domain"),
 							},
 						},
 						ShardedClusterSpec: mdbv1.ShardedClusterSpec{
@@ -489,14 +490,14 @@ func TestCollectDeploymentsSnapshot(t *testing.T) {
 										ClusterName: "cluster1",
 										Members:     1,
 										ExternalAccessConfiguration: &mdbv1.ExternalAccessConfiguration{
-											ExternalDomain: ptr.To("cluster1.domain"),
+											ExternalDomain: new("cluster1.domain"),
 										},
 									},
 									{
 										ClusterName: "cluster2",
 										Members:     3,
 										ExternalAccessConfiguration: &mdbv1.ExternalAccessConfiguration{
-											ExternalDomain: ptr.To("cluster2.domain"),
+											ExternalDomain: new("cluster2.domain"),
 										},
 									},
 								},
@@ -540,14 +541,14 @@ func TestCollectDeploymentsSnapshot(t *testing.T) {
 										ClusterName: "cluster1",
 										Members:     1,
 										ExternalAccessConfiguration: &mdbv1.ExternalAccessConfiguration{
-											ExternalDomain: ptr.To("cluster1.domain"),
+											ExternalDomain: new("cluster1.domain"),
 										},
 									},
 									{
 										ClusterName: "cluster2",
 										Members:     3,
 										ExternalAccessConfiguration: &mdbv1.ExternalAccessConfiguration{
-											ExternalDomain: ptr.To("cluster2.domain"),
+											ExternalDomain: new("cluster2.domain"),
 										},
 									},
 								},
@@ -607,7 +608,7 @@ func TestCollectDeploymentsSnapshot(t *testing.T) {
 						DbCommonSpec: mdbv1.DbCommonSpec{
 							ResourceType: mdbv1.ReplicaSet,
 							ExternalAccessConfiguration: &mdbv1.ExternalAccessConfiguration{
-								ExternalDomain: ptr.To("some.default.domain"),
+								ExternalDomain: new("some.default.domain"),
 							},
 						},
 						ClusterSpecList: []mdbv1.ClusterSpecItem{
@@ -634,7 +635,7 @@ func TestCollectDeploymentsSnapshot(t *testing.T) {
 						DbCommonSpec: mdbv1.DbCommonSpec{
 							ResourceType: mdbv1.ReplicaSet,
 							ExternalAccessConfiguration: &mdbv1.ExternalAccessConfiguration{
-								ExternalDomain: ptr.To("some.default.domain"),
+								ExternalDomain: new("some.default.domain"),
 							},
 						},
 						ClusterSpecList: []mdbv1.ClusterSpecItem{
@@ -642,21 +643,21 @@ func TestCollectDeploymentsSnapshot(t *testing.T) {
 								ClusterName: "cluster1",
 								Members:     1,
 								ExternalAccessConfiguration: &mdbv1.ExternalAccessConfiguration{
-									ExternalDomain: ptr.To("cluster1.domain"),
+									ExternalDomain: new("cluster1.domain"),
 								},
 							},
 							{
 								ClusterName: "cluster2",
 								Members:     3,
 								ExternalAccessConfiguration: &mdbv1.ExternalAccessConfiguration{
-									ExternalDomain: ptr.To("cluster2.domain"),
+									ExternalDomain: new("cluster2.domain"),
 								},
 							},
 							{
 								ClusterName: "cluster3",
 								Members:     3,
 								ExternalAccessConfiguration: &mdbv1.ExternalAccessConfiguration{
-									ExternalDomain: ptr.To("cluster3.domain"),
+									ExternalDomain: new("cluster3.domain"),
 								},
 							},
 						},
@@ -675,21 +676,21 @@ func TestCollectDeploymentsSnapshot(t *testing.T) {
 								ClusterName: "cluster1",
 								Members:     1,
 								ExternalAccessConfiguration: &mdbv1.ExternalAccessConfiguration{
-									ExternalDomain: ptr.To("cluster1.domain"),
+									ExternalDomain: new("cluster1.domain"),
 								},
 							},
 							{
 								ClusterName: "cluster2",
 								Members:     3,
 								ExternalAccessConfiguration: &mdbv1.ExternalAccessConfiguration{
-									ExternalDomain: ptr.To("cluster2.domain"),
+									ExternalDomain: new("cluster2.domain"),
 								},
 							},
 							{
 								ClusterName: "cluster3",
 								Members:     3,
 								ExternalAccessConfiguration: &mdbv1.ExternalAccessConfiguration{
-									ExternalDomain: ptr.To("cluster3.domain"),
+									ExternalDomain: new("cluster3.domain"),
 								},
 							},
 						},
@@ -700,7 +701,7 @@ func TestCollectDeploymentsSnapshot(t *testing.T) {
 				},
 				&omv1.MongoDBOpsManager{
 					Spec: omv1.MongoDBOpsManagerSpec{
-						AppDB: omv1.AppDBSpec{},
+						AppDB: &omv1.AppDBSpec{},
 					},
 					ObjectMeta: metav1.ObjectMeta{
 						UID:  "5999bccb-d17d-4657-9ea6-ee9fa264d749",
@@ -709,9 +710,9 @@ func TestCollectDeploymentsSnapshot(t *testing.T) {
 				},
 				&omv1.MongoDBOpsManager{
 					Spec: omv1.MongoDBOpsManagerSpec{
-						AppDB: omv1.AppDBSpec{
+						AppDB: &omv1.AppDBSpec{
 							ExternalAccessConfiguration: &mdbv1.ExternalAccessConfiguration{
-								ExternalDomain: ptr.To("some.custom.domain"),
+								ExternalDomain: new("some.custom.domain"),
 							},
 						},
 					},
@@ -722,30 +723,30 @@ func TestCollectDeploymentsSnapshot(t *testing.T) {
 				},
 				&omv1.MongoDBOpsManager{
 					Spec: omv1.MongoDBOpsManagerSpec{
-						AppDB: omv1.AppDBSpec{
+						AppDB: &omv1.AppDBSpec{
 							ExternalAccessConfiguration: &mdbv1.ExternalAccessConfiguration{
-								ExternalDomain: ptr.To("some.custom.domain"),
+								ExternalDomain: new("some.custom.domain"),
 							},
 							ClusterSpecList: []mdbv1.ClusterSpecItem{
 								{
 									ClusterName: "cluster1",
 									Members:     3,
 									ExternalAccessConfiguration: &mdbv1.ExternalAccessConfiguration{
-										ExternalDomain: ptr.To("cluster1.domain"),
+										ExternalDomain: new("cluster1.domain"),
 									},
 								},
 								{
 									ClusterName: "cluster2",
 									Members:     2,
 									ExternalAccessConfiguration: &mdbv1.ExternalAccessConfiguration{
-										ExternalDomain: ptr.To("cluster2.domain"),
+										ExternalDomain: new("cluster2.domain"),
 									},
 								},
 								{
 									ClusterName: "cluster3",
 									Members:     2,
 									ExternalAccessConfiguration: &mdbv1.ExternalAccessConfiguration{
-										ExternalDomain: ptr.To("cluster3.domain"),
+										ExternalDomain: new("cluster3.domain"),
 									},
 								},
 							},
@@ -770,27 +771,27 @@ func TestCollectDeploymentsSnapshot(t *testing.T) {
 				},
 				&omv1.MongoDBOpsManager{
 					Spec: omv1.MongoDBOpsManagerSpec{
-						AppDB: omv1.AppDBSpec{
+						AppDB: &omv1.AppDBSpec{
 							ClusterSpecList: []mdbv1.ClusterSpecItem{
 								{
 									ClusterName: "cluster1",
 									Members:     3,
 									ExternalAccessConfiguration: &mdbv1.ExternalAccessConfiguration{
-										ExternalDomain: ptr.To("cluster1.domain"),
+										ExternalDomain: new("cluster1.domain"),
 									},
 								},
 								{
 									ClusterName: "cluster2",
 									Members:     2,
 									ExternalAccessConfiguration: &mdbv1.ExternalAccessConfiguration{
-										ExternalDomain: ptr.To("cluster2.domain"),
+										ExternalDomain: new("cluster2.domain"),
 									},
 								},
 								{
 									ClusterName: "cluster3",
 									Members:     2,
 									ExternalAccessConfiguration: &mdbv1.ExternalAccessConfiguration{
-										ExternalDomain: ptr.To("cluster3.domain"),
+										ExternalDomain: new("cluster3.domain"),
 									},
 								},
 							},
@@ -940,6 +941,266 @@ func TestCollectDeploymentsSnapshot(t *testing.T) {
 					"IsRunningEnterpriseImage": true,
 					"operatorID":               testOperatorUUID,
 					"type":                     "OpsManager",
+				},
+			},
+		},
+		"external appdb test": {
+			objects: []client.Object{
+				&mdbv1.MongoDB{
+					Spec: mdbv1.MongoDbSpec{
+						DbCommonSpec: mdbv1.DbCommonSpec{
+							ResourceType: mdbv1.ReplicaSet,
+							Role:         "AppDB",
+							Backup: &mdbv1.Backup{
+								Mode: "enabled",
+							},
+						},
+					},
+					ObjectMeta: metav1.ObjectMeta{
+						UID:       "ext-appdb-mdb-backup-none-uid",
+						Name:      "om-ext-appdb-backup-none-db",
+						Namespace: "test-ns",
+					},
+				},
+				&omv1.MongoDBOpsManager{
+					Spec: omv1.MongoDBOpsManagerSpec{
+						Topology: "Single",
+						ExternalAppDBRef: &omv1.ExternalAppDBRef{
+							Name: "om-ext-appdb-backup-none-db",
+							Kind: "MongoDB",
+						},
+					},
+					ObjectMeta: metav1.ObjectMeta{
+						UID:       "ext-appdb-om-backup-none-uid",
+						Name:      "om-ext-appdb-backup-none",
+						Namespace: "test-ns",
+					},
+				},
+				&mdbv1.MongoDB{
+					Spec: mdbv1.MongoDbSpec{
+						DbCommonSpec: mdbv1.DbCommonSpec{
+							ResourceType: mdbv1.ReplicaSet,
+							Role:         "AppDB",
+							ExternalAccessConfiguration: &mdbv1.ExternalAccessConfiguration{
+								ExternalDomain: new("some.custom.domain"),
+							},
+							Backup: &mdbv1.Backup{
+								Mode: "disabled",
+							},
+						},
+					},
+					ObjectMeta: metav1.ObjectMeta{
+						UID:       "ext-appdb-mdb-backup-uniform-uid",
+						Name:      "om-ext-appdb-backup-uniform-db",
+						Namespace: "test-ns",
+					},
+				},
+				&omv1.MongoDBOpsManager{
+					Spec: omv1.MongoDBOpsManagerSpec{
+						Topology: "Single",
+						ExternalAppDBRef: &omv1.ExternalAppDBRef{
+							Name: "om-ext-appdb-backup-uniform-db",
+							Kind: "MongoDB",
+						},
+					},
+					ObjectMeta: metav1.ObjectMeta{
+						UID:       "ext-appdb-om-backup-uniform-uid",
+						Name:      "om-ext-appdb-backup-uniform",
+						Namespace: "test-ns",
+					},
+				},
+				&mdbmulti.MongoDBMultiCluster{
+					Spec: mdbmulti.MongoDBMultiSpec{
+						DbCommonSpec: mdbv1.DbCommonSpec{
+							ResourceType: mdbv1.ReplicaSet,
+							Role:         "AppDB",
+							Backup: &mdbv1.Backup{
+								Mode: "enabled",
+							},
+						},
+						ClusterSpecList: []mdbv1.ClusterSpecItem{
+							{ClusterName: "cluster1", Members: 3},
+							{ClusterName: "cluster2", Members: 3},
+							{ClusterName: "cluster3", Members: 3},
+						},
+					},
+					ObjectMeta: metav1.ObjectMeta{
+						UID:       "ext-appdb-mdbm-clusters-uid",
+						Name:      "om-ext-appdb-mdbm-clusters-db",
+						Namespace: "test-ns",
+					},
+				},
+				&omv1.MongoDBOpsManager{
+					Spec: omv1.MongoDBOpsManagerSpec{
+						Topology: "Single",
+						ExternalAppDBRef: &omv1.ExternalAppDBRef{
+							Name: "om-ext-appdb-mdbm-clusters-db",
+							Kind: "MongoDBMultiCluster",
+						},
+					},
+					ObjectMeta: metav1.ObjectMeta{
+						UID:       "ext-appdb-om-mdbm-clusters-uid",
+						Name:      "om-ext-appdb-mdbm-clusters",
+						Namespace: "test-ns",
+					},
+				},
+				&mdbmulti.MongoDBMultiCluster{
+					Spec: mdbmulti.MongoDBMultiSpec{
+						DbCommonSpec: mdbv1.DbCommonSpec{
+							ResourceType: mdbv1.ReplicaSet,
+							Role:         "AppDB",
+							ExternalAccessConfiguration: &mdbv1.ExternalAccessConfiguration{
+								ExternalDomain: new("some.default.domain"),
+							},
+							Backup: &mdbv1.Backup{
+								Mode: "terminated",
+							},
+						},
+						ClusterSpecList: []mdbv1.ClusterSpecItem{
+							{ClusterName: "cluster1", Members: 3, ExternalAccessConfiguration: &mdbv1.ExternalAccessConfiguration{ExternalDomain: new("cluster1.domain")}},
+							{ClusterName: "cluster2", Members: 3, ExternalAccessConfiguration: &mdbv1.ExternalAccessConfiguration{ExternalDomain: new("cluster2.domain")}},
+						},
+					},
+					ObjectMeta: metav1.ObjectMeta{
+						UID:       "ext-appdb-mdbm-mixed-terminated-uid",
+						Name:      "om-ext-appdb-mdbm-mixed-terminated-db",
+						Namespace: "test-ns",
+					},
+				},
+				&omv1.MongoDBOpsManager{
+					Spec: omv1.MongoDBOpsManagerSpec{
+						Topology: "Single",
+						ExternalAppDBRef: &omv1.ExternalAppDBRef{
+							Name: "om-ext-appdb-mdbm-mixed-terminated-db",
+							Kind: "MongoDBMultiCluster",
+						},
+					},
+					ObjectMeta: metav1.ObjectMeta{
+						UID:       "ext-appdb-om-mdbm-mixed-terminated-uid",
+						Name:      "om-ext-appdb-mdbm-mixed-terminated",
+						Namespace: "test-ns",
+					},
+				},
+				&omv1.MongoDBOpsManager{
+					Spec: omv1.MongoDBOpsManagerSpec{
+						Topology: "Single",
+						ExternalAppDBRef: &omv1.ExternalAppDBRef{
+							Name: "non-existent-db",
+							Kind: "MongoDB",
+						},
+					},
+					ObjectMeta: metav1.ObjectMeta{
+						UID:       "ext-appdb-om-not-found-uid",
+						Name:      "om-ext-appdb-not-found",
+						Namespace: "test-ns",
+					},
+				},
+			},
+			expectedEventsWithProperties: []map[string]any{
+				{
+					"deploymentUID":            "ext-appdb-mdb-backup-none-uid",
+					"role":                     "AppDB",
+					"operatorID":               testOperatorUUID,
+					"architecture":             string(architectures.NonStatic),
+					"isMultiCluster":           false,
+					"type":                     string(mdbv1.ReplicaSet),
+					"IsRunningEnterpriseImage": false,
+					"externalDomains":          ExternalDomainNone,
+					"customRoles":              CustomRoleNone,
+					"authenticationModeSCRAM":  true,
+				},
+				{
+					"deploymentUID":            "ext-appdb-mdb-backup-uniform-uid",
+					"role":                     "AppDB",
+					"operatorID":               testOperatorUUID,
+					"architecture":             string(architectures.NonStatic),
+					"isMultiCluster":           false,
+					"type":                     string(mdbv1.ReplicaSet),
+					"IsRunningEnterpriseImage": false,
+					"externalDomains":          ExternalDomainUniform,
+					"customRoles":              CustomRoleNone,
+					"authenticationModeSCRAM":  true,
+				},
+				{
+					"deploymentUID":            "ext-appdb-mdbm-clusters-uid",
+					"role":                     "AppDB",
+					"operatorID":               testOperatorUUID,
+					"architecture":             string(architectures.NonStatic),
+					"isMultiCluster":           true,
+					"type":                     string(mdbv1.ReplicaSet),
+					"IsRunningEnterpriseImage": false,
+					"externalDomains":          ExternalDomainNone,
+					"customRoles":              CustomRoleNone,
+					"authenticationModeSCRAM":  true,
+					"databaseClusters":         float64(3),
+				},
+				{
+					"deploymentUID":            "ext-appdb-om-backup-none-uid",
+					"operatorID":               testOperatorUUID,
+					"architecture":             string(architectures.NonStatic),
+					"isMultiCluster":           false,
+					"type":                     "OpsManager",
+					"IsRunningEnterpriseImage": true,
+					"externalAppDB":            "MongoDB",
+					"appDBBackupMode":          "enabled",
+					"externalDomains":          ExternalDomainNone,
+				},
+				{
+					"deploymentUID":            "ext-appdb-om-backup-uniform-uid",
+					"operatorID":               testOperatorUUID,
+					"architecture":             string(architectures.NonStatic),
+					"isMultiCluster":           false,
+					"type":                     "OpsManager",
+					"IsRunningEnterpriseImage": true,
+					"externalAppDB":            "MongoDB",
+					"appDBBackupMode":          "disabled",
+					"externalDomains":          ExternalDomainUniform,
+				},
+				{
+					"deploymentUID":            "ext-appdb-om-mdbm-clusters-uid",
+					"operatorID":               testOperatorUUID,
+					"architecture":             string(architectures.NonStatic),
+					"isMultiCluster":           false,
+					"type":                     "OpsManager",
+					"IsRunningEnterpriseImage": true,
+					"externalAppDB":            "MongoDBMultiCluster",
+					"appDBBackupMode":          "enabled",
+					"externalDomains":          ExternalDomainNone,
+					"appDBClusters":            float64(3),
+				},
+				{
+					"deploymentUID":            "ext-appdb-mdbm-mixed-terminated-uid",
+					"role":                     "AppDB",
+					"operatorID":               testOperatorUUID,
+					"architecture":             string(architectures.NonStatic),
+					"isMultiCluster":           true,
+					"type":                     string(mdbv1.ReplicaSet),
+					"IsRunningEnterpriseImage": false,
+					"externalDomains":          ExternalDomainMixed,
+					"customRoles":              CustomRoleNone,
+					"authenticationModeSCRAM":  true,
+					"databaseClusters":         float64(2),
+				},
+				{
+					"deploymentUID":            "ext-appdb-om-mdbm-mixed-terminated-uid",
+					"operatorID":               testOperatorUUID,
+					"architecture":             string(architectures.NonStatic),
+					"isMultiCluster":           false,
+					"type":                     "OpsManager",
+					"IsRunningEnterpriseImage": true,
+					"externalAppDB":            "MongoDBMultiCluster",
+					"appDBBackupMode":          "terminated",
+					"externalDomains":          ExternalDomainMixed,
+					"appDBClusters":            float64(2),
+				},
+				{
+					"deploymentUID":            "ext-appdb-om-not-found-uid",
+					"operatorID":               testOperatorUUID,
+					"architecture":             string(architectures.NonStatic),
+					"isMultiCluster":           false,
+					"type":                     "OpsManager",
+					"IsRunningEnterpriseImage": true,
+					"externalAppDB":            "MongoDB",
 				},
 			},
 		},
@@ -1127,7 +1388,7 @@ func TestCollectDeploymentsSnapshot(t *testing.T) {
 			ctx := context.Background()
 
 			beforeCallTimestamp := time.Now()
-			events := collectDeploymentsSnapshot(ctx, mgr, testOperatorUUID, testDatabaseStaticImage, testDatabaseNonStaticImage)
+			events := collectDeploymentsSnapshot(ctx, mgr, testOperatorUUID, testDatabaseStaticImage, testDatabaseNonStaticImage, architectures.NonStatic)
 			afterCallTimestamp := time.Now()
 
 			require.Len(t, events, len(test.expectedEventsWithProperties), "expected and collected events count don't match")
@@ -1171,47 +1432,77 @@ func (m *MockClient) Get(ctx context.Context, key client.ObjectKey, obj client.O
 	return m.MockGet(ctx, key, obj, opts...)
 }
 
-func TestAddCommunityEvents(t *testing.T) {
-	operatorUUID := "test-operator-uuid"
-
-	// Those 2 cases are when a customer uses Community reconciler to deploy enterprise or community MDB image
-	testCases := []struct {
-		name         string
-		mongodbImage string
-		isEnterprise bool
-	}{
-		{
-			name:         "With community image",
-			mongodbImage: "mongodb-community-server",
-			isEnterprise: false,
-		},
-		{
-			name:         "With enterprise image",
-			mongodbImage: "mongodb-enterprise-server",
-			isEnterprise: true,
+func communityItemWithMongodImage(uid, name, image string) mcov1.MongoDBCommunity {
+	item := mcov1.MongoDBCommunity{
+		ObjectMeta: metav1.ObjectMeta{
+			UID:  types.UID(uid),
+			Name: name,
 		},
 	}
-
-	now := time.Now()
-
-	for _, tc := range testCases {
-		t.Run("With community resources", func(t *testing.T) {
-			communityList := &mcov1.MongoDBCommunityList{
-				Items: []mcov1.MongoDBCommunity{
-					{
-						ObjectMeta: metav1.ObjectMeta{
-							UID:  types.UID("community-1"),
-							Name: "test-community-1",
-						},
-					},
-					{
-						ObjectMeta: metav1.ObjectMeta{
-							UID:  types.UID("community-2"),
-							Name: "test-community-2",
+	if image != "" {
+		item.Spec.StatefulSetConfiguration = v1.StatefulSetConfiguration{
+			SpecWrapper: v1.StatefulSetSpecWrapper{
+				Spec: appsv1.StatefulSetSpec{
+					Template: corev1.PodTemplateSpec{
+						Spec: corev1.PodSpec{
+							Containers: []corev1.Container{
+								{Name: "mongod", Image: image},
+							},
 						},
 					},
 				},
-			}
+			},
+		}
+	}
+	return item
+}
+
+func TestAddCommunityEvents(t *testing.T) {
+	operatorUUID := "test-operator-uuid"
+	now := time.Now()
+
+	testCases := []struct {
+		name         string
+		items        []mcov1.MongoDBCommunity
+		isEnterprise []bool
+	}{
+		{
+			name: "No container image override defaults to community (not enterprise)",
+			items: []mcov1.MongoDBCommunity{
+				communityItemWithMongodImage("community-1", "test-community-1", ""),
+				communityItemWithMongodImage("community-2", "test-community-2", ""),
+			},
+			isEnterprise: []bool{false, false},
+		},
+		{
+			name: "Explicit enterprise image override reports enterprise",
+			items: []mcov1.MongoDBCommunity{
+				communityItemWithMongodImage("community-1", "test-community-1", "mongodb-enterprise-server:7.0"),
+				communityItemWithMongodImage("community-2", "test-community-2", "mongodb-enterprise-server:7.0"),
+			},
+			isEnterprise: []bool{true, true},
+		},
+		{
+			name: "Explicit community image override reports non-enterprise",
+			items: []mcov1.MongoDBCommunity{
+				communityItemWithMongodImage("community-1", "test-community-1", "mongodb-community-server:7.0"),
+				communityItemWithMongodImage("community-2", "test-community-2", "mongodb-community-server:7.0"),
+			},
+			isEnterprise: []bool{false, false},
+		},
+		{
+			name: "Mixed: one enterprise override, one default",
+			items: []mcov1.MongoDBCommunity{
+				communityItemWithMongodImage("community-1", "test-community-1", "mongodb-enterprise-server:7.0"),
+				communityItemWithMongodImage("community-2", "test-community-2", ""),
+			},
+			isEnterprise: []bool{true, false},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			communityList := &mcov1.MongoDBCommunityList{Items: tc.items}
 
 			mc := &MockClient{
 				MockList: func(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
@@ -1222,49 +1513,43 @@ func TestAddCommunityEvents(t *testing.T) {
 				},
 			}
 
-			events := addCommunityEvents(context.Background(), mc, operatorUUID, tc.mongodbImage, now)
+			events := addCommunityEvents(context.Background(), mc, operatorUUID, now)
 
-			assert.Len(t, events, 2, "Should return 2 events for 2 community resources")
-
-			assert.Equal(t, now, events[0].Timestamp)
-			assert.Equal(t, Deployments, events[0].Source)
-			assert.Equal(t, "community-1", events[0].Properties["deploymentUID"])
-			assert.Equal(t, operatorUUID, events[0].Properties["operatorID"])
-			assert.Equal(t, false, events[0].Properties["isMultiCluster"])
-			assert.Equal(t, "Community", events[0].Properties["type"])
-			assert.Equal(t, tc.isEnterprise, events[0].Properties["IsRunningEnterpriseImage"])
-
-			assert.Equal(t, "community-2", events[1].Properties["deploymentUID"])
-			assert.Equal(t, tc.isEnterprise, events[1].Properties["IsRunningEnterpriseImage"])
-		})
-
-		t.Run("With list error", func(t *testing.T) {
-			mc := &MockClient{
-				MockList: func(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
-					return errors.New("list error")
-				},
+			assert.Len(t, events, len(tc.items), "Should return one event per community resource")
+			for i, event := range events {
+				assert.Equal(t, now, event.Timestamp)
+				assert.Equal(t, Deployments, event.Source)
+				assert.Equal(t, string(tc.items[i].UID), event.Properties["deploymentUID"])
+				assert.Equal(t, operatorUUID, event.Properties["operatorID"])
+				assert.Equal(t, false, event.Properties["isMultiCluster"])
+				assert.Equal(t, "Community", event.Properties["type"])
+				assert.Equal(t, tc.isEnterprise[i], event.Properties["IsRunningEnterpriseImage"])
 			}
-
-			events := addCommunityEvents(context.Background(), mc, operatorUUID, tc.mongodbImage, now)
-
-			assert.Empty(t, events, "Should return empty slice on list error")
-		})
-
-		t.Run("With empty list", func(t *testing.T) {
-			mc := &MockClient{
-				MockList: func(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
-					if l, ok := list.(*mcov1.MongoDBCommunityList); ok {
-						*l = mcov1.MongoDBCommunityList{}
-					}
-					return nil
-				},
-			}
-
-			events := addCommunityEvents(context.Background(), mc, operatorUUID, tc.mongodbImage, now)
-
-			assert.Empty(t, events, "Should return empty slice for empty community list")
 		})
 	}
+
+	t.Run("With list error", func(t *testing.T) {
+		mc := &MockClient{
+			MockList: func(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+				return errors.New("list error")
+			},
+		}
+		events := addCommunityEvents(context.Background(), mc, operatorUUID, now)
+		assert.Empty(t, events, "Should return empty slice on list error")
+	})
+
+	t.Run("With empty list", func(t *testing.T) {
+		mc := &MockClient{
+			MockList: func(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+				if l, ok := list.(*mcov1.MongoDBCommunityList); ok {
+					*l = mcov1.MongoDBCommunityList{}
+				}
+				return nil
+			},
+		}
+		events := addCommunityEvents(context.Background(), mc, operatorUUID, now)
+		assert.Empty(t, events, "Should return empty slice for empty community list")
+	})
 }
 
 func TestAddSearchEvents(t *testing.T) {
@@ -1278,7 +1563,7 @@ func TestAddSearchEvents(t *testing.T) {
 	testCases := []struct {
 		name        string
 		searchItems []searchv1.MongoDBSearch
-		events      []DeploymentUsageSnapshotProperties
+		events      []SearchDeploymentUsageSnapshotProperties
 		sources     map[reflect.Type][]client.Object
 	}{
 		{
@@ -1286,13 +1571,15 @@ func TestAddSearchEvents(t *testing.T) {
 			searchItems: []searchv1.MongoDBSearch{
 				{ObjectMeta: metav1.ObjectMeta{UID: types.UID("search-external"), Name: "search-external", Namespace: "default"}, Spec: searchv1.MongoDBSearchSpec{Source: &searchv1.MongoDBSource{ExternalMongoDBSource: &searchv1.ExternalMongoDBSource{}}}},
 			},
-			events: []DeploymentUsageSnapshotProperties{{
-				DeploymentUID:            "search-external",
-				OperatorID:               operatorUUID,
-				Architecture:             "external",
-				IsMultiCluster:           false,
-				Type:                     "Search",
-				IsRunningEnterpriseImage: false,
+			events: []SearchDeploymentUsageSnapshotProperties{{
+				DeploymentUsageSnapshotProperties: DeploymentUsageSnapshotProperties{
+					DeploymentUID:            "search-external",
+					OperatorID:               operatorUUID,
+					Architecture:             "external",
+					IsMultiCluster:           false,
+					Type:                     "Search",
+					IsRunningEnterpriseImage: false,
+				},
 			}},
 		},
 		{
@@ -1301,12 +1588,30 @@ func TestAddSearchEvents(t *testing.T) {
 				{ObjectMeta: metav1.ObjectMeta{UID: types.UID("search-static"), Name: "search-static", Namespace: "default"}, Spec: searchv1.MongoDBSearchSpec{Source: &searchv1.MongoDBSource{MongoDBResourceRef: &userv1.MongoDBResourceRef{Name: "mdb-static"}}}},
 				{ObjectMeta: metav1.ObjectMeta{UID: types.UID("search-nonstatic"), Name: "search-nonstatic", Namespace: "default"}, Spec: searchv1.MongoDBSearchSpec{Source: &searchv1.MongoDBSource{MongoDBResourceRef: &userv1.MongoDBResourceRef{Name: "mdb-nonstatic"}}}},
 			},
-			events: []DeploymentUsageSnapshotProperties{
-				{DeploymentUID: "search-static", OperatorID: operatorUUID, Architecture: string(architectures.Static), IsMultiCluster: false, Type: "Search", IsRunningEnterpriseImage: true},
-				{DeploymentUID: "search-nonstatic", OperatorID: operatorUUID, Architecture: string(architectures.NonStatic), IsMultiCluster: false, Type: "Search", IsRunningEnterpriseImage: true},
+			events: []SearchDeploymentUsageSnapshotProperties{
+				{
+					DeploymentUsageSnapshotProperties: DeploymentUsageSnapshotProperties{
+						DeploymentUID:            "search-static",
+						OperatorID:               operatorUUID,
+						Architecture:             string(architectures.Static),
+						IsMultiCluster:           false,
+						Type:                     "Search",
+						IsRunningEnterpriseImage: true,
+					},
+				},
+				{
+					DeploymentUsageSnapshotProperties: DeploymentUsageSnapshotProperties{
+						DeploymentUID:            "search-nonstatic",
+						OperatorID:               operatorUUID,
+						Architecture:             string(architectures.NonStatic),
+						IsMultiCluster:           false,
+						Type:                     "Search",
+						IsRunningEnterpriseImage: true,
+					},
+				},
 			},
 			sources: map[reflect.Type][]client.Object{
-				reflect.TypeOf(&mdbv1.MongoDB{}): {mdbStatic, mdbNonStatic},
+				reflect.TypeFor[*mdbv1.MongoDB](): {mdbStatic, mdbNonStatic},
 			},
 		},
 		{
@@ -1314,9 +1619,63 @@ func TestAddSearchEvents(t *testing.T) {
 			searchItems: []searchv1.MongoDBSearch{
 				{ObjectMeta: metav1.ObjectMeta{UID: types.UID("search-community"), Name: "search-community", Namespace: "default"}, Spec: searchv1.MongoDBSearchSpec{Source: &searchv1.MongoDBSource{MongoDBResourceRef: &userv1.MongoDBResourceRef{Name: "community-db"}}}},
 			},
-			events: []DeploymentUsageSnapshotProperties{{DeploymentUID: "search-community", OperatorID: operatorUUID, Architecture: "static", IsMultiCluster: false, Type: "Search", IsRunningEnterpriseImage: false}},
+			events: []SearchDeploymentUsageSnapshotProperties{{
+				DeploymentUsageSnapshotProperties: DeploymentUsageSnapshotProperties{
+					DeploymentUID:            "search-community",
+					OperatorID:               operatorUUID,
+					Architecture:             "static",
+					IsMultiCluster:           false,
+					Type:                     "Search",
+					IsRunningEnterpriseImage: false,
+				},
+			}},
 			sources: map[reflect.Type][]client.Object{
-				reflect.TypeOf(&mcov1.MongoDBCommunity{}): {community},
+				reflect.TypeFor[*mcov1.MongoDBCommunity](): {community},
+			},
+		},
+		{
+			name: "Auto embedding",
+			searchItems: []searchv1.MongoDBSearch{
+				{
+					ObjectMeta: metav1.ObjectMeta{UID: types.UID("search-auto-embedding-enabled"), Name: "search-auto-embedding-enabled", Namespace: "default"},
+					Spec: searchv1.MongoDBSearchSpec{
+						Source:        &searchv1.MongoDBSource{MongoDBResourceRef: &userv1.MongoDBResourceRef{Name: "mdb-static"}},
+						AutoEmbedding: &searchv1.EmbeddingConfig{},
+					},
+				},
+				{
+					ObjectMeta: metav1.ObjectMeta{UID: types.UID("search-auto-embedding-disabled"), Name: "search-auto-embedding-disabled", Namespace: "default"},
+					Spec: searchv1.MongoDBSearchSpec{
+						Source: &searchv1.MongoDBSource{MongoDBResourceRef: &userv1.MongoDBResourceRef{Name: "mdb-nonstatic"}},
+					},
+				},
+			},
+			events: []SearchDeploymentUsageSnapshotProperties{
+				{
+					DeploymentUsageSnapshotProperties: DeploymentUsageSnapshotProperties{
+						DeploymentUID:            "search-auto-embedding-enabled",
+						OperatorID:               operatorUUID,
+						Architecture:             string(architectures.Static),
+						IsMultiCluster:           false,
+						Type:                     "Search",
+						IsRunningEnterpriseImage: true,
+					},
+					IsAutoEmbeddingEnabled: true,
+				},
+				{
+					DeploymentUsageSnapshotProperties: DeploymentUsageSnapshotProperties{
+						DeploymentUID:            "search-auto-embedding-disabled",
+						OperatorID:               operatorUUID,
+						Architecture:             string(architectures.NonStatic),
+						IsMultiCluster:           false,
+						Type:                     "Search",
+						IsRunningEnterpriseImage: true,
+					},
+					IsAutoEmbeddingEnabled: false,
+				},
+			},
+			sources: map[reflect.Type][]client.Object{
+				reflect.TypeFor[*mdbv1.MongoDB](): {mdbStatic, mdbNonStatic},
 			},
 		},
 		{
@@ -1324,12 +1683,12 @@ func TestAddSearchEvents(t *testing.T) {
 			searchItems: []searchv1.MongoDBSearch{
 				{ObjectMeta: metav1.ObjectMeta{UID: types.UID("search-missing"), Name: "search-missing", Namespace: "default"}, Spec: searchv1.MongoDBSearchSpec{Source: &searchv1.MongoDBSource{MongoDBResourceRef: &userv1.MongoDBResourceRef{Name: "does-not-exist"}}}},
 			},
-			events: []DeploymentUsageSnapshotProperties{},
+			events: []SearchDeploymentUsageSnapshotProperties{},
 		},
 		{
 			name:        "No search resources",
 			searchItems: []searchv1.MongoDBSearch{},
-			events:      []DeploymentUsageSnapshotProperties{},
+			events:      []SearchDeploymentUsageSnapshotProperties{},
 		},
 	}
 
@@ -1357,7 +1716,7 @@ func TestAddSearchEvents(t *testing.T) {
 				},
 			}
 
-			events := addSearchEvents(context.Background(), mc, operatorUUID, now)
+			events := addSearchEvents(context.Background(), mc, operatorUUID, architectures.NonStatic, now)
 			expectedEvents := make([]Event, len(tc.events))
 			for i, event := range tc.events {
 				expectedEvents[i] = *createEvent(event, now, Deployments)
@@ -1373,7 +1732,27 @@ func TestCollectOperatorSnapshot(t *testing.T) {
 		memberClusterMap map[string]ConfigClient
 		expectedProps    OperatorUsageSnapshotProperties
 	}{
-		"single cluster": {
+		"single cluster (yaml install)": {
+			memberClusterMap: map[string]ConfigClient{},
+			expectedProps: OperatorUsageSnapshotProperties{
+				OperatorID:           testOperatorUUID,
+				OperatorType:         MEKO,
+				OperatorArchitecture: runtime.GOARCH,
+				OperatorOS:           runtime.GOOS,
+				OperatorInstaller:    "yaml",
+			},
+		},
+		"single cluster (helm install)": {
+			memberClusterMap: map[string]ConfigClient{},
+			expectedProps: OperatorUsageSnapshotProperties{
+				OperatorID:           testOperatorUUID,
+				OperatorType:         MEKO,
+				OperatorArchitecture: runtime.GOARCH,
+				OperatorOS:           runtime.GOOS,
+				OperatorInstaller:    "helm",
+			},
+		},
+		"single cluster (no installer)": {
 			memberClusterMap: map[string]ConfigClient{},
 			expectedProps: OperatorUsageSnapshotProperties{
 				OperatorID:           testOperatorUUID,
@@ -1382,7 +1761,7 @@ func TestCollectOperatorSnapshot(t *testing.T) {
 				OperatorOS:           runtime.GOOS,
 			},
 		},
-		"multi cluster": {
+		"multi cluster (olm install)": {
 			memberClusterMap: map[string]ConfigClient{
 				"cluster1": &mockConfigClient{clusterUUID: "cluster-uuid-1"},
 				"cluster2": &mockConfigClient{clusterUUID: "cluster-uuid-2"},
@@ -1392,6 +1771,7 @@ func TestCollectOperatorSnapshot(t *testing.T) {
 				OperatorType:         MEKO,
 				OperatorArchitecture: runtime.GOARCH,
 				OperatorOS:           runtime.GOOS,
+				OperatorInstaller:    "olm",
 			},
 		},
 	}
@@ -1412,7 +1792,7 @@ func TestCollectOperatorSnapshot(t *testing.T) {
 
 			ctx := context.Background()
 
-			events := collectOperatorSnapshot(ctx, test.memberClusterMap, mgr, testOperatorUUID, "", "")
+			events := collectOperatorSnapshot(ctx, test.memberClusterMap, mgr, testOperatorUUID, test.expectedProps.OperatorInstaller)
 
 			require.Len(t, events, 1, "expected exactly one operator event")
 			event := events[0]
@@ -1424,6 +1804,7 @@ func TestCollectOperatorSnapshot(t *testing.T) {
 			assert.Equal(t, runtime.GOOS, event.Properties["operatorOS"])
 			assert.Equal(t, testOperatorUUID, event.Properties["operatorID"])
 			assert.Equal(t, string(MEKO), event.Properties["operatorType"])
+			assert.Equal(t, test.expectedProps.OperatorInstaller, event.Properties["operatorInstaller"])
 
 			assert.Contains(t, event.Properties, "kubernetesClusterID")
 			assert.Contains(t, event.Properties, "kubernetesClusterIDs")
@@ -1456,4 +1837,247 @@ func (m *mockConfigClient) GetAPIReader() client.Reader {
 
 	k8sClient := mock.NewEmptyFakeClientBuilder().WithObjects(kubeSystemNamespace).Build()
 	return k8sClient
+}
+
+func TestCollectDeploymentsSnapshotMigration(t *testing.T) {
+	startedAt := time.Now().Add(-10 * time.Minute)
+	completedAt := time.Now().Add(-2 * time.Minute)
+
+	tests := map[string]struct {
+		objects           []client.Object
+		totalEvents       int
+		migrationUID      string
+		validateMigration func(t *testing.T, props map[string]any)
+		validateAll       func(t *testing.T, events []Event)
+	}{
+		"no migration conditions": {
+			objects: []client.Object{
+				&mdbv1.MongoDB{
+					ObjectMeta: metav1.ObjectMeta{Name: "no-migration", UID: "no-migration-uid"},
+					Spec:       mdbv1.MongoDbSpec{DbCommonSpec: mdbv1.DbCommonSpec{ResourceType: mdbv1.ReplicaSet}},
+				},
+			},
+			totalEvents:  1,
+			migrationUID: "no-migration-uid",
+			validateMigration: func(t *testing.T, props map[string]any) {
+				t.Helper()
+				assert.NotContains(t, props, "migrationPhase")
+				assert.NotContains(t, props, "migrationStartedAt")
+				assert.NotContains(t, props, "externalMembersCount")
+			},
+		},
+		"active migration InProgress": {
+			objects: []client.Object{
+				&mdbv1.MongoDB{
+					ObjectMeta: metav1.ObjectMeta{Name: "active-migration", UID: "active-migration-uid"},
+					Spec: mdbv1.MongoDbSpec{
+						DbCommonSpec: mdbv1.DbCommonSpec{
+							ResourceType: mdbv1.ReplicaSet,
+						},
+						ExternalMembers: []mdbv1.ExternalMember{
+							{ProcessName: "rs0/vm1:27017", Hostname: "vm1:27017", Type: "mongod"},
+							{ProcessName: "rs0/vm2:27017", Hostname: "vm2:27017", Type: "mongod"},
+						},
+					},
+					Status: mdbv1.MongoDbStatus{
+						Conditions: []metav1.Condition{
+							{
+								Type:               "Migrating",
+								Status:             metav1.ConditionTrue,
+								Reason:             "InProgress",
+								LastTransitionTime: metav1.Time{Time: startedAt},
+							},
+						},
+					},
+				},
+			},
+			totalEvents:  1,
+			migrationUID: "active-migration-uid",
+			validateMigration: func(t *testing.T, props map[string]any) {
+				t.Helper()
+				assert.Equal(t, "InProgress", props["migrationPhase"])
+				assert.Equal(t, float64(2), props["externalMembersCount"])
+				assert.Equal(t, startedAt.UTC().Format(time.RFC3339), props["migrationStartedAt"],
+					"startedAt must be the exact condition transition instant, since duration is derived from it downstream")
+				assert.NotContains(t, props, "migrationCompletedAt")
+				assert.NotContains(t, props, "migrationDurationSeconds")
+			},
+		},
+		"active migration Extending": {
+			objects: []client.Object{
+				&mdbv1.MongoDB{
+					ObjectMeta: metav1.ObjectMeta{Name: "extending", UID: "extending-uid"},
+					Spec: mdbv1.MongoDbSpec{
+						DbCommonSpec: mdbv1.DbCommonSpec{
+							ResourceType: mdbv1.ReplicaSet,
+						},
+						ExternalMembers: []mdbv1.ExternalMember{
+							{ProcessName: "rs0/vm1:27017", Hostname: "vm1:27017", Type: "mongod"},
+						},
+					},
+					Status: mdbv1.MongoDbStatus{
+						Conditions: []metav1.Condition{
+							{
+								Type:               "Migrating",
+								Status:             metav1.ConditionTrue,
+								Reason:             "Extending",
+								LastTransitionTime: metav1.Time{Time: startedAt},
+							},
+						},
+					},
+				},
+			},
+			totalEvents:  1,
+			migrationUID: "extending-uid",
+			validateMigration: func(t *testing.T, props map[string]any) {
+				t.Helper()
+				assert.Equal(t, "Extending", props["migrationPhase"])
+				assert.Equal(t, float64(1), props["externalMembersCount"])
+			},
+		},
+		"completed migration": {
+			objects: []client.Object{
+				&mdbv1.MongoDB{
+					ObjectMeta: metav1.ObjectMeta{Name: "completed", UID: "completed-uid"},
+					Spec:       mdbv1.MongoDbSpec{DbCommonSpec: mdbv1.DbCommonSpec{ResourceType: mdbv1.ReplicaSet}},
+					Status: mdbv1.MongoDbStatus{
+						Conditions: []metav1.Condition{
+							{
+								Type:               "Migrating",
+								Status:             metav1.ConditionFalse,
+								Reason:             "MigrationComplete",
+								LastTransitionTime: metav1.Time{Time: completedAt},
+							},
+						},
+					},
+				},
+			},
+			totalEvents:  1,
+			migrationUID: "completed-uid",
+			validateMigration: func(t *testing.T, props map[string]any) {
+				t.Helper()
+				assert.Equal(t, "MigrationComplete", props["migrationPhase"])
+				assert.Equal(t, completedAt.UTC().Format(time.RFC3339), props["migrationCompletedAt"])
+				// The True->False transition re-stamps LastTransitionTime, so the start is not
+				// recoverable here; it comes from an earlier active snapshot.
+				assert.NotContains(t, props, "migrationStartedAt")
+				assert.NotContains(t, props, "migrationDurationSeconds")
+				assert.Equal(t, float64(0), props["externalMembersCount"])
+			},
+		},
+		"dry run Validating carries a start": {
+			objects: []client.Object{
+				&mdbv1.MongoDB{
+					ObjectMeta: metav1.ObjectMeta{Name: "validating", UID: "validating-uid"},
+					Spec: mdbv1.MongoDbSpec{
+						DbCommonSpec: mdbv1.DbCommonSpec{ResourceType: mdbv1.ReplicaSet},
+						ExternalMembers: []mdbv1.ExternalMember{
+							{ProcessName: "rs0/vm1:27017", Hostname: "vm1:27017", Type: "mongod"},
+						},
+					},
+					Status: mdbv1.MongoDbStatus{
+						Conditions: []metav1.Condition{
+							{
+								Type:               "Migrating",
+								Status:             metav1.ConditionTrue,
+								Reason:             "Validating",
+								LastTransitionTime: metav1.Time{Time: startedAt},
+							},
+						},
+					},
+				},
+			},
+			totalEvents:  1,
+			migrationUID: "validating-uid",
+			validateMigration: func(t *testing.T, props map[string]any) {
+				t.Helper()
+				assert.Equal(t, "Validating", props["migrationPhase"])
+				assert.Equal(t, startedAt.UTC().Format(time.RFC3339), props["migrationStartedAt"])
+				assert.Equal(t, float64(1), props["externalMembersCount"])
+			},
+		},
+		"False with a non-Complete reason emits nothing": {
+			objects: []client.Object{
+				&mdbv1.MongoDB{
+					ObjectMeta: metav1.ObjectMeta{Name: "other-false", UID: "other-false-uid"},
+					Spec:       mdbv1.MongoDbSpec{DbCommonSpec: mdbv1.DbCommonSpec{ResourceType: mdbv1.ReplicaSet}},
+					Status: mdbv1.MongoDbStatus{
+						Conditions: []metav1.Condition{
+							{
+								Type:               "Migrating",
+								Status:             metav1.ConditionFalse,
+								Reason:             "SomeFutureReason",
+								LastTransitionTime: metav1.Time{Time: completedAt},
+							},
+						},
+					},
+				},
+			},
+			totalEvents:  1,
+			migrationUID: "other-false-uid",
+			validateMigration: func(t *testing.T, props map[string]any) {
+				t.Helper()
+				assert.NotContains(t, props, "migrationPhase")
+				assert.NotContains(t, props, "migrationCompletedAt")
+				assert.NotContains(t, props, "externalMembersCount")
+			},
+		},
+		"mixed resources: one migrating, one not": {
+			objects: []client.Object{
+				&mdbv1.MongoDB{
+					ObjectMeta: metav1.ObjectMeta{Name: "migrating", UID: "migrating-uid"},
+					Spec:       mdbv1.MongoDbSpec{DbCommonSpec: mdbv1.DbCommonSpec{ResourceType: mdbv1.ReplicaSet}},
+					Status: mdbv1.MongoDbStatus{
+						Conditions: []metav1.Condition{
+							{
+								Type:               "Migrating",
+								Status:             metav1.ConditionTrue,
+								Reason:             "Pruning",
+								LastTransitionTime: metav1.Time{Time: startedAt},
+							},
+						},
+					},
+				},
+				&mdbv1.MongoDB{
+					ObjectMeta: metav1.ObjectMeta{Name: "not-migrating", UID: "not-migrating-uid"},
+					Spec:       mdbv1.MongoDbSpec{DbCommonSpec: mdbv1.DbCommonSpec{ResourceType: mdbv1.ReplicaSet}},
+				},
+			},
+			totalEvents:  2,
+			migrationUID: "migrating-uid",
+			validateMigration: func(t *testing.T, props map[string]any) {
+				t.Helper()
+				assert.Equal(t, "Pruning", props["migrationPhase"])
+			},
+			validateAll: func(t *testing.T, events []Event) {
+				t.Helper()
+				nonMigrating := findEventWithDeploymentUID(events, "not-migrating-uid")
+				require.NotNil(t, nonMigrating, "non-migrating resource should still produce a deployment event")
+				assert.NotContains(t, nonMigrating.Properties, "migrationPhase")
+				assert.NotContains(t, nonMigrating.Properties, "externalMembersCount")
+			},
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			k8sClient := mock.NewEmptyFakeClientBuilder().WithObjects(tc.objects...).Build()
+			mgr := mockClient.NewManagerWithClient(k8sClient)
+
+			events := collectDeploymentsSnapshot(context.Background(), mgr, testOperatorUUID, testDatabaseStaticImage, testDatabaseNonStaticImage, architectures.NonStatic)
+
+			require.Len(t, events, tc.totalEvents)
+			if tc.validateMigration != nil {
+				event := findEventWithDeploymentUID(events, tc.migrationUID)
+				require.NotNilf(t, event, "event with deploymentUID %s not found", tc.migrationUID)
+				assert.Equal(t, Deployments, event.Source)
+				tc.validateMigration(t, event.Properties)
+			}
+			if tc.validateAll != nil {
+				tc.validateAll(t, events)
+			}
+		})
+	}
 }

@@ -2,13 +2,13 @@ import glob
 import os
 import re
 import subprocess
-import uuid
+import tempfile
+import time
 from typing import Dict, List, Optional, Tuple
 
 from tests import test_logger
 from tests.constants import (
     DEFAULT_HELM_CHART_PATH_ENV_VAR_NAME,
-    OCI_HELM_REGION_ENV_VAR_NAME,
     OCI_HELM_REGISTRY_ENV_VAR_NAME,
     OCI_HELM_VERSION_ENV_VAR_NAME,
 )
@@ -17,7 +17,27 @@ logger = test_logger.get_test_logger(__name__)
 
 # LOCAL_CRDS_DIR is the dir where local helm chart's CRDs are copied in tests image
 LOCAL_CRDS_DIR = "helm_chart/crds"
-OCI_HELM_REGISTRY_ECR = "268558157000.dkr.ecr.us-east-1.amazonaws.com"
+HELM_REPO_ADD_MAX_ATTEMPTS = 2
+HELM_REPO_ADD_RETRY_DELAY_SECONDS = 5
+TRANSIENT_HELM_REPO_ERRORS = (
+    "context deadline exceeded",
+    "client.timeout exceeded",
+    "tls handshake timeout",
+    "i/o timeout",
+    "connection reset by peer",
+    "unexpected eof",
+)
+
+HELM_INSTALL_ATTEMPTS = 3
+HELM_INSTALL_RETRY_DELAY_SECONDS = 10
+# Network errors seen when fetching a chart from a public repo, worth retrying
+TRANSIENT_HELM_ERRORS = (
+    "context deadline exceeded",
+    "Client.Timeout",
+    "i/o timeout",
+    "connection reset",
+    "unexpected EOF",
+)
 
 
 def helm_template(
@@ -34,10 +54,11 @@ def helm_template(
         command_args.append("--show-only")
         command_args.append(templates)
 
+    helm_chart_path = helm_chart_path or "helm_chart"
     args = ("helm", "template", *command_args, helm_chart_path)
     logger.info(" ".join(args))
 
-    yaml_file_name = "{}.yaml".format(str(uuid.uuid4()))
+    _, yaml_file_name = tempfile.mkstemp(suffix=".yaml")
     with open(yaml_file_name, "w") as output:
         process_run_and_check(" ".join(args), stdout=output, check=True, shell=True)
 
@@ -53,6 +74,7 @@ def helm_install(
     custom_operator_version: Optional[str] = None,
 ):
     command_args = _create_helm_args(helm_args, helm_options)
+    helm_chart_path = helm_chart_path or "helm_chart"
     args = [
         "helm",
         "upgrade",
@@ -107,16 +129,23 @@ def helm_install_from_chart(
 
     helm_repo_add(custom_repo[0], custom_repo[1])
 
-    try:
-        # In shared clusters (Kops: e2e) multiple simultaneous cert-manager
-        # installations will fail. We tolerate errors in those cases.
-        process_run_and_check(args, capture_output=True)
-    except subprocess.CalledProcessError as exc:
-        stderr = exc.stderr.decode("utf-8")
-        if "release: already exists" in stderr or "Error: UPGRADE FAILED: another operation" in stderr:
-            logger.info(f"Helm chart '{chart}' already installed in cluster.")
-        else:
-            raise
+    for attempt in range(1, HELM_INSTALL_ATTEMPTS + 1):
+        try:
+            # In shared clusters (Kops: e2e) multiple simultaneous cert-manager
+            # installations will fail. We tolerate errors in those cases.
+            process_run_and_check(args, capture_output=True)
+            return
+        except subprocess.CalledProcessError as exc:
+            stderr = exc.stderr.decode("utf-8")
+            if "release: already exists" in stderr or "Error: UPGRADE FAILED: another operation" in stderr:
+                logger.info(f"Helm chart '{chart}' already installed in cluster.")
+                return
+            if attempt == HELM_INSTALL_ATTEMPTS or not any(e in stderr for e in TRANSIENT_HELM_ERRORS):
+                raise
+            logger.warning(
+                f"Helm install of '{chart}' hit a transient error, retrying ({attempt}/{HELM_INSTALL_ATTEMPTS})"
+            )
+            time.sleep(HELM_INSTALL_RETRY_DELAY_SECONDS * attempt)
 
 
 def helm_repo_add(repo_name: str, url: str):
@@ -125,7 +154,29 @@ def helm_repo_add(repo_name: str, url: str):
     """
     helm_repo = f"helm repo add {repo_name} {url}".split()
     logger.info(helm_repo)
-    process_run_and_check(helm_repo, capture_output=True)
+    for attempt in range(1, HELM_REPO_ADD_MAX_ATTEMPTS + 1):
+        try:
+            process_run_and_check(helm_repo, capture_output=True)
+            if attempt > 1:
+                logger.info(f"Helm repository {repo_name} added on retry {attempt}/{HELM_REPO_ADD_MAX_ATTEMPTS}.")
+            return
+        except subprocess.CalledProcessError as exc:
+            error_output = "\n".join(
+                output.decode("utf-8", errors="replace") if isinstance(output, bytes) else output
+                for output in (exc.stdout, exc.stderr)
+                if output
+            )
+            lowered_output = error_output.lower()
+            is_transient = any(error in lowered_output for error in TRANSIENT_HELM_REPO_ERRORS)
+            if not is_transient or attempt == HELM_REPO_ADD_MAX_ATTEMPTS:
+                raise
+
+            logger.warning(
+                f"Transient failure adding Helm repository {repo_name} "
+                f"(attempt {attempt}/{HELM_REPO_ADD_MAX_ATTEMPTS}); "
+                f"retrying in {HELM_REPO_ADD_RETRY_DELAY_SECONDS}s: {error_output.strip()}"
+            )
+            time.sleep(HELM_REPO_ADD_RETRY_DELAY_SECONDS)
 
 
 def process_run_and_check(args, **kwargs):
@@ -176,7 +227,8 @@ def helm_registry_login_to_ecr(helm_registry: str, region: str):
 
         # Close the stdout stream of aws_proc in the parent process
         # to prevent resource leakage (only needed if you plan to do more processing)
-        aws_proc.stdout.close()
+        if aws_proc.stdout:
+            aws_proc.stdout.close()
 
         # Wait for the Helm command (helm_proc) to finish and capture its output
         helm_stdout, helm_stderr = helm_proc.communicate()
@@ -297,17 +349,17 @@ def _create_helm_args(helm_args: Dict[str, str], helm_options: Optional[List[str
 def helm_chart_path_and_version(helm_chart_path: str, operator_version: str) -> tuple[str, str]:
     # if helm_chart_path is not passed, use the default value from DEFAULT_HELM_CHART_PATH
     if not helm_chart_path:
-        helm_chart_path = os.getenv(DEFAULT_HELM_CHART_PATH_ENV_VAR_NAME)
+        helm_chart_path = os.getenv(DEFAULT_HELM_CHART_PATH_ENV_VAR_NAME, "")
 
     if helm_chart_path.startswith("oci://"):
         # If operator_version is not passed, we want to install the current version.
         if not operator_version:
-            operator_version = os.environ.get(OCI_HELM_VERSION_ENV_VAR_NAME)
+            operator_version = os.environ.get(OCI_HELM_VERSION_ENV_VAR_NAME, "")
 
-        registry = os.environ.get(OCI_HELM_REGISTRY_ENV_VAR_NAME)
+        registry = os.environ.get(OCI_HELM_REGISTRY_ENV_VAR_NAME, "")
         # If ECR we need to login first to the OCI container registry
-        if registry == OCI_HELM_REGISTRY_ECR:
-            region = os.environ.get(OCI_HELM_REGION_ENV_VAR_NAME)
+        if registry and ".ecr." in registry and registry.endswith(".amazonaws.com"):
+            region = registry.split(".")[3]
             try:
                 helm_registry_login_to_ecr(registry, region)
             except Exception as e:

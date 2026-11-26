@@ -1,22 +1,25 @@
 package stringutil
 
-import "strings"
-
-// Ref is a convenience function which returns
-// a reference to the provided string
-func Ref(s string) *string {
-	return &s
-}
+import (
+	"net/url"
+	"slices"
+	"strings"
+)
 
 // Contains returns true if there is at least one string in `slice`
 // that is equal to `s`.
 func Contains(slice []string, s string) bool {
-	for _, item := range slice {
-		if item == s {
-			return true
-		}
+	return slices.Contains(slice, s)
+}
+
+// ToSet returns the set of the distinct strings in `slice`, for membership
+// checks that would otherwise be a linear scan with Contains.
+func ToSet(slice []string) map[string]struct{} {
+	set := make(map[string]struct{}, len(slice))
+	for _, s := range slice {
+		set[s] = struct{}{}
 	}
-	return false
+	return set
 }
 
 // CheckCertificateAddresses determines if the provided FQDN can match any of the addresses or
@@ -82,6 +85,15 @@ func Remove(slice []string, s string) (result []string) {
 		result = append(result, item)
 	}
 	return result
+}
+
+// EncodeUserinfoComponent percent-encodes a username or password for use in a
+// MongoDB connection string. Space is encoded as %20 (not +) so that pymongo's
+// unquote_plus and the Go driver both decode it correctly, and + is encoded as
+// %2B so pymongo does not decode it as a space.
+// https://github.com/mongodb/mongo-python-driver/blob/master/pymongo/uri_parser_shared.py#L146
+func EncodeUserinfoComponent(s string) string {
+	return strings.ReplaceAll(url.QueryEscape(s), "+", "%20")
 }
 
 // UpperCaseFirstChar ensures the message first char is uppercased.

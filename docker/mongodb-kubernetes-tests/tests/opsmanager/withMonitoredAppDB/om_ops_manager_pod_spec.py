@@ -9,7 +9,6 @@ from typing import Optional
 from kubernetes import client
 from kubetester import try_load
 from kubetester.custom_podspec import assert_volume_mounts_are_equal
-from kubetester.kubetester import assert_container_count_with_static
 from kubetester.kubetester import fixture as yaml_fixture
 from kubetester.kubetester import is_default_architecture_static
 from kubetester.opsmanager import MongoDBOpsManager
@@ -27,15 +26,13 @@ def ops_manager(namespace: str, custom_version: Optional[str], custom_appdb_vers
         yaml_fixture("om_ops_manager_pod_spec.yaml"), namespace=namespace
     )
 
-    if try_load(om):
-        return om
-
     om.set_version(custom_version)
     om.set_appdb_version(custom_appdb_version)
 
     if is_multi_cluster():
         enable_multi_cluster_deployment(om)
 
+    try_load(om)
     return om
 
 
@@ -81,7 +78,7 @@ class TestOpsManagerCreation:
 
     def test_appdb_pod_template_containers(self, ops_manager: MongoDBOpsManager):
         appdb_sts = ops_manager.read_appdb_statefulset()
-        assert_container_count_with_static(len(appdb_sts.spec.template.spec.containers), 4)
+        assert len(appdb_sts.spec.template.spec.containers) == 3
 
         assert appdb_sts.spec.template.spec.service_account_name == APPDB_SA_NAME
 
@@ -269,8 +266,9 @@ class TestOpsManagerCreation:
                 continue
             assert om_container[k] == expected_spec[k]
 
+        volume_mounts = list(expected_spec["volume_mounts"])
         if not is_default_architecture_static():
-            expected_spec["volume_mounts"].append(
+            volume_mounts.append(
                 {
                     "name": "ops-manager-scripts",
                     "mount_path": "/opt/scripts",
@@ -282,7 +280,7 @@ class TestOpsManagerCreation:
                 },
             )
 
-        assert_volume_mounts_are_equal(om_container["volume_mounts"], expected_spec["volume_mounts"])
+        assert_volume_mounts_are_equal(om_container["volume_mounts"], volume_mounts)
 
         # new volume was added and the old ones ('gen-key' and 'ops-manager-scripts') stayed there
         if is_default_architecture_static():
@@ -368,7 +366,7 @@ class TestOpsManagerUpdate:
 
     def test_appdb_pod_template(self, ops_manager: MongoDBOpsManager):
         appdb_sts = ops_manager.read_appdb_statefulset()
-        assert_container_count_with_static(len(appdb_sts.spec.template.spec.containers), 4)
+        assert len(appdb_sts.spec.template.spec.containers) == 3
 
         # Find each container by name instead of position
         containers_by_name = {c.name: c for c in appdb_sts.spec.template.spec.containers}
@@ -376,7 +374,9 @@ class TestOpsManagerUpdate:
         # Check that all required containers exist
         assert "mongod" in containers_by_name, "mongod container not found"
         assert "mongodb-agent" in containers_by_name, "mongodb-agent container not found"
-        assert "mongodb-agent-monitoring" in containers_by_name, "mongodb-agent-monitoring container not found"
+        assert (
+            "mongodb-agent-monitoring" not in containers_by_name
+        ), "mongodb-agent-monitoring container should not be present"
 
         assert appdb_sts.spec.template.metadata.annotations == {"annotation1": "val"}
 

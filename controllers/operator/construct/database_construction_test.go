@@ -1,23 +1,30 @@
 package construct
 
 import (
+	"fmt"
+	"maps"
+	"os"
 	"path"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
-	"k8s.io/utils/ptr"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 
-	mdbv1 "github.com/mongodb/mongodb-kubernetes/api/v1/mdb"
+	v1 "github.com/mongodb/mongodb-kubernetes/api/mongodb/v1"
+	mdbv1 "github.com/mongodb/mongodb-kubernetes/api/mongodb/v1/mdb"
 	"github.com/mongodb/mongodb-kubernetes/controllers/operator/mock"
 	"github.com/mongodb/mongodb-kubernetes/controllers/operator/secrets"
-	kubernetesClient "github.com/mongodb/mongodb-kubernetes/mongodb-community-operator/pkg/kube/client"
+	kubernetesClient "github.com/mongodb/mongodb-kubernetes/pkg/kube/client"
+	"github.com/mongodb/mongodb-kubernetes/pkg/kube/container"
 	"github.com/mongodb/mongodb-kubernetes/pkg/multicluster"
+	"github.com/mongodb/mongodb-kubernetes/pkg/tls"
 	"github.com/mongodb/mongodb-kubernetes/pkg/util"
 	"github.com/mongodb/mongodb-kubernetes/pkg/util/architectures"
 	"github.com/mongodb/mongodb-kubernetes/pkg/util/env"
@@ -27,6 +34,63 @@ func init() {
 	logger, _ := zap.NewDevelopment()
 	zap.ReplaceGlobals(logger)
 	mock.InitDefaultEnvVariables()
+}
+
+func Test_tlsVolumeSource_CAFilePath(t *testing.T) {
+	t.Run("custom path uses KeyToPath directory mount", func(t *testing.T) {
+		customPath := "/etc/ssl/certs/ca.pem"
+		src := &tlsVolumeSource{
+			security: &mdbv1.Security{
+				TLSConfig: &mdbv1.TLSConfig{
+					Enabled:    true,
+					CA:         "my-ca-configmap",
+					CAFilePath: customPath,
+				},
+			},
+			databaseOpts: DatabaseStatefulSetOptions{Name: "my-rs"},
+			logger:       zap.S(),
+		}
+
+		volumes, mounts := src.getVolumesAndMounts()
+
+		assert.True(t, slices.ContainsFunc(mounts, func(m corev1.VolumeMount) bool {
+			return m.MountPath == path.Dir(customPath) && m.SubPath == "" && m.ReadOnly
+		}), "custom CAFilePath should mount at the parent directory")
+		assert.False(t, slices.ContainsFunc(mounts, func(m corev1.VolumeMount) bool {
+			return m.MountPath == util.TLSCaMountPath
+		}), "default TLSCaMountPath should not be present in custom mode")
+		assert.True(t, slices.ContainsFunc(volumes, func(v corev1.Volume) bool {
+			cm := v.ConfigMap
+			return cm != nil &&
+				len(cm.Items) == 1 &&
+				cm.Items[0].Key == tls.CAConfigMapKey &&
+				cm.Items[0].Path == path.Base(customPath)
+		}), "custom CAFilePath volume should map ca-pem key to the custom filename")
+	})
+
+	t.Run("default path mounts whole ConfigMap at TLSCaMountPath", func(t *testing.T) {
+		src := &tlsVolumeSource{
+			security: &mdbv1.Security{
+				TLSConfig: &mdbv1.TLSConfig{
+					Enabled: true,
+					CA:      "my-ca-configmap",
+				},
+			},
+			databaseOpts: DatabaseStatefulSetOptions{Name: "my-rs"},
+			logger:       zap.S(),
+		}
+
+		volumes, mounts := src.getVolumesAndMounts()
+
+		// Default mode: full directory mount at TLSCaMountPath, no KeyToPath items.
+		assert.True(t, slices.ContainsFunc(mounts, func(m corev1.VolumeMount) bool {
+			return m.MountPath == util.TLSCaMountPath
+		}), "default mode should mount at TLSCaMountPath")
+		assert.True(t, slices.ContainsFunc(volumes, func(v corev1.Volume) bool {
+			cm := v.ConfigMap
+			return cm != nil && len(cm.Items) == 0
+		}), "default mode should not restrict ConfigMap keys via Items")
+	})
 }
 
 func Test_buildDatabaseInitContainer(t *testing.T) {
@@ -43,8 +107,11 @@ func Test_buildDatabaseInitContainer(t *testing.T) {
 		Image:        "quay.io/mongodb/mongodb-kubernetes-init-database:latest",
 		VolumeMounts: expectedVolumeMounts,
 		SecurityContext: &corev1.SecurityContext{
-			ReadOnlyRootFilesystem:   ptr.To(true),
-			AllowPrivilegeEscalation: ptr.To(false),
+			ReadOnlyRootFilesystem:   new(true),
+			AllowPrivilegeEscalation: new(false),
+			Capabilities: &corev1.Capabilities{
+				Drop: []corev1.Capability{"ALL"},
+			},
 		},
 	}
 	assert.Equal(t, expectedContainer, container)
@@ -88,7 +155,7 @@ func createMongosSpec(sc *mdbv1.MongoDB) *mdbv1.ShardedClusterComponentSpec {
 
 func TestStatefulsetCreationPanicsIfEnvVariablesAreNotSet(t *testing.T) {
 	t.Run("Empty Image Pull Policy", func(t *testing.T) {
-		t.Setenv(util.AutomationAgentImagePullPolicy, "")
+		t.Setenv(util.ImagePullPolicyEnv, "")
 		sc := mdbv1.NewClusterBuilder().Build()
 
 		kubeClient, _ := mock.NewDefaultFakeClient(sc)
@@ -109,22 +176,21 @@ func TestStatefulsetCreationPanicsIfEnvVariablesAreNotSet(t *testing.T) {
 }
 
 func TestStatefulsetCreationPanicsIfEnvVariablesAreNotSetStatic(t *testing.T) {
-	t.Setenv(architectures.DefaultEnvArchitecture, string(architectures.Static))
 	t.Run("Empty Image Pull Policy", func(t *testing.T) {
-		t.Setenv(util.AutomationAgentImagePullPolicy, "")
+		t.Setenv(util.ImagePullPolicyEnv, "")
 		sc := mdbv1.NewClusterBuilder().Build()
 		kubeClient, _ := mock.NewDefaultFakeClient(sc)
 		shardSpec, memberCluster := createShardSpecAndDefaultCluster(kubeClient, sc)
 		configServerSpec := createConfigSrvSpec(sc)
 		mongosSpec := createMongosSpec(sc)
 		assert.Panics(t, func() {
-			DatabaseStatefulSet(*sc, ShardOptions(0, shardSpec, memberCluster.Name), zap.S())
+			DatabaseStatefulSet(*sc, ShardOptions(0, shardSpec, memberCluster.Name, WithDefaultArchitecture(architectures.Static)), zap.S())
 		})
 		assert.Panics(t, func() {
-			DatabaseStatefulSet(*sc, ConfigServerOptions(configServerSpec, memberCluster.Name), zap.S())
+			DatabaseStatefulSet(*sc, ConfigServerOptions(configServerSpec, memberCluster.Name, WithDefaultArchitecture(architectures.Static)), zap.S())
 		})
 		assert.Panics(t, func() {
-			DatabaseStatefulSet(*sc, MongosOptions(mongosSpec, memberCluster.Name), zap.S())
+			DatabaseStatefulSet(*sc, MongosOptions(mongosSpec, memberCluster.Name, WithDefaultArchitecture(architectures.Static)), zap.S())
 		})
 	})
 }
@@ -141,66 +207,378 @@ func TestDatabaseEnvVars(t *testing.T) {
 	envVars := defaultPodVars()
 	opts := DatabaseStatefulSetOptions{PodVars: envVars}
 	podEnv := databaseEnvVars(opts)
-	assert.Len(t, podEnv, 5)
+	assert.Len(t, podEnv, 2)
+	assert.Equal(t, corev1.EnvVar{Name: util.EnvVarBaseUrl, Value: "http://localhost:8080"}, podEnv[0])
+	assert.Equal(t, corev1.EnvVar{Name: util.EnvVarUser, Value: "user@some.com"}, podEnv[1])
 
-	envVars = defaultPodVars()
-	envVars.SSLRequireValidMMSServerCertificates = true
-	opts = DatabaseStatefulSetOptions{PodVars: envVars}
-
-	podEnv = databaseEnvVars(opts)
-	assert.Len(t, podEnv, 6)
-	assert.Equal(t, podEnv[5], corev1.EnvVar{
-		Name:  util.EnvVarSSLRequireValidMMSCertificates,
-		Value: "true",
-	})
-
-	envVars = defaultPodVars()
-	envVars.SSLMMSCAConfigMap = "custom-ca"
-	v := &caVolumeSource{}
-	extraEnvs := v.GetEnvs()
-
-	opts = DatabaseStatefulSetOptions{PodVars: envVars, ExtraEnvs: extraEnvs}
-	trustedCACertLocation := path.Join(caCertMountPath, util.CaCertMMS)
-	podEnv = databaseEnvVars(opts)
-	assert.Len(t, podEnv, 6)
-	assert.Equal(t, podEnv[5], corev1.EnvVar{
-		Name:  util.EnvVarSSLTrustedMMSServerCertificate,
-		Value: trustedCACertLocation,
-	})
-
-	envVars = defaultPodVars()
+	// Project, log level, TLS, and cluster mode come from the settings file.
 	envVars.SSLRequireValidMMSServerCertificates = true
 	envVars.SSLMMSCAConfigMap = "custom-ca"
-	opts = DatabaseStatefulSetOptions{PodVars: envVars, ExtraEnvs: extraEnvs}
 	podEnv = databaseEnvVars(opts)
-	assert.Len(t, podEnv, 7)
-	assert.Equal(t, podEnv[6], corev1.EnvVar{
-		Name:  util.EnvVarSSLTrustedMMSServerCertificate,
-		Value: trustedCACertLocation,
+	assert.Len(t, podEnv, 2)
+
+	opts = DatabaseStatefulSetOptions{
+		PodVars:              envVars,
+		ExternalAgentVersion: "108.0.1.8800-1",
+	}
+	podEnv = databaseEnvVars(opts)
+	var names []string
+	for _, ev := range podEnv {
+		names = append(names, ev.Name)
+	}
+	assert.Contains(t, names, util.EnvVarAgentVersion)
+	for _, ev := range podEnv {
+		if ev.Name == util.EnvVarAgentVersion {
+			assert.Equal(t, "108.0.1.8800-1", ev.Value)
+		}
+	}
+}
+
+func TestDatabaseAgentSettings(t *testing.T) {
+	tests := []struct {
+		name           string
+		variables      map[string]string
+		parameters     mdbv1.StartupParameters
+		externalDomain *string
+		multiCluster   bool
+		want           mdbv1.StartupParameters
+		absent         []string
+	}{
+		{name: "OM defaults"},
+		{
+			name:      "headless",
+			variables: map[string]string{util.EnvVarBaseUrl: "", util.EnvVarProjectId: ""},
+			want:      mdbv1.StartupParameters{"mmsGroupId": "", "cluster": "/var/lib/mongodb-automation/cluster-config.json", "serveStatusPort": "5000"},
+			absent:    []string{"mmsBaseUrl", "mmsApiKeyExec"},
+		},
+		{
+			// An explicit empty value cannot mean "connect to an empty URL". It must not wipe the
+			// environment-derived mode, which would leave neither mmsBaseUrl nor the headless keys.
+			name:       "explicit empty mmsBaseUrl is treated as unset",
+			variables:  map[string]string{util.EnvVarBaseUrl: "https://ops-manager.example.com"},
+			parameters: mdbv1.StartupParameters{"mmsBaseUrl": ""},
+			want:       mdbv1.StartupParameters{"mmsBaseUrl": "https://ops-manager.example.com"},
+			absent:     []string{"cluster", "serveStatusPort"},
+		},
+		{
+			name:      "static binaries and download base",
+			variables: map[string]string{"MDB_STATIC_CONTAINERS_ARCHITECTURE": "true", DownloadBaseEnv: "/custom/download"},
+			want:      mdbv1.StartupParameters{"operatorMode": "true", "binariesFixedPath": "/custom/download/mongod/bin"},
+			absent:    []string{"useLocalMongoDbTools"},
+		},
+		{
+			name:       "customer settings win including unknown keys",
+			parameters: mdbv1.StartupParameters{"logLevel": "DEBUG", "logFile": "/custom logs/agent.log", "maxLogFileDurationHrs": "12", "futureAgentSetting": "one,two=three"},
+			want:       mdbv1.StartupParameters{"logLevel": "DEBUG", "logFile": "/custom logs/agent.log", "maxLogFileDurationHrs": "12", "futureAgentSetting": "one,two=three"},
+		},
+		{
+			name:       "leading dash on a startupOptions key is accepted",
+			parameters: mdbv1.StartupParameters{"-logLevel": "DEBUG", "-futureAgentSetting": "one"},
+			want:       mdbv1.StartupParameters{"logLevel": "DEBUG", "futureAgentSetting": "one"},
+			absent:     []string{"-logLevel", "-futureAgentSetting"},
+		},
+		{
+			name:       "a key without the dash wins over the same key with one",
+			parameters: mdbv1.StartupParameters{"-logLevel": "DEBUG", "logLevel": "WARN"},
+			want:       mdbv1.StartupParameters{"logLevel": "WARN"},
+		},
+		{
+			name:       "leading dash on special keys behaves like the plain key",
+			parameters: mdbv1.StartupParameters{"-mmsApiKey": "secret-api-key-value", "-mmsBaseUrl": ""},
+			absent:     []string{"mmsApiKey", "-mmsApiKey", "-mmsBaseUrl"},
+		},
+		{
+			name:       "intentional empty setting is preserved",
+			parameters: mdbv1.StartupParameters{"futureAgentSetting": ""},
+			want:       mdbv1.StartupParameters{"futureAgentSetting": ""},
+		},
+		{
+			name:       "raw credentials and identity stay outside the shared file",
+			parameters: mdbv1.StartupParameters{"mmsApiKey": "secret-api-key-value", "overrideLocalHost": "customer.example.com"},
+			absent:     []string{"mmsApiKey", "overrideLocalHost"},
+		},
+		{
+			name:       "empty API key falls back to the project key",
+			parameters: mdbv1.StartupParameters{"mmsApiKey": ""},
+			want:       mdbv1.StartupParameters{"mmsApiKeyExec": "cat '/mongodb-automation/agent-api-key/agentApiKey'"},
+		},
+		{
+			name:       "customer credential command wins",
+			parameters: mdbv1.StartupParameters{"mmsApiKey": "secret-api-key-value", "mmsApiKeyExec": "cat /custom/key"},
+			want:       mdbv1.StartupParameters{"mmsApiKeyExec": "cat /custom/key"},
+			absent:     []string{"mmsApiKey"},
+		},
+		{
+			name:       "empty credential command falls back to generated command",
+			parameters: mdbv1.StartupParameters{"mmsApiKeyExec": ""},
+			want:       mdbv1.StartupParameters{"mmsApiKeyExec": "cat '/mongodb-automation/agent-api-key/agentApiKey'"},
+		},
+		{
+			name:      "effective TLS and runtime directories",
+			variables: map[string]string{"MMS_HOME": "/custom/automation", "MMS_LOG_DIR": "/custom/logs", util.EnvVarSSLRequireValidMMSCertificates: "false", util.EnvVarSSLTrustedMMSServerCertificate: "/custom/ca.pem"},
+			want:      mdbv1.StartupParameters{"pidfilepath": "/custom/automation/mongodb-mms-automation-agent.pid", "healthCheckFilePath": "/custom/logs/agent-health-status.json", "tlsRequireValidMMSServerCertificates": "false", "httpsCAFile": path.Join(caCertMountPath, util.CaCertMMS), "mmsApiKeyExec": "cat '/mongodb-automation/agent-api-key/agentApiKey'"},
+		},
+		{
+			name:      "credential paths are shell quoted",
+			variables: map[string]string{"MMS_HOME": "/custom O'Reilly/$HOME"},
+			want:      mdbv1.StartupParameters{"pidfilepath": "/custom O'Reilly/$HOME/mongodb-mms-automation-agent.pid", "mmsApiKeyExec": "cat '/mongodb-automation/agent-api-key/agentApiKey'"},
+		},
+		{name: "external domain", externalDomain: new("example.com"), want: mdbv1.StartupParameters{"ephemeralPortOffset": "1"}},
+		{name: "multi cluster", multiCluster: true, want: mdbv1.StartupParameters{"ephemeralPortOffset": "1"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			variables := map[string]string{util.EnvVarBaseUrl: "https://ops-manager.example.com/", util.EnvVarProjectId: "project"}
+			maps.Copy(variables, tt.variables)
+			podVars := &env.PodEnvVars{
+				BaseURL:   variables[util.EnvVarBaseUrl],
+				ProjectID: variables[util.EnvVarProjectId],
+				LogLevel:  variables[util.EnvVarLogLevel],
+			}
+			podVars.SSLRequireValidMMSServerCertificates = true
+			if variables[util.EnvVarSSLRequireValidMMSCertificates] == "false" {
+				podVars.SSLRequireValidMMSServerCertificates = false
+			}
+			if variables[util.EnvVarSSLTrustedMMSServerCertificate] != "" {
+				podVars.SSLMMSCAConfigMap = "custom-ca"
+			}
+			opts := DatabaseStatefulSetOptions{
+				AgentConfig:      &mdbv1.AgentConfig{StartupParameters: tt.parameters},
+				MultiClusterMode: tt.multiCluster,
+				PodVars:          podVars,
+			}
+			if tt.externalDomain != nil {
+				opts.ExternalAccessConfiguration = &mdbv1.ExternalAccessConfiguration{ExternalDomain: tt.externalDomain}
+			}
+			original := maps.Clone(tt.parameters)
+			settings := databaseAgentSettings(opts, newAgentRuntime(variables))
+			assert.Equal(t, original, tt.parameters)
+			expected := mdbv1.StartupParameters{
+				"mmsBaseUrl":                           "https://ops-manager.example.com",
+				"mmsGroupId":                           "project",
+				"pidfilepath":                          "/mongodb-automation/mongodb-mms-automation-agent.pid",
+				"maxLogFileDurationHrs":                "24",
+				"logLevel":                             "INFO",
+				"logFile":                              "/var/log/mongodb-mms-automation/automation-agent.log",
+				"healthCheckFilePath":                  "/var/log/mongodb-mms-automation/agent-health-status.json",
+				"tlsRequireValidMMSServerCertificates": "true",
+				"useLocalMongoDbTools":                 "true",
+				"mmsApiKeyExec":                        "cat '/mongodb-automation/agent-api-key/agentApiKey'",
+			}
+			maps.Copy(expected, tt.want)
+			for _, key := range tt.absent {
+				delete(expected, key)
+			}
+			assert.Equal(t, expected, settings)
+			content, err := settings.ToSettingsFile()
+			require.NoError(t, err)
+			assert.NotContains(t, content, "secret-api-key-value")
+		})
+	}
+}
+
+func TestAutomationLogEnvironmentAcceptsLeadingDash(t *testing.T) {
+	envVars := getAutomationLogEnvVars(mdbv1.StartupParameters{"-logFile": "/custom/agent.log"})
+	assert.Contains(t, envVars, corev1.EnvVar{Name: LogFileAutomationAgentEnv, Value: "/custom/agent.log"})
+}
+
+func TestResolveAgentSettingsReturnsNewSettings(t *testing.T) {
+	base := mdbv1.StartupParameters{"logLevel": "INFO", "mmsBaseUrl": "https://ops-manager.example.com"}
+	original := maps.Clone(base)
+
+	resolved := resolveAgentSettings(base, AgentSettingsSource{Config: &mdbv1.AgentConfig{StartupParameters: mdbv1.StartupParameters{"logLevel": "DEBUG"}}})
+
+	assert.Equal(t, original, base, "the base settings must not be modified")
+	assert.Equal(t, "DEBUG", resolved["logLevel"])
+	assert.Equal(t, "cat '/mongodb-automation/agent-api-key/agentApiKey'", resolved["mmsApiKeyExec"])
+}
+
+func TestDatabaseAgentSettingsConfigMap(t *testing.T) {
+	for _, architecture := range []architectures.DefaultArchitecture{architectures.Static, architectures.NonStatic} {
+		t.Run(string(architecture), func(t *testing.T) {
+			mdb := mdbv1.NewReplicaSetBuilder().SetName("my-rs").SetNamespace("my-ns").SetAgentConfig(mdbv1.AgentConfig{
+				StartupParameters: mdbv1.StartupParameters{"logLevel": "DEBUG", "mmsApiKey": "secret-api-key-value", "overrideLocalHost": "customer.example.com"},
+			}).Build()
+			options := ReplicaSetOptions(GetPodEnvOptions(), WithDefaultArchitecture(architecture))
+			sts := DatabaseStatefulSet(*mdb, options, zap.S())
+			cm, err := DatabaseAgentSettingsConfigMap(sts, *AgentContainer(sts), options(*mdb))
+			require.NoError(t, err)
+			assert.Equal(t, "my-rs-agent-settings", cm.Name)
+			assert.Equal(t, sts.Namespace, cm.Namespace)
+			assert.Equal(t, sts.Labels, cm.Labels)
+			assert.Equal(t, sts.OwnerReferences, cm.OwnerReferences)
+			require.Len(t, cm.Data, 1)
+			content := cm.Data[AgentSettingsFileName]
+			assert.Contains(t, content, "logLevel=DEBUG\n")
+			assert.Contains(t, content, "mmsApiKeyExec=cat '/mongodb-automation/agent-api-key/agentApiKey'\n")
+			assert.NotContains(t, content, "secret-api-key-value")
+			assert.NotContains(t, content, "overrideLocalHost=")
+			if architecture == architectures.Static {
+				assert.Contains(t, content, "operatorMode=true\n")
+			} else {
+				assert.Contains(t, content, "useLocalMongoDbTools=true\n")
+			}
+		})
+	}
+	t.Run("invalid merged settings return no ConfigMap", func(t *testing.T) {
+		mdb := mdbv1.NewReplicaSetBuilder().SetAgentConfig(mdbv1.AgentConfig{
+			StartupParameters: mdbv1.StartupParameters{"logLevel": "INFO\nmmsApiKey=secret-api-key-value"},
+		}).Build()
+		options := ReplicaSetOptions(GetPodEnvOptions())
+		sts := DatabaseStatefulSet(*mdb, options, zap.S())
+		cm, err := DatabaseAgentSettingsConfigMap(sts, *AgentContainer(sts), options(*mdb))
+		require.Error(t, err)
+		assert.Empty(t, cm.Data)
+		assert.NotContains(t, err.Error(), "secret-api-key-value")
 	})
-	assert.Equal(t, podEnv[5], corev1.EnvVar{
-		Name:  util.EnvVarSSLRequireValidMMSCertificates,
-		Value: "true",
+	t.Run("settings path does not generate AGENT_FLAGS", func(t *testing.T) {
+		mdb := mdbv1.NewReplicaSetBuilder().Build()
+		options := ReplicaSetOptions(GetPodEnvOptions(), WithDefaultArchitecture(architectures.NonStatic))
+		sts := DatabaseStatefulSet(*mdb, options, zap.S())
+		cm, err := DatabaseAgentSettingsConfigMap(sts, *AgentContainer(sts), options(*mdb))
+		require.NoError(t, err)
+		assert.NotEmpty(t, cm.Data)
+		variables := env.ToMap(sts.Spec.Template.Spec.Containers[0].Env...)
+		assert.NotContains(t, variables, "AGENT_FLAGS")
 	})
 }
 
-func TestAgentFlags(t *testing.T) {
-	agentStartupParameters := mdbv1.StartupParameters{
-		"key1":    "Value1",
-		"key3":    "Value3",
-		"message": "Hello",
-		"key2":    "Value2",
-		// logFile is a default agent variable which we override for illustration in this test
-		"logFile": "/etc/agent.log",
+func TestDatabaseAgentBootstrapCA(t *testing.T) {
+	for _, architecture := range []architectures.DefaultArchitecture{architectures.Static, architectures.NonStatic} {
+		t.Run(string(architecture), func(t *testing.T) {
+			mdb := mdbv1.NewReplicaSetBuilder().Build()
+			options := ReplicaSetOptions(GetPodEnvOptions(), WithDefaultArchitecture(architecture), func(opts *DatabaseStatefulSetOptions) {
+				opts.PodVars.SSLMMSCAConfigMap = "custom-ca"
+			})
+			sts := DatabaseStatefulSet(*mdb, options, zap.S())
+			agent := AgentContainer(sts)
+			require.NotNil(t, agent)
+			caPath := path.Join(caCertMountPath, util.CaCertMMS)
+			assert.Equal(t, caPath, env.ToMap(agent.Env...)[util.EnvVarSSLTrustedMMSServerCertificate])
+			assert.Contains(t, agent.VolumeMounts, corev1.VolumeMount{Name: CaCertName, MountPath: caCertMountPath, ReadOnly: true})
+			assert.True(t, slices.ContainsFunc(sts.Spec.Template.Spec.Volumes, func(volume corev1.Volume) bool {
+				return volume.Name == CaCertName && volume.ConfigMap != nil && volume.ConfigMap.Name == "custom-ca"
+			}))
+			cm, err := DatabaseAgentSettingsConfigMap(sts, *AgentContainer(sts), options(*mdb))
+			require.NoError(t, err)
+			assert.Contains(t, cm.Data[AgentSettingsFileName], "httpsCAFile="+caPath+"\n")
+		})
 	}
+}
 
-	mdb := mdbv1.NewReplicaSetBuilder().SetAgentConfig(mdbv1.AgentConfig{StartupParameters: agentStartupParameters}).Build()
-	sts := DatabaseStatefulSet(*mdb, ReplicaSetOptions(GetPodEnvOptions()), zap.S())
-	variablesMap := env.ToMap(sts.Spec.Template.Spec.Containers[0].Env...)
-	val, ok := variablesMap["AGENT_FLAGS"]
-	assert.True(t, ok)
-	// AGENT_FLAGS environment variable is sorted
-	assert.Equal(t, val, "-key1=Value1,-key2=Value2,-key3=Value3,-logFile=/etc/agent.log,-message=Hello,")
+func TestDatabaseAgentSettingsPreservesLiteralVariables(t *testing.T) {
+	for _, architecture := range []architectures.DefaultArchitecture{architectures.Static, architectures.NonStatic} {
+		for _, tc := range []struct {
+			name  string
+			value string
+			env   []corev1.EnvVar
+		}{
+			{name: "unknown variable", value: "pa$word"},
+			{name: "literal environment", value: "$LOG_ROOT/agent.log", env: []corev1.EnvVar{{Name: "LOG_ROOT", Value: "/var/log/custom"}}},
+			{name: "braced literal environment", value: "${LOG_ROOT}/agent.log", env: []corev1.EnvVar{{Name: "LOG_ROOT", Value: "/var/log/custom"}}},
+			{name: "runtime environment", value: "$LOG_ROOT/agent.log", env: []corev1.EnvVar{{Name: "LOG_ROOT", ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: "runtime"}, Key: "root"}}}}},
+		} {
+			t.Run(string(architecture)+"/"+tc.name, func(t *testing.T) {
+				mdb := mdbv1.NewReplicaSetBuilder().SetAgentConfig(mdbv1.AgentConfig{
+					StartupParameters: mdbv1.StartupParameters{"logFile": tc.value},
+				}).Build()
+				options := ReplicaSetOptions(GetPodEnvOptions(), WithDefaultArchitecture(architecture))
+				sts := DatabaseStatefulSet(*mdb, options, zap.S())
+				agent := AgentContainer(sts)
+				require.NotNil(t, agent)
+				container.WithEnvs(tc.env...)(agent)
+				cm, err := DatabaseAgentSettingsConfigMap(sts, *AgentContainer(sts), options(*mdb))
+				require.NoError(t, err)
+				assert.Contains(t, cm.Data[AgentSettingsFileName], "logFile="+tc.value+"\n")
+			})
+		}
+	}
+}
+
+func TestDatabaseAgentRejectsRuntimeSettingsEnvironment(t *testing.T) {
+	for _, architecture := range []architectures.DefaultArchitecture{architectures.Static, architectures.NonStatic} {
+		for _, variableName := range []string{
+			util.EnvVarBaseUrl,
+			util.EnvVarProjectId,
+			util.EnvVarLogLevel,
+			"MMS_HOME",
+			"MMS_LOG_DIR",
+			"MDB_STATIC_CONTAINERS_ARCHITECTURE",
+			DownloadBaseEnv,
+			util.EnvVarMultiClusterMode,
+			util.EnvVarSSLRequireValidMMSCertificates,
+			util.EnvVarSSLTrustedMMSServerCertificate,
+		} {
+			for _, expression := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/%s/expression=%t", architecture, variableName, expression), func(t *testing.T) {
+					mdb := mdbv1.NewReplicaSetBuilder().Build()
+					options := ReplicaSetOptions(GetPodEnvOptions(), WithDefaultArchitecture(architecture), func(opts *DatabaseStatefulSetOptions) {
+						opts.PodVars.BaseURL = "https://ops-manager.example.com"
+					})
+					sts := DatabaseStatefulSet(*mdb, options, zap.S())
+					agent := container.GetByName(util.AgentContainerName, sts.Spec.Template.Spec.Containers)
+					if agent == nil {
+						agent = container.GetByName(util.DatabaseContainerName, sts.Spec.Template.Spec.Containers)
+					}
+					variable := corev1.EnvVar{Name: variableName, Value: "$(RUNTIME_VALUE)"}
+					if !expression {
+						variable.Value = ""
+						variable.ValueFrom = &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: "runtime"}, Key: "value"}}
+					}
+					container.WithEnvs(variable)(agent)
+					_, err := DatabaseAgentSettingsConfigMap(sts, *AgentContainer(sts), options(*mdb))
+					require.Error(t, err)
+					assert.Contains(t, err.Error(), variableName)
+					assert.Contains(t, err.Error(), "agent.startupOptions")
+				})
+			}
+		}
+	}
+}
+
+func TestDatabaseAgentSettingsUseOperatorPodVars(t *testing.T) {
+	mdb := mdbv1.NewReplicaSetBuilder().Build()
+	options := ReplicaSetOptions(GetPodEnvOptions(),
+		WithDefaultArchitecture(architectures.NonStatic),
+		func(opts *DatabaseStatefulSetOptions) {
+			opts.PodVars.BaseURL = "https://operator.example.com"
+		})
+	sts := DatabaseStatefulSet(*mdb, options, zap.S())
+	agent := container.GetByName(util.AgentContainerName, sts.Spec.Template.Spec.Containers)
+	if agent == nil {
+		agent = container.GetByName(util.DatabaseContainerName, sts.Spec.Template.Spec.Containers)
+	}
+	container.WithEnvs(corev1.EnvVar{Name: util.EnvVarBaseUrl, Value: "https://pod-template.example.com"})(agent)
+
+	cm, err := DatabaseAgentSettingsConfigMap(sts, *AgentContainer(sts), options(*mdb))
+	require.NoError(t, err)
+	settings := cm.Data[AgentSettingsFileName]
+	assert.Contains(t, settings, "mmsBaseUrl=https://operator.example.com\n")
+	assert.NotContains(t, settings, "pod-template.example.com")
+}
+
+func TestDatabaseAgentCredentialCommandUsesFixedKeyPath(t *testing.T) {
+	mdb := mdbv1.NewReplicaSetBuilder().Build()
+	options := ReplicaSetOptions(GetPodEnvOptions(),
+		func(opts *DatabaseStatefulSetOptions) { opts.PodVars.BaseURL = "https://ops-manager.example.com" },
+		WithDefaultArchitecture(architectures.NonStatic))
+	sts := DatabaseStatefulSet(*mdb, options, zap.S())
+	agent := container.GetByName(util.DatabaseContainerName, sts.Spec.Template.Spec.Containers)
+	container.WithEnvs(corev1.EnvVar{Name: "MMS_HOME", Value: "/custom/home"})(agent)
+	cm, err := DatabaseAgentSettingsConfigMap(sts, *AgentContainer(sts), options(*mdb))
+	require.NoError(t, err)
+	var command string
+	for line := range strings.SplitSeq(cm.Data[AgentSettingsFileName], "\n") {
+		if value, ok := strings.CutPrefix(line, "mmsApiKeyExec="); ok {
+			command = value
+		}
+	}
+	require.NotEmpty(t, command)
+	// Both the generated key Secret and the override Secret mount at a fixed path.
+	// MMS_HOME controls the pidfile only.
+	assert.Contains(t, command, "cat '/mongodb-automation/agent-api-key/agentApiKey'")
+	assert.NotContains(t, command, "MMS_HOME")
+	assert.NotContains(t, command, `if [ -n "${BASE_URL%/}" ]; then`)
 }
 
 func TestLabelsAndAnotations(t *testing.T) {
@@ -210,7 +588,6 @@ func TestLabelsAndAnotations(t *testing.T) {
 	mdb := mdbv1.NewReplicaSetBuilder().SetAnnotations(annotations).SetLabels(labels).Build()
 	sts := DatabaseStatefulSet(*mdb, ReplicaSetOptions(GetPodEnvOptions()), zap.S())
 
-	// add the default label to the map
 	labels["app"] = "test-mdb-svc"
 	assert.Equal(t, labels, sts.Labels)
 }
@@ -221,35 +598,32 @@ func TestLogConfigurationToEnvVars(t *testing.T) {
 		"logFile": "/var/log/mongodb-mms-automation/log.file",
 	}
 	additionalMongodConfig := mdbv1.NewEmptyAdditionalMongodConfig()
-	additionalMongodConfig.AddOption("auditLog", map[string]interface{}{
+	additionalMongodConfig.AddOption("auditLog", map[string]any{
 		"destination": "file",
 		"format":      "JSON",
 		"path":        "/var/log/mongodb-mms-automation/audit.log",
 	})
 
 	envVars := logConfigurationToEnvVars(parameters, additionalMongodConfig)
-	assert.Len(t, envVars, 7)
+	assert.Len(t, envVars, 6)
 
 	logFileAutomationAgentEnvVar := corev1.EnvVar{Name: LogFileAutomationAgentEnv, Value: path.Join(util.PvcMountPathLogs, "log.file")}
 	logFileAutomationAgentVerboseEnvVar := corev1.EnvVar{Name: LogFileAutomationAgentVerboseEnv, Value: path.Join(util.PvcMountPathLogs, "log-verbose.file")}
-	logFileAutomationAgentStderrEnvVar := corev1.EnvVar{Name: LogFileAutomationAgentStderrEnv, Value: path.Join(util.PvcMountPathLogs, "log-stderr.file")}
 	logFileAutomationAgentDefaultEnvVar := corev1.EnvVar{Name: LogFileAutomationAgentEnv, Value: path.Join(util.PvcMountPathLogs, "automation-agent.log")}
 	logFileAutomationAgentVerboseDefaultEnvVar := corev1.EnvVar{Name: LogFileAutomationAgentVerboseEnv, Value: path.Join(util.PvcMountPathLogs, "automation-agent-verbose.log")}
-	logFileAutomationAgentStderrDefaultEnvVar := corev1.EnvVar{Name: LogFileAutomationAgentStderrEnv, Value: path.Join(util.PvcMountPathLogs, "automation-agent-stderr.log")}
 	logFileMongoDBAuditEnvVar := corev1.EnvVar{Name: LogFileMongoDBAuditEnv, Value: path.Join(util.PvcMountPathLogs, "audit.log")}
 	logFileMongoDBAuditDefaultEnvVar := corev1.EnvVar{Name: LogFileMongoDBAuditEnv, Value: path.Join(util.PvcMountPathLogs, "mongodb-audit.log")}
 	logFileMongoDBEnvVar := corev1.EnvVar{Name: LogFileMongoDBEnv, Value: path.Join(util.PvcMountPathLogs, "mongodb.log")}
 	logFileAgentMonitoringEnvVar := corev1.EnvVar{Name: LogFileAgentMonitoringEnv, Value: path.Join(util.PvcMountPathLogs, "monitoring-agent.log")}
 	logFileAgentBackupEnvVar := corev1.EnvVar{Name: LogFileAgentBackupEnv, Value: path.Join(util.PvcMountPathLogs, "backup-agent.log")}
 
-	numberOfLogFilesInEnvVars := 7
+	numberOfLogFilesInEnvVars := 6
 
 	t.Run("automation log is changed and audit log is changed", func(t *testing.T) {
 		envVars := logConfigurationToEnvVars(parameters, additionalMongodConfig)
 		assert.Len(t, envVars, numberOfLogFilesInEnvVars)
 		assert.Contains(t, envVars, logFileAutomationAgentEnvVar)
 		assert.Contains(t, envVars, logFileAutomationAgentVerboseEnvVar)
-		assert.Contains(t, envVars, logFileAutomationAgentStderrEnvVar)
 		assert.Contains(t, envVars, logFileMongoDBAuditEnvVar)
 		assert.Contains(t, envVars, logFileMongoDBEnvVar)
 		assert.Contains(t, envVars, logFileAgentMonitoringEnvVar)
@@ -261,7 +635,6 @@ func TestLogConfigurationToEnvVars(t *testing.T) {
 		assert.Len(t, envVars, numberOfLogFilesInEnvVars)
 		assert.Contains(t, envVars, logFileAutomationAgentEnvVar)
 		assert.Contains(t, envVars, logFileAutomationAgentVerboseEnvVar)
-		assert.Contains(t, envVars, logFileAutomationAgentStderrEnvVar)
 		assert.Contains(t, envVars, logFileMongoDBAuditEnvVar)
 		assert.Contains(t, envVars, logFileMongoDBEnvVar)
 		assert.Contains(t, envVars, logFileAgentMonitoringEnvVar)
@@ -273,7 +646,6 @@ func TestLogConfigurationToEnvVars(t *testing.T) {
 		assert.Len(t, envVars, numberOfLogFilesInEnvVars)
 		assert.Contains(t, envVars, logFileAutomationAgentDefaultEnvVar)
 		assert.Contains(t, envVars, logFileAutomationAgentVerboseDefaultEnvVar)
-		assert.Contains(t, envVars, logFileAutomationAgentStderrDefaultEnvVar)
 		assert.Contains(t, envVars, logFileMongoDBAuditEnvVar)
 		assert.Contains(t, envVars, logFileMongoDBEnvVar)
 		assert.Contains(t, envVars, logFileAgentMonitoringEnvVar)
@@ -285,7 +657,6 @@ func TestLogConfigurationToEnvVars(t *testing.T) {
 		assert.Len(t, envVars, numberOfLogFilesInEnvVars)
 		assert.Contains(t, envVars, logFileAutomationAgentDefaultEnvVar)
 		assert.Contains(t, envVars, logFileAutomationAgentVerboseDefaultEnvVar)
-		assert.Contains(t, envVars, logFileAutomationAgentStderrDefaultEnvVar)
 		assert.Contains(t, envVars, logFileMongoDBAuditDefaultEnvVar)
 		assert.Contains(t, envVars, logFileMongoDBEnvVar)
 		assert.Contains(t, envVars, logFileAgentMonitoringEnvVar)
@@ -298,35 +669,108 @@ func TestGetAutomationLogEnvVars(t *testing.T) {
 		envVars := getAutomationLogEnvVars(map[string]string{"logFile": "path/to/log.file"})
 		assert.Contains(t, envVars, corev1.EnvVar{Name: LogFileAutomationAgentEnv, Value: "path/to/log.file"})
 		assert.Contains(t, envVars, corev1.EnvVar{Name: LogFileAutomationAgentVerboseEnv, Value: "path/to/log-verbose.file"})
-		assert.Contains(t, envVars, corev1.EnvVar{Name: LogFileAutomationAgentStderrEnv, Value: "path/to/log-stderr.file"})
 	})
 
 	t.Run("automation log file without extension", func(t *testing.T) {
 		envVars := getAutomationLogEnvVars(map[string]string{"logFile": "path/to/logfile"})
 		assert.Contains(t, envVars, corev1.EnvVar{Name: LogFileAutomationAgentEnv, Value: "path/to/logfile"})
 		assert.Contains(t, envVars, corev1.EnvVar{Name: LogFileAutomationAgentVerboseEnv, Value: "path/to/logfile-verbose"})
-		assert.Contains(t, envVars, corev1.EnvVar{Name: LogFileAutomationAgentStderrEnv, Value: "path/to/logfile-stderr"})
 	})
 	t.Run("invalid automation log file is not crashing", func(t *testing.T) {
 		envVars := getAutomationLogEnvVars(map[string]string{"logFile": "path/to/"})
 		assert.Contains(t, envVars, corev1.EnvVar{Name: LogFileAutomationAgentEnv, Value: "path/to/"})
 		assert.Contains(t, envVars, corev1.EnvVar{Name: LogFileAutomationAgentVerboseEnv, Value: "path/to/-verbose"})
-		assert.Contains(t, envVars, corev1.EnvVar{Name: LogFileAutomationAgentStderrEnv, Value: "path/to/-stderr"})
 	})
 
 	t.Run("empty automation log file is falling back to default names", func(t *testing.T) {
 		envVars := getAutomationLogEnvVars(map[string]string{"logFile": ""})
 		assert.Contains(t, envVars, corev1.EnvVar{Name: LogFileAutomationAgentEnv, Value: path.Join(util.PvcMountPathLogs, "automation-agent.log")})
 		assert.Contains(t, envVars, corev1.EnvVar{Name: LogFileAutomationAgentVerboseEnv, Value: path.Join(util.PvcMountPathLogs, "automation-agent-verbose.log")})
-		assert.Contains(t, envVars, corev1.EnvVar{Name: LogFileAutomationAgentStderrEnv, Value: path.Join(util.PvcMountPathLogs, "automation-agent-stderr.log")})
 	})
 
 	t.Run("not set logFile cause falling back to default names", func(t *testing.T) {
 		envVars := getAutomationLogEnvVars(map[string]string{})
 		assert.Contains(t, envVars, corev1.EnvVar{Name: LogFileAutomationAgentEnv, Value: path.Join(util.PvcMountPathLogs, "automation-agent.log")})
 		assert.Contains(t, envVars, corev1.EnvVar{Name: LogFileAutomationAgentVerboseEnv, Value: path.Join(util.PvcMountPathLogs, "automation-agent-verbose.log")})
-		assert.Contains(t, envVars, corev1.EnvVar{Name: LogFileAutomationAgentStderrEnv, Value: path.Join(util.PvcMountPathLogs, "automation-agent-stderr.log")})
 	})
+}
+
+func TestDatabaseStatefulSet_DownloadBaseEnvVar(t *testing.T) {
+	t.Run("static architecture sets MMS_DOWNLOAD_BASE to the configured value", func(t *testing.T) {
+		mdb := mdbv1.NewReplicaSetBuilder().Build()
+		mdb.Spec.DownloadBase = "/custom/download/base"
+
+		sts := DatabaseStatefulSet(*mdb, ReplicaSetOptions(GetPodEnvOptions(), WithDefaultArchitecture(architectures.Static)), zap.S())
+
+		agentIdx := slices.IndexFunc(sts.Spec.Template.Spec.Containers, func(c corev1.Container) bool {
+			return c.Name == util.AgentContainerName
+		})
+		require.NotEqual(t, -1, agentIdx)
+		assert.Contains(t, sts.Spec.Template.Spec.Containers[agentIdx].Env,
+			corev1.EnvVar{Name: DownloadBaseEnv, Value: "/custom/download/base"})
+	})
+
+	t.Run("non-static architecture sets MMS_DOWNLOAD_BASE to the configured value", func(t *testing.T) {
+		t.Setenv(architectures.DefaultEnvArchitecture, string(architectures.NonStatic))
+
+		mdb := mdbv1.NewReplicaSetBuilder().Build()
+		mdb.Spec.DownloadBase = "/custom/download/base"
+
+		sts := DatabaseStatefulSet(*mdb, ReplicaSetOptions(GetPodEnvOptions()), zap.S())
+
+		agentIdx := slices.IndexFunc(sts.Spec.Template.Spec.Containers, func(c corev1.Container) bool {
+			return c.Name == util.DatabaseContainerName
+		})
+		require.NotEqual(t, -1, agentIdx)
+		assert.Contains(t, sts.Spec.Template.Spec.Containers[agentIdx].Env,
+			corev1.EnvVar{Name: DownloadBaseEnv, Value: "/custom/download/base"})
+	})
+
+	t.Run("default download base does not set MMS_DOWNLOAD_BASE", func(t *testing.T) {
+		t.Setenv(architectures.DefaultEnvArchitecture, string(architectures.NonStatic))
+
+		// No DownloadBase configured, so GetDownloadBase returns util.DefaultPvcMmsMountPath.
+		mdb := mdbv1.NewReplicaSetBuilder().Build()
+
+		sts := DatabaseStatefulSet(*mdb, ReplicaSetOptions(GetPodEnvOptions()), zap.S())
+
+		agentIdx := slices.IndexFunc(sts.Spec.Template.Spec.Containers, func(c corev1.Container) bool {
+			return c.Name == util.DatabaseContainerName
+		})
+		require.NotEqual(t, -1, agentIdx)
+		for _, env := range sts.Spec.Template.Spec.Containers[agentIdx].Env {
+			assert.NotEqual(t, DownloadBaseEnv, env.Name)
+		}
+	})
+}
+
+func TestBuildStatefulSet_ShardedCustomDownloadBase(t *testing.T) {
+	t.Setenv(architectures.DefaultEnvArchitecture, string(architectures.NonStatic))
+
+	sc := mdbv1.NewClusterBuilder().Build()
+	sc.Spec.DownloadBase = "/custom/download/base"
+
+	kubeClient, _ := mock.NewDefaultFakeClient(sc)
+	shardSpec, memberCluster := createShardSpecAndDefaultCluster(kubeClient, sc)
+	configServerSpec := createConfigSrvSpec(sc)
+	mongosSpec := createMongosSpec(sc)
+
+	withPodVars := func(options *DatabaseStatefulSetOptions) {
+		options.PodVars = defaultPodVars()
+	}
+
+	cases := map[string]func(mdb mdbv1.MongoDB) DatabaseStatefulSetOptions{
+		"shard":        ShardOptions(0, shardSpec, memberCluster.Name, withPodVars),
+		"configserver": ConfigServerOptions(configServerSpec, memberCluster.Name, withPodVars),
+		"mongos":       MongosOptions(mongosSpec, memberCluster.Name, withPodVars),
+	}
+
+	for name, optFunc := range cases {
+		t.Run(name, func(t *testing.T) {
+			set := DatabaseStatefulSet(*sc, optFunc, zap.S())
+			assertAgentDownloadMount(t, set, "/custom/download/base")
+		})
+	}
 }
 
 func TestDatabaseStatefulSet_StaticContainersEnvVars(t *testing.T) {
@@ -369,10 +813,8 @@ func TestDatabaseStatefulSet_StaticContainersEnvVars(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			t.Setenv(architectures.DefaultEnvArchitecture, tt.defaultArchitecture)
-
 			mdb := mdbv1.NewReplicaSetBuilder().SetAnnotations(tt.annotations).Build()
-			sts := DatabaseStatefulSet(*mdb, ReplicaSetOptions(GetPodEnvOptions()), zap.S())
+			sts := DatabaseStatefulSet(*mdb, ReplicaSetOptions(GetPodEnvOptions(), WithDefaultArchitecture(architectures.DefaultArchitecture(tt.defaultArchitecture))), zap.S())
 
 			agentContainerIdx := slices.IndexFunc(sts.Spec.Template.Spec.Containers, func(container corev1.Container) bool {
 				return container.Name == util.AgentContainerName
@@ -387,4 +829,393 @@ func TestDatabaseStatefulSet_StaticContainersEnvVars(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestShardedOptionsResolveExternalAccessPerTier(t *testing.T) {
+	perTierConfigSrv := &mdbv1.ExternalAccessConfiguration{ExternalDomain: new("config.example.com")}
+	topLevel := &mdbv1.ExternalAccessConfiguration{ExternalDomain: new("top.example.com")}
+
+	newShardedCluster := func(mutate func(spec *mdbv1.MongoDbSpec)) mdbv1.MongoDB {
+		sc := mdbv1.NewDefaultShardedClusterBuilder().
+			SetName("slaney").
+			SetNamespace("test-ns").
+			SetShardCountSpec(1).
+			SetMongosCountSpec(2).
+			Build()
+		mutate(&sc.Spec)
+
+		// single-cluster StatefulSet construction looks up the member cluster in each tier's
+		// ClusterSpecList, which the reconciler normally populates during defaulting.
+		for _, componentSpec := range []*mdbv1.ShardedClusterComponentSpec{sc.Spec.ConfigSrvSpec, sc.Spec.MongosSpec, sc.Spec.ShardSpec} {
+			componentSpec.ClusterSpecList = mdbv1.ClusterSpecList{
+				{ClusterName: multicluster.LegacyCentralClusterName, Members: 3},
+			}
+		}
+
+		return *sc
+	}
+
+	t.Run("config servers pick up their per-tier configuration in single-cluster", func(t *testing.T) {
+		sc := newShardedCluster(func(spec *mdbv1.MongoDbSpec) {
+			spec.ConfigSrvSpec.ExternalAccessConfiguration = perTierConfigSrv
+		})
+
+		opts := ConfigServerOptions(sc.Spec.ConfigSrvSpec, multicluster.LegacyCentralClusterName)(sc)
+
+		require.NotNil(t, opts.ExternalAccessConfiguration)
+		assert.Equal(t, "config.example.com", *opts.ExternalAccessConfiguration.ExternalDomain)
+		assert.Equal(t, sc.GetHostNameOverrideConfigmapName(), opts.HostNameOverrideConfigmapName,
+			"a tier with an external domain must mount the hostname-override ConfigMap")
+	})
+
+	t.Run("config servers get nothing from the top-level field in single-cluster", func(t *testing.T) {
+		sc := newShardedCluster(func(spec *mdbv1.MongoDbSpec) {
+			spec.ExternalAccessConfiguration = topLevel
+		})
+
+		opts := ConfigServerOptions(sc.Spec.ConfigSrvSpec, multicluster.LegacyCentralClusterName)(sc)
+
+		assert.Nil(t, opts.ExternalAccessConfiguration)
+		assert.Empty(t, opts.HostNameOverrideConfigmapName)
+	})
+
+	t.Run("mongos still honours the top-level field in single-cluster", func(t *testing.T) {
+		sc := newShardedCluster(func(spec *mdbv1.MongoDbSpec) {
+			spec.ExternalAccessConfiguration = topLevel
+		})
+
+		opts := MongosOptions(sc.Spec.MongosSpec, multicluster.LegacyCentralClusterName)(sc)
+
+		require.NotNil(t, opts.ExternalAccessConfiguration)
+		assert.Equal(t, "top.example.com", *opts.ExternalAccessConfiguration.ExternalDomain)
+		assert.Equal(t, sc.GetHostNameOverrideConfigmapName(), opts.HostNameOverrideConfigmapName)
+	})
+
+	t.Run("shards get nothing when nothing is configured", func(t *testing.T) {
+		sc := newShardedCluster(func(spec *mdbv1.MongoDbSpec) {})
+
+		opts := ShardOptions(0, sc.Spec.ShardSpec, multicluster.LegacyCentralClusterName)(sc)
+
+		assert.Nil(t, opts.ExternalAccessConfiguration)
+		assert.Empty(t, opts.HostNameOverrideConfigmapName)
+	})
+}
+
+func TestReplicaSetOptionsCarryTopLevelExternalAccess(t *testing.T) {
+	topLevel := &mdbv1.ExternalAccessConfiguration{ExternalDomain: new("rs.example.com")}
+	rs := mdbv1.NewReplicaSetBuilder().SetName("rs").SetNamespace("test-ns").SetMembers(3).Build()
+	rs.Spec.ExternalAccessConfiguration = topLevel
+
+	opts := ReplicaSetOptions()(*rs)
+
+	require.NotNil(t, opts.ExternalAccessConfiguration)
+	assert.Equal(t, "rs.example.com", *opts.ExternalAccessConfiguration.ExternalDomain)
+	// An external domain means processes advertise their external hostname, which only works with the
+	// hostname override ConfigMap mounted into the pods.
+	assert.Equal(t, rs.GetHostNameOverrideConfigmapName(), opts.HostNameOverrideConfigmapName)
+}
+
+func TestReplicaSetStatefulSetStripsOwnerLabels(t *testing.T) {
+	labels := map[string]string{"app": "demo", util.MongoDBMultiClusterResourceOwnerLabel: "spoofed-mdbm"}
+	rs := mdbv1.NewReplicaSetBuilder().SetName("rs").SetNamespace("test-ns").SetMembers(3).Build()
+	rs.Labels = labels
+
+	opts := ReplicaSetOptions(GetPodEnvOptions())(*rs)
+	opts.StsLabels = rs.GetOwnerLabels()
+	sts := DatabaseStatefulSet(*rs, func(mdb mdbv1.MongoDB) DatabaseStatefulSetOptions { return opts }, zap.S())
+
+	assert.Equal(t, "demo", sts.Labels["app"], "non-reserved user label must survive")
+	assert.NotContains(t, sts.Labels, util.MongoDBMultiClusterResourceOwnerLabel, "spoofed participant key must be stripped")
+
+	ownerLabels := rs.GetOwnerLabels()
+	require.NotEmpty(t, ownerLabels)
+	for k, v := range ownerLabels {
+		assert.Equal(t, v, sts.Labels[k], "owner label %s applied via StsLabels must be present", k)
+	}
+}
+
+// TestStandaloneOptionsCarryTopLevelExternalAccess guards against the external service of a standalone
+// being deleted on the next reconciliation: create.DatabaseInKubernetes creates or deletes it based on
+// DatabaseStatefulSetOptions.ExternalAccessConfiguration, so StandaloneOptions has to populate it.
+func TestStandaloneOptionsCarryTopLevelExternalAccess(t *testing.T) {
+	st := mdbv1.NewStandaloneBuilder().SetName("st").SetNamespace("test-ns").Build()
+	st.Spec.ExternalAccessConfiguration = &mdbv1.ExternalAccessConfiguration{ExternalDomain: new("st.example.com")}
+
+	opts := StandaloneOptions()(*st)
+
+	require.NotNil(t, opts.ExternalAccessConfiguration)
+	assert.Equal(t, "st.example.com", *opts.ExternalAccessConfiguration.ExternalDomain)
+}
+
+func TestStandaloneOptionsWithoutExternalAccess(t *testing.T) {
+	st := mdbv1.NewStandaloneBuilder().SetName("st").SetNamespace("test-ns").Build()
+
+	opts := StandaloneOptions()(*st)
+
+	assert.Nil(t, opts.ExternalAccessConfiguration)
+}
+
+func TestStaticAgentContainerRunsLauncherFromInitImage(t *testing.T) {
+	mdb := mdbv1.NewReplicaSetBuilder().Build()
+	sts := DatabaseStatefulSet(*mdb, ReplicaSetOptions(GetPodEnvOptions(), WithDefaultArchitecture(architectures.Static)), zap.S())
+
+	agent := AgentContainer(sts)
+	require.NotNil(t, agent)
+	assert.Equal(t, staticAgentLauncherCommand, agent.Command)
+	assert.Empty(t, agent.Args)
+}
+
+func TestDatabaseLauncherSettingsPath(t *testing.T) {
+	script, err := os.ReadFile("../../../docker/mongodb-kubernetes-init-database/content/agent-launcher.sh")
+	require.NoError(t, err)
+	assert.Contains(t, string(script), "agentOpts=(-f "+path.Join(AgentSettingsPath, AgentSettingsFileName)+")")
+}
+
+// The non-static architecture execs the launcher script directly, so its command has no bash wrapper.
+func TestNonStaticAgentContainerRunsLauncherDirectly(t *testing.T) {
+	mdb := mdbv1.NewReplicaSetBuilder().Build()
+	sts := DatabaseStatefulSet(*mdb, ReplicaSetOptions(GetPodEnvOptions(), WithDefaultArchitecture(architectures.NonStatic)), zap.S())
+
+	agent := AgentContainer(sts)
+	require.NotNil(t, agent)
+	assert.Equal(t, []string{"/opt/scripts/agent-launcher.sh"}, agent.Command)
+}
+
+func TestApplyAgentSettingsHashTracksCredential(t *testing.T) {
+	mdb := mdbv1.NewReplicaSetBuilder().Build()
+	build := func(credentialHash string) string {
+		sts := DatabaseStatefulSet(*mdb, ReplicaSetOptions(GetPodEnvOptions(), func(opts *DatabaseStatefulSetOptions) {
+			opts.AgentCredentialHash = credentialHash
+		}), zap.S())
+		agent := AgentContainer(sts)
+		require.NotNil(t, agent)
+		assert.Contains(t, agent.VolumeMounts, corev1.VolumeMount{Name: AgentSettingsVolume, MountPath: AgentSettingsPath, ReadOnly: true})
+		return sts.Spec.Template.Annotations[AgentSettingsHash]
+	}
+	assert.Len(t, build("one"), 64)
+	assert.Equal(t, build("one"), build("one"))
+	assert.NotEqual(t, build("one"), build("two"), "rotating the key must roll the pods")
+}
+
+func TestMountAgentAPIKeySecretWithVaultBackend(t *testing.T) {
+	t.Setenv("SECRET_BACKEND", "VAULT_BACKEND")
+	mdb := mdbv1.NewReplicaSetBuilder().Build()
+	tests := map[string]struct {
+		vaultInjects  bool
+		expectedMount bool
+	}{
+		"Vault injects the key, so no Kubernetes Secret volume":              {vaultInjects: true, expectedMount: false},
+		"member clusters without a Vault client mount the Kubernetes Secret": {vaultInjects: false, expectedMount: true},
+	}
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			sts := DatabaseStatefulSet(*mdb, ReplicaSetOptions(
+				func(opts *DatabaseStatefulSetOptions) { opts.PodVars = &env.PodEnvVars{ProjectID: "abcd"} },
+				func(opts *DatabaseStatefulSetOptions) { opts.VaultInjectsAgentAPIKey = test.vaultInjects },
+			), zap.S())
+			assert.Equal(t, test.expectedMount, MountedAgentAPIKeySecretName(sts) != "")
+		})
+	}
+}
+
+func TestAgentSettingsSourceReadsMountedAPIKeyMatchesTheFullSettings(t *testing.T) {
+	parameters := map[string]mdbv1.StartupParameters{
+		"no customer parameters": nil,
+		"empty raw key":          {"mmsApiKey": ""},
+		"raw key":                {"mmsApiKey": "x"},
+		"customer command":       {"mmsApiKeyExec": "cmd"},
+		"empty customer command": {"mmsApiKeyExec": ""},
+		"empty base url":         {"mmsBaseUrl": ""},
+		"base url":               {"mmsBaseUrl": "https://om.example.com"},
+		"dashed empty raw key":   {"-mmsApiKey": ""},
+	}
+
+	mountedFromFullSettings := func(config *mdbv1.AgentConfig, baseURL string) bool {
+		opts := DatabaseStatefulSetOptions{AgentConfig: config, PodVars: &env.PodEnvVars{BaseURL: baseURL}}
+		return databaseAgentSettings(opts, agentRuntime{})["mmsApiKeyExec"] == agentAPIKeyExecCommand()
+	}
+
+	for name, startupParameters := range parameters {
+		for _, baseURL := range []string{"", "https://om.example.com", "https://om.example.com/", "/"} {
+			t.Run(name+" baseURL="+baseURL, func(t *testing.T) {
+				config := &mdbv1.AgentConfig{StartupParameters: startupParameters}
+
+				assert.Equal(t, mountedFromFullSettings(config, baseURL), AgentSettingsSource{Config: config}.ReadsMountedAPIKey(baseURL))
+				assert.Equal(t, mountedFromFullSettings(nil, baseURL), AgentSettingsSource{}.ReadsMountedAPIKey(baseURL), "a nil agent config must not change the answer")
+			})
+		}
+	}
+}
+
+func TestAgentSettingsSourceAPIKeyOverride(t *testing.T) {
+	tests := map[string]struct {
+		config           *mdbv1.AgentConfig
+		expectedKey      string
+		expectedOverride bool
+	}{
+		"no agent config":                {config: nil},
+		"empty raw key":                  {config: &mdbv1.AgentConfig{StartupParameters: mdbv1.StartupParameters{"mmsApiKey": ""}}},
+		"raw key":                        {config: &mdbv1.AgentConfig{StartupParameters: mdbv1.StartupParameters{"mmsApiKey": "customer-key"}}, expectedKey: "customer-key", expectedOverride: true},
+		"customer command reads the key": {config: &mdbv1.AgentConfig{StartupParameters: mdbv1.StartupParameters{"mmsApiKey": "customer-key", "mmsApiKeyExec": "cat /custom/key"}}},
+		"dashed raw key":                 {config: &mdbv1.AgentConfig{StartupParameters: mdbv1.StartupParameters{"-mmsApiKey": "customer-key"}}, expectedKey: "customer-key", expectedOverride: true},
+	}
+
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			key, override := AgentSettingsSource{Config: test.config}.APIKeyOverride()
+
+			assert.Equal(t, test.expectedKey, key)
+			assert.Equal(t, test.expectedOverride, override)
+		})
+	}
+}
+
+func TestAgentSettingsSourceCustomerAPIKeyExec(t *testing.T) {
+	tests := map[string]struct {
+		config       *mdbv1.AgentConfig
+		expectedExec string
+	}{
+		"no agent config":         {config: nil},
+		"no startup options":      {config: &mdbv1.AgentConfig{}},
+		"empty command":           {config: &mdbv1.AgentConfig{StartupParameters: mdbv1.StartupParameters{"mmsApiKeyExec": ""}}},
+		"customer command":        {config: &mdbv1.AgentConfig{StartupParameters: mdbv1.StartupParameters{"mmsApiKeyExec": "cat /custom/key"}}, expectedExec: "cat /custom/key"},
+		"dashed customer command": {config: &mdbv1.AgentConfig{StartupParameters: mdbv1.StartupParameters{"-mmsApiKeyExec": "cat /custom/key"}}, expectedExec: "cat /custom/key"},
+	}
+
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, test.expectedExec, AgentSettingsSource{Config: test.config}.CustomerAPIKeyExec())
+		})
+	}
+}
+
+func TestAgentSettingsSourceReadsCredential(t *testing.T) {
+	const omURL = "https://om.example.com"
+	tests := map[string]struct {
+		config           *mdbv1.AgentConfig
+		baseURL          string
+		expectedReadsKey bool
+	}{
+		"no agent config and no base URL":      {},
+		"no agent config and a base URL":       {baseURL: omURL, expectedReadsKey: true},
+		"customer URL without a base URL":      {config: &mdbv1.AgentConfig{StartupParameters: mdbv1.StartupParameters{"mmsBaseUrl": "https://customer.example.com"}}, expectedReadsKey: true},
+		"dashed customer URL":                  {config: &mdbv1.AgentConfig{StartupParameters: mdbv1.StartupParameters{"-mmsBaseUrl": "https://customer.example.com"}}, expectedReadsKey: true},
+		"empty customer URL beats a base URL":  {config: &mdbv1.AgentConfig{StartupParameters: mdbv1.StartupParameters{"mmsBaseUrl": ""}}, baseURL: omURL},
+		"customer URL beats a base URL":        {config: &mdbv1.AgentConfig{StartupParameters: mdbv1.StartupParameters{"mmsBaseUrl": "https://customer.example.com"}}, baseURL: omURL, expectedReadsKey: true},
+		"unrelated startup options":            {config: &mdbv1.AgentConfig{StartupParameters: mdbv1.StartupParameters{"logLevel": "DEBUG"}}, baseURL: omURL, expectedReadsKey: true},
+		"a slash-only base URL is not trimmed": {baseURL: "/", expectedReadsKey: true},
+	}
+
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, test.expectedReadsKey, AgentSettingsSource{Config: test.config}.ReadsCredential(test.baseURL))
+		})
+	}
+}
+
+func TestDatabaseAgentSettingsSourceMatchesConstructors(t *testing.T) {
+	customerPodTemplate := &corev1.PodTemplateSpec{Spec: corev1.PodSpec{Hostname: "customer-host"}}
+
+	replicaSetWithTemplate := mdbv1.NewReplicaSetBuilder().Build()
+	replicaSetWithTemplate.Spec.PodSpec.PodTemplateWrapper.PodTemplate = customerPodTemplate
+	standaloneWithTemplate := mdbv1.NewStandaloneBuilder().Build()
+	standaloneWithTemplate.Spec.PodSpec.PodTemplateWrapper.PodTemplate = customerPodTemplate
+
+	tests := map[string]struct {
+		mdb   mdbv1.MongoDB
+		build func(mdbv1.MongoDB) DatabaseStatefulSetOptions
+	}{
+		"standalone without pod template": {
+			mdb:   *mdbv1.NewStandaloneBuilder().Build(),
+			build: func(mdb mdbv1.MongoDB) DatabaseStatefulSetOptions { return StandaloneOptions()(mdb) },
+		},
+		"standalone with pod template": {
+			mdb:   *standaloneWithTemplate,
+			build: func(mdb mdbv1.MongoDB) DatabaseStatefulSetOptions { return StandaloneOptions()(mdb) },
+		},
+		"replicaset without pod template": {
+			mdb:   *mdbv1.NewReplicaSetBuilder().Build(),
+			build: func(mdb mdbv1.MongoDB) DatabaseStatefulSetOptions { return ReplicaSetOptions()(mdb) },
+		},
+		"replicaset with pod template": {
+			mdb:   *replicaSetWithTemplate,
+			build: func(mdb mdbv1.MongoDB) DatabaseStatefulSetOptions { return ReplicaSetOptions()(mdb) },
+		},
+	}
+
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			source := DatabaseAgentSettingsSource(test.mdb)
+			opts := test.build(test.mdb)
+
+			assert.Equal(t, &test.mdb.Spec.Agent, source.Config)
+			assert.Equal(t, opts.AgentConfig, source.Config)
+			assert.Equal(t, opts.StatefulSetSpecOverride, source.Override)
+			assert.Equal(t, opts.AgentSettingsSource(), source)
+		})
+	}
+}
+
+func TestShardedAgentSettingsSourceMatchesConstructors(t *testing.T) {
+	sc := mdbv1.NewClusterBuilder().Build()
+	kubeClient, _ := mock.NewDefaultFakeClient(sc)
+	shardSpec, memberCluster := createShardSpecAndDefaultCluster(kubeClient, sc)
+	configSrvSpec := createConfigSrvSpec(sc)
+	mongosSpec := createMongosSpec(sc)
+
+	tests := map[string]struct {
+		spec  *mdbv1.ShardedClusterComponentSpec
+		build func(spec *mdbv1.ShardedClusterComponentSpec) func(mdbv1.MongoDB) DatabaseStatefulSetOptions
+	}{
+		"shard": {
+			spec: shardSpec,
+			build: func(spec *mdbv1.ShardedClusterComponentSpec) func(mdbv1.MongoDB) DatabaseStatefulSetOptions {
+				return ShardOptions(0, spec, memberCluster.Name)
+			},
+		},
+		"config server": {
+			spec: configSrvSpec,
+			build: func(spec *mdbv1.ShardedClusterComponentSpec) func(mdbv1.MongoDB) DatabaseStatefulSetOptions {
+				return ConfigServerOptions(spec, memberCluster.Name)
+			},
+		},
+		"mongos": {
+			spec: mongosSpec,
+			build: func(spec *mdbv1.ShardedClusterComponentSpec) func(mdbv1.MongoDB) DatabaseStatefulSetOptions {
+				return MongosOptions(spec, memberCluster.Name)
+			},
+		},
+	}
+
+	for name, test := range tests {
+		t.Run(name+" without cluster statefulset override", func(t *testing.T) {
+			source := ShardedAgentSettingsSource(test.spec, memberCluster.Name)
+			opts := test.build(test.spec)(*sc)
+
+			assert.Equal(t, test.spec.GetAgentConfig(), source.Config)
+			assert.Equal(t, opts.AgentConfig, source.Config)
+			assert.Nil(t, source.Override)
+			assert.Equal(t, opts.StatefulSetSpecOverride, source.Override)
+		})
+
+		t.Run(name+" with cluster statefulset override", func(t *testing.T) {
+			override := appsv1.StatefulSetSpec{Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{Hostname: "member-cluster-host"}}}
+			spec := test.spec.DeepCopy()
+			spec.ClusterSpecList[0].StatefulSetConfiguration = &v1.StatefulSetConfiguration{SpecWrapper: v1.StatefulSetSpecWrapper{Spec: override}}
+
+			source := ShardedAgentSettingsSource(spec, memberCluster.Name)
+			opts := test.build(spec)(*sc)
+
+			assert.Equal(t, &override, source.Override)
+			assert.Equal(t, opts.StatefulSetSpecOverride, source.Override)
+		})
+	}
+}
+
+func TestAgentAPIKeyOverrideUsesGeneratedVaultSecret(t *testing.T) {
+	t.Setenv("SECRET_BACKEND", "VAULT_BACKEND")
+	mdb := mdbv1.NewReplicaSetBuilder().SetAgentConfig(mdbv1.AgentConfig{StartupParameters: mdbv1.StartupParameters{"mmsApiKey": "customer-api-key"}}).Build()
+	sts := DatabaseStatefulSet(*mdb, ReplicaSetOptions(GetPodEnvOptions()), zap.S())
+	assert.True(t, strings.HasSuffix(sts.Spec.Template.Annotations["vault.hashicorp.com/agent-inject-secret-agentApiKey"], "/"+AgentAPIKeyOverrideSecretName(sts.Name)))
+	assert.NotContains(t, fmt.Sprint(sts.Spec.Template), "customer-api-key")
 }

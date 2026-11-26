@@ -7,8 +7,8 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	mdbv1 "github.com/mongodb/mongodb-kubernetes/api/v1/mdb"
-	"github.com/mongodb/mongodb-kubernetes/mongodb-community-operator/pkg/kube/configmap"
+	mdbv1 "github.com/mongodb/mongodb-kubernetes/api/mongodb/v1/mdb"
+	"github.com/mongodb/mongodb-kubernetes/pkg/kube/configmap"
 	"github.com/mongodb/mongodb-kubernetes/pkg/util"
 	"github.com/mongodb/mongodb-kubernetes/pkg/util/env"
 )
@@ -26,7 +26,24 @@ func validateProjectConfig(ctx context.Context, cmGetter configmap.Getter, proje
 			return nil, xerrors.Errorf(`property "%s" is not specified in ConfigMap %s`, requiredField, projectConfigMap)
 		}
 	}
+
+	if err := validateBaseURL(data[util.OmBaseUrl]); err != nil {
+		return nil, xerrors.Errorf(`property "%s" in ConfigMap %s is not a valid Ops Manager base URL: %w`, util.OmBaseUrl, projectConfigMap, err)
+	}
 	return data, nil
+}
+
+// validateBaseURL makes sure the Ops Manager base URL is a plain http(s) URL with a host, rejecting query
+// strings and fragments.
+func validateBaseURL(baseURL string) error {
+	u, err := util.ParseURL(baseURL)
+	if err != nil {
+		return err
+	}
+	if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return xerrors.Errorf("query string or fragment is not allowed: %s", baseURL)
+	}
+	return nil
 }
 
 // ReadProjectConfig returns a "Project" config build from a ConfigMap with a series of attributes
@@ -70,12 +87,6 @@ func ReadProjectConfig(ctx context.Context, cmGetter configmap.Getter, projectCo
 		}
 	}
 
-	var useCustomCA bool
-	useCustomCAData, ok := data[util.UseCustomCAConfigMap]
-	if ok {
-		useCustomCA = useCustomCAData != falseCustomCASetting
-	}
-
 	return mdbv1.ProjectConfig{
 		BaseURL:     baseURL,
 		ProjectName: projectName,
@@ -100,9 +111,5 @@ func ReadProjectConfig(ctx context.Context, cmGetter configmap.Getter, projectCo
 			// Pod.
 			SSLMMSCAConfigMapContents: caFile,
 		},
-
-		Credentials: data[util.OmCredentials],
-
-		UseCustomCA: useCustomCA,
 	}, nil
 }

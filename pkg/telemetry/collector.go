@@ -10,24 +10,30 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.uber.org/zap"
 	"golang.org/x/xerrors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/client-go/rest"
-	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/cluster"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	kubeclient "sigs.k8s.io/controller-runtime/pkg/client"
 
-	mdbv1 "github.com/mongodb/mongodb-kubernetes/api/v1/mdb"
-	mdbmultiv1 "github.com/mongodb/mongodb-kubernetes/api/v1/mdbmulti"
-	omv1 "github.com/mongodb/mongodb-kubernetes/api/v1/om"
-	searchv1 "github.com/mongodb/mongodb-kubernetes/api/v1/search"
-	userv1 "github.com/mongodb/mongodb-kubernetes/api/v1/user"
-	mcov1 "github.com/mongodb/mongodb-kubernetes/mongodb-community-operator/api/v1"
-	"github.com/mongodb/mongodb-kubernetes/mongodb-community-operator/pkg/util/envvar"
+	mdbv1 "github.com/mongodb/mongodb-kubernetes/api/mongodb/v1/mdb"
+	mdbmultiv1 "github.com/mongodb/mongodb-kubernetes/api/mongodb/v1/mdbmulti"
+	omv1 "github.com/mongodb/mongodb-kubernetes/api/mongodb/v1/om"
+	searchv1 "github.com/mongodb/mongodb-kubernetes/api/mongodb/v1/search"
+	mdbstatus "github.com/mongodb/mongodb-kubernetes/api/mongodb/v1/status"
+	userv1 "github.com/mongodb/mongodb-kubernetes/api/mongodb/v1/user"
+	mcov1 "github.com/mongodb/mongodb-kubernetes/mongodb-community-operator/api/v1" //nolint:depguard
 	"github.com/mongodb/mongodb-kubernetes/pkg/images"
 	"github.com/mongodb/mongodb-kubernetes/pkg/util"
 	"github.com/mongodb/mongodb-kubernetes/pkg/util/architectures"
+	"github.com/mongodb/mongodb-kubernetes/pkg/util/env"
 	"github.com/mongodb/mongodb-kubernetes/pkg/util/versionutil"
+)
+
+const (
+	InstallerEnvVar = "MCK_INSTALLER"
 )
 
 // Logger should default to the global default from zap. Running into the main function of this package
@@ -50,14 +56,16 @@ type LeaderRunnable struct {
 	currentNamespace        string
 	mongodbImage            string
 	databaseNonStaticImage  string
+	installerMethod         string
 	configuredOperatorEnv   util.OperatorEnvironment
+	defaultArchitecture     architectures.DefaultArchitecture
 }
 
 func (l *LeaderRunnable) NeedLeaderElection() bool {
 	return true
 }
 
-func NewLeaderRunnable(operatorMgr manager.Manager, memberClusterObjectsMap map[string]cluster.Cluster, currentNamespace, mongodbImage, databaseNonStaticImage string, operatorEnv util.OperatorEnvironment) (*LeaderRunnable, error) {
+func NewLeaderRunnable(operatorMgr manager.Manager, memberClusterObjectsMap map[string]cluster.Cluster, currentNamespace, mongodbImage, databaseNonStaticImage, installerMethod string, operatorEnv util.OperatorEnvironment, defaultArchitecture architectures.DefaultArchitecture) (*LeaderRunnable, error) {
 	atlasClient, err := NewClient(nil)
 	if err != nil {
 		return nil, xerrors.Errorf("Failed creating atlas telemetry client: %w", err)
@@ -70,12 +78,14 @@ func NewLeaderRunnable(operatorMgr manager.Manager, memberClusterObjectsMap map[
 		configuredOperatorEnv:   operatorEnv,
 		mongodbImage:            mongodbImage,
 		databaseNonStaticImage:  databaseNonStaticImage,
+		installerMethod:         installerMethod,
+		defaultArchitecture:     defaultArchitecture,
 	}, nil
 }
 
 func (l *LeaderRunnable) Start(ctx context.Context) error {
 	Logger.Debug("Starting leader-only telemetry goroutine")
-	RunTelemetry(ctx, l.mongodbImage, l.databaseNonStaticImage, l.currentNamespace, l.operatorMgr, l.memberClusterObjectsMap, l.atlasClient, l.configuredOperatorEnv)
+	RunTelemetry(ctx, l.mongodbImage, l.databaseNonStaticImage, l.currentNamespace, l.installerMethod, l.operatorMgr, l.memberClusterObjectsMap, l.atlasClient, l.configuredOperatorEnv, l.defaultArchitecture)
 
 	return nil
 }
@@ -83,7 +93,7 @@ func (l *LeaderRunnable) Start(ctx context.Context) error {
 type snapshotCollector func(ctx context.Context, memberClusterMap map[string]ConfigClient, operatorClusterMgr manager.Manager, operatorUUID, mongodbImage, databaseNonStaticImage string) []Event
 
 // RunTelemetry lists the specified CRDs and sends them as events to Segment
-func RunTelemetry(leaderTrace context.Context, mongodbImage, databaseNonStaticImage, namespace string, operatorClusterMgr manager.Manager, clusterMap map[string]cluster.Cluster, atlasClient *Client, configuredOperatorEnv util.OperatorEnvironment) {
+func RunTelemetry(leaderTrace context.Context, mongodbImage, databaseNonStaticImage, namespace, installerMethod string, operatorClusterMgr manager.Manager, clusterMap map[string]cluster.Cluster, atlasClient *Client, configuredOperatorEnv util.OperatorEnvironment, defaultArchitecture architectures.DefaultArchitecture) {
 	Logger.Debug("Collecting telemetry!")
 	ctx, span := TRACER.Start(leaderTrace, "RunTelemetry")
 	span.SetAttributes(
@@ -91,7 +101,7 @@ func RunTelemetry(leaderTrace context.Context, mongodbImage, databaseNonStaticIm
 	)
 	defer span.End()
 
-	intervalStr := envvar.GetEnvOrDefault(CollectionFrequency, DefaultCollectionFrequencyStr) // nolint:forbidigo
+	intervalStr := env.ReadOrDefault(CollectionFrequency, DefaultCollectionFrequencyStr) // nolint:forbidigo
 	duration, err := time.ParseDuration(intervalStr)
 	if err != nil || duration < time.Minute {
 		Logger.Warn("Failed converting %s to a duration or value is too small (minimum is one minute), using default 1h", CollectionFrequency)
@@ -108,12 +118,14 @@ func RunTelemetry(leaderTrace context.Context, mongodbImage, databaseNonStaticIm
 	// Mapping of snapshot types to their respective collector functions
 	// The functions are not 100% identical, this map takes care of that
 	snapshotCollectors := map[EventType]func(ctx context.Context, memberClusterMap map[string]ConfigClient, operatorClusterMgr manager.Manager, operatorUUID, mongodbImage, databaseNonStaticImage string) []Event{
-		Operators: collectOperatorSnapshot,
+		Operators: func(ctx context.Context, memberClusterMap map[string]ConfigClient, operatorClusterMgr manager.Manager, operatorUUID, _, _ string) []Event {
+			return collectOperatorSnapshot(ctx, memberClusterMap, operatorClusterMgr, operatorUUID, installerMethod)
+		},
 		Clusters: func(ctx context.Context, cc map[string]ConfigClient, operatorClusterMgr manager.Manager, _, _, _ string) []Event {
 			return collectClustersSnapshot(ctx, cc, operatorClusterMgr)
 		},
 		Deployments: func(ctx context.Context, _ map[string]ConfigClient, operatorClusterMgr manager.Manager, operatorUUID, mongodbImage, databaseNonStaticImage string) []Event {
-			return collectDeploymentsSnapshot(ctx, operatorClusterMgr, operatorUUID, mongodbImage, databaseNonStaticImage)
+			return collectDeploymentsSnapshot(ctx, operatorClusterMgr, operatorUUID, mongodbImage, databaseNonStaticImage, defaultArchitecture)
 		},
 	}
 
@@ -160,7 +172,7 @@ func collectAndSendSnapshot(ctx context.Context, eventType EventType, cf snapsho
 	handleEvents(ctx, atlasClient, events, eventType, namespace, operatorClusterMgr.GetClient())
 }
 
-func collectOperatorSnapshot(ctx context.Context, memberClusterMap map[string]ConfigClient, operatorClusterMgr manager.Manager, operatorUUID, _, _ string) []Event {
+func collectOperatorSnapshot(ctx context.Context, memberClusterMap map[string]ConfigClient, operatorClusterMgr manager.Manager, operatorUUID, installerMethod string) []Event {
 	var kubeClusterUUIDList []string
 	uncachedClient := operatorClusterMgr.GetAPIReader()
 	kubeClusterOperatorUUID := getKubernetesClusterUUID(ctx, uncachedClient)
@@ -186,6 +198,7 @@ func collectOperatorSnapshot(ctx context.Context, memberClusterMap map[string]Co
 		OperatorType:         MEKO,
 		OperatorArchitecture: runtime.GOARCH,
 		OperatorOS:           runtime.GOOS,
+		OperatorInstaller:    installerMethod,
 	}
 
 	event := createEvent(operatorEvent, time.Now(), Operators)
@@ -196,7 +209,7 @@ func collectOperatorSnapshot(ctx context.Context, memberClusterMap map[string]Co
 	return []Event{*event}
 }
 
-func collectDeploymentsSnapshot(ctx context.Context, operatorClusterMgr manager.Manager, operatorUUID, mongodbImage, databaseNonStaticImage string) []Event {
+func collectDeploymentsSnapshot(ctx context.Context, operatorClusterMgr manager.Manager, operatorUUID, mongodbImage, databaseNonStaticImage string, defaultArchitecture architectures.DefaultArchitecture) []Event {
 	var events []Event
 	operatorClusterClient := operatorClusterMgr.GetClient()
 	if operatorClusterClient == nil {
@@ -205,16 +218,16 @@ func collectDeploymentsSnapshot(ctx context.Context, operatorClusterMgr manager.
 	}
 
 	now := time.Now()
-	events = append(events, getMdbEvents(ctx, operatorClusterClient, operatorUUID, mongodbImage, databaseNonStaticImage, now)...)
-	events = append(events, addMultiEvents(ctx, operatorClusterClient, operatorUUID, mongodbImage, databaseNonStaticImage, now)...)
+	events = append(events, getMdbEvents(ctx, operatorClusterClient, operatorUUID, mongodbImage, databaseNonStaticImage, defaultArchitecture, now)...)
+	events = append(events, addMultiEvents(ctx, operatorClusterClient, operatorUUID, mongodbImage, databaseNonStaticImage, defaultArchitecture, now)...)
 	// No need to pass databaseNonStaticImage because it is for sure not enterprise image
-	events = append(events, addOmEvents(ctx, operatorClusterClient, operatorUUID, mongodbImage, now)...)
-	events = append(events, addCommunityEvents(ctx, operatorClusterClient, operatorUUID, mongodbImage, now)...)
-	events = append(events, addSearchEvents(ctx, operatorClusterClient, operatorUUID, now)...)
+	events = append(events, addOmEvents(ctx, operatorClusterClient, operatorUUID, mongodbImage, defaultArchitecture, now)...)
+	events = append(events, addCommunityEvents(ctx, operatorClusterClient, operatorUUID, now)...)
+	events = append(events, addSearchEvents(ctx, operatorClusterClient, operatorUUID, defaultArchitecture, now)...)
 	return events
 }
 
-func getMdbEvents(ctx context.Context, operatorClusterClient kubeclient.Client, operatorUUID, mongodbImage, databaseNonStaticImage string, now time.Time) []Event {
+func getMdbEvents(ctx context.Context, operatorClusterClient kubeclient.Client, operatorUUID, mongodbImage, databaseNonStaticImage string, defaultArchitecture architectures.DefaultArchitecture, now time.Time) []Event {
 	var events []Event
 	mdbList := &mdbv1.MongoDBList{}
 
@@ -223,27 +236,30 @@ func getMdbEvents(ctx context.Context, operatorClusterClient kubeclient.Client, 
 	} else {
 		for _, item := range mdbList.Items {
 			imageURL := mongodbImage
-			if !architectures.IsRunningStaticArchitecture(item.Annotations) {
+			if !architectures.IsRunningStaticArchitecture(item.Annotations, defaultArchitecture) {
 				imageURL = databaseNonStaticImage
 			}
 
 			numberOfClustersUsed := getMaxNumberOfClustersSCIsDeployedOn(item)
 			properties := DeploymentUsageSnapshotProperties{
-				DeploymentUID:            string(item.UID),
+				Role:                     item.Spec.Role,
+				DeploymentUID:            item.TelemetryIdentifier(),
 				OperatorID:               operatorUUID,
-				Architecture:             string(architectures.GetArchitecture(item.Annotations)),
+				Architecture:             string(architectures.GetArchitecture(item.Annotations, defaultArchitecture)),
 				IsMultiCluster:           item.Spec.IsMultiCluster(),
 				Type:                     string(item.Spec.GetResourceType()),
 				IsRunningEnterpriseImage: images.IsEnterpriseImage(imageURL),
-				ExternalDomains:          getExternalDomainProperty(item),
+				ExternalDomains:          getExternalDomainPropertyForMongoDB(item),
 				CustomRoles:              getCustomRoles(item.Spec.Security),
 				AuthenticationModes:      getAuthenticationModes(item.Spec.Security),
 				AuthenticationAgentMode:  getAuthenticationAgentMode(item.Spec.Security),
 			}
 
 			if numberOfClustersUsed > 0 {
-				properties.DatabaseClusters = ptr.To(numberOfClustersUsed)
+				properties.DatabaseClusters = &numberOfClustersUsed
 			}
+
+			populateMigrationFields(&properties, item.Status.Conditions, len(item.Spec.GetExternalMembers()))
 
 			if event := createEvent(properties, now, Deployments); event != nil {
 				events = append(events, *event)
@@ -253,7 +269,7 @@ func getMdbEvents(ctx context.Context, operatorClusterClient kubeclient.Client, 
 	return events
 }
 
-func addMultiEvents(ctx context.Context, operatorClusterClient kubeclient.Client, operatorUUID, mongodbImage, databaseNonStaticImage string, now time.Time) []Event {
+func addMultiEvents(ctx context.Context, operatorClusterClient kubeclient.Client, operatorUUID, mongodbImage, databaseNonStaticImage string, defaultArchitecture architectures.DefaultArchitecture, now time.Time) []Event {
 	var events []Event
 
 	mdbMultiList := &mdbmultiv1.MongoDBMultiClusterList{}
@@ -262,17 +278,18 @@ func addMultiEvents(ctx context.Context, operatorClusterClient kubeclient.Client
 	}
 	for _, item := range mdbMultiList.Items {
 		imageURL := mongodbImage
-		if !architectures.IsRunningStaticArchitecture(item.Annotations) {
+		if !architectures.IsRunningStaticArchitecture(item.Annotations, defaultArchitecture) {
 			imageURL = databaseNonStaticImage
 		}
 
 		clusters := len(item.Spec.ClusterSpecList)
 
 		properties := DeploymentUsageSnapshotProperties{
-			DatabaseClusters:         ptr.To(clusters), // cannot be null in mdbmulti
-			DeploymentUID:            string(item.UID),
+			DatabaseClusters:         &clusters, // cannot be null in mdbmulti
+			Role:                     item.Spec.Role,
+			DeploymentUID:            item.TelemetryIdentifier(),
 			OperatorID:               operatorUUID,
-			Architecture:             string(architectures.GetArchitecture(item.Annotations)),
+			Architecture:             string(architectures.GetArchitecture(item.Annotations, defaultArchitecture)),
 			IsMultiCluster:           true,
 			Type:                     string(item.Spec.GetResourceType()),
 			IsRunningEnterpriseImage: images.IsEnterpriseImage(imageURL),
@@ -290,7 +307,7 @@ func addMultiEvents(ctx context.Context, operatorClusterClient kubeclient.Client
 	return events
 }
 
-func addOmEvents(ctx context.Context, operatorClusterClient kubeclient.Client, operatorUUID, mongodbImage string, now time.Time) []Event {
+func addOmEvents(ctx context.Context, operatorClusterClient kubeclient.Client, operatorUUID, mongodbImage string, defaultArchitecture architectures.DefaultArchitecture, now time.Time) []Event {
 	var events []Event
 	omList := &omv1.MongoDBOpsManagerList{}
 
@@ -300,23 +317,25 @@ func addOmEvents(ctx context.Context, operatorClusterClient kubeclient.Client, o
 		for _, item := range omList.Items {
 			// Detect enterprise
 			omClusters := len(item.Spec.ClusterSpecList)
-			appDBClusters := len(item.Spec.AppDB.ClusterSpecList)
+			appDBProperties := getAppDBProperties(ctx, operatorClusterClient, item)
 			properties := DeploymentUsageSnapshotProperties{
+				AppDBBackupMode:          appDBProperties.BackupMode,
+				ExternalAppDB:            appDBProperties.ExternalAppDB,
 				DeploymentUID:            string(item.UID),
 				OperatorID:               operatorUUID,
-				Architecture:             string(architectures.GetArchitecture(item.Annotations)),
+				Architecture:             string(architectures.GetArchitecture(item.Annotations, defaultArchitecture)),
 				IsMultiCluster:           item.Spec.IsMultiCluster(),
 				Type:                     "OpsManager",
 				IsRunningEnterpriseImage: images.IsEnterpriseImage(mongodbImage),
-				ExternalDomains:          getExternalDomainPropertyForOpsManager(item),
+				ExternalDomains:          appDBProperties.ExternalDomains,
 			}
 
 			if omClusters > 0 {
-				properties.OmClusters = ptr.To(omClusters)
+				properties.OmClusters = &omClusters
 			}
 
-			if appDBClusters > 0 {
-				properties.AppDBClusters = ptr.To(appDBClusters)
+			if appDBProperties.Clusters > 0 {
+				properties.AppDBClusters = &appDBProperties.Clusters
 			}
 
 			if event := createEvent(properties, now, Deployments); event != nil {
@@ -325,6 +344,25 @@ func addOmEvents(ctx context.Context, operatorClusterClient kubeclient.Client, o
 		}
 	}
 	return events
+}
+
+type AppDBProperties struct {
+	ExternalAppDB   string
+	BackupMode      string
+	Clusters        int
+	ExternalDomains string
+}
+
+func getAppDBProperties(ctx context.Context, operatorClusterClient kubeclient.Client, om omv1.MongoDBOpsManager) AppDBProperties {
+	ref := om.Spec.ExternalAppDBRef
+	if ref != nil {
+		return resolveExternalAppDBProperties(ctx, operatorClusterClient, ref)
+	}
+
+	return AppDBProperties{
+		Clusters:        len(om.Spec.AppDB.ClusterSpecList),
+		ExternalDomains: getExternalDomainPropertyForAppDB(om),
+	}
 }
 
 func createEvent(properties FlatProperties, now time.Time, eventType EventType) *Event {
@@ -341,7 +379,7 @@ func createEvent(properties FlatProperties, now time.Time, eventType EventType) 
 	}
 }
 
-func addCommunityEvents(ctx context.Context, operatorClusterClient kubeclient.Client, operatorUUID, mongodbImage string, now time.Time) []Event {
+func addCommunityEvents(ctx context.Context, operatorClusterClient kubeclient.Client, operatorUUID string, now time.Time) []Event {
 	var events []Event
 	communityList := &mcov1.MongoDBCommunityList{}
 
@@ -355,7 +393,7 @@ func addCommunityEvents(ctx context.Context, operatorClusterClient kubeclient.Cl
 				Architecture:             "static", // Community operator is always static
 				IsMultiCluster:           false,    // Community operator doesn't support multi-cluster
 				Type:                     "Community",
-				IsRunningEnterpriseImage: images.IsEnterpriseImage(mongodbImage),
+				IsRunningEnterpriseImage: isCommunityRunningEnterpriseImage(item),
 			}
 			if event := createEvent(properties, now, Deployments); event != nil {
 				events = append(events, *event)
@@ -365,7 +403,19 @@ func addCommunityEvents(ctx context.Context, operatorClusterClient kubeclient.Cl
 	return events
 }
 
-func resolveSearchSource(ctx context.Context, operatorClusterClient kubeclient.Client, source *userv1.MongoDBResourceRef) (architecture string, isEnterprise bool, ok bool) {
+// isCommunityRunningEnterpriseImage checks if a MongoDBCommunity CR is configured to run an
+// enterprise MongoDB image. Community CRs default to the community server image; enterprise
+// is only used when the user explicitly overrides the mongod container image in the CR spec.
+func isCommunityRunningEnterpriseImage(mdb mcov1.MongoDBCommunity) bool {
+	for _, c := range mdb.Spec.StatefulSetConfiguration.SpecWrapper.Spec.Template.Spec.Containers {
+		if c.Name == "mongod" && len(c.Image) > 0 {
+			return images.IsEnterpriseImage(c.Image)
+		}
+	}
+	return false
+}
+
+func resolveSearchSource(ctx context.Context, operatorClusterClient kubeclient.Client, source *userv1.MongoDBResourceRef, defaultArchitecture architectures.DefaultArchitecture) (architecture string, isEnterprise bool, ok bool) {
 	if source == nil {
 		return "external", false, true // we cheat and hijack the Architecture field to indicate this Search resource is configured with an external MongoDB source
 	}
@@ -374,7 +424,7 @@ func resolveSearchSource(ctx context.Context, operatorClusterClient kubeclient.C
 
 	mdb := &mdbv1.MongoDB{}
 	if err := operatorClusterClient.Get(ctx, key, mdb); err == nil {
-		return string(architectures.GetArchitecture(mdb.Annotations)), true, true
+		return string(architectures.GetArchitecture(mdb.Annotations, defaultArchitecture)), true, true
 	}
 
 	mdbc := &mcov1.MongoDBCommunity{}
@@ -385,7 +435,7 @@ func resolveSearchSource(ctx context.Context, operatorClusterClient kubeclient.C
 	return "", false, false // likely the database resource doesn't exist yet, skip telemetry for this item for now
 }
 
-func addSearchEvents(ctx context.Context, operatorClusterClient kubeclient.Client, operatorUUID string, now time.Time) []Event {
+func addSearchEvents(ctx context.Context, operatorClusterClient kubeclient.Client, operatorUUID string, defaultArchitecture architectures.DefaultArchitecture, now time.Time) []Event {
 	var events []Event
 	searchList := &searchv1.MongoDBSearchList{}
 
@@ -395,17 +445,20 @@ func addSearchEvents(ctx context.Context, operatorClusterClient kubeclient.Clien
 	}
 
 	for _, item := range searchList.Items {
-		architecture, isEnterprise, ok := resolveSearchSource(ctx, operatorClusterClient, item.GetMongoDBResourceRef())
+		architecture, isEnterprise, ok := resolveSearchSource(ctx, operatorClusterClient, item.GetMongoDBResourceRef(), defaultArchitecture)
 		if !ok { // search source doesn't exist yet, don't generate a telemetry event
 			continue
 		}
-		properties := DeploymentUsageSnapshotProperties{
-			DeploymentUID:            string(item.UID),
-			OperatorID:               operatorUUID,
-			Architecture:             architecture,
-			IsMultiCluster:           false, // Search doesn't support multi-cluster
-			Type:                     "Search",
-			IsRunningEnterpriseImage: isEnterprise,
+		properties := SearchDeploymentUsageSnapshotProperties{
+			DeploymentUsageSnapshotProperties: DeploymentUsageSnapshotProperties{
+				DeploymentUID:            string(item.UID),
+				OperatorID:               operatorUUID,
+				Architecture:             architecture,
+				IsMultiCluster:           false, // Search doesn't support multi-cluster
+				Type:                     "Search",
+				IsRunningEnterpriseImage: isEnterprise,
+			},
+			IsAutoEmbeddingEnabled: item.Spec.AutoEmbedding != nil,
 		}
 		if event := createEvent(properties, now, Deployments); event != nil {
 			events = append(events, *event)
@@ -429,7 +482,7 @@ func getMaxNumberOfClustersSCIsDeployedOn(item mdbv1.MongoDB) int {
 }
 
 func ReadBoolWithTrueAsDefault(envVarName string) bool {
-	envVar := envvar.GetEnvOrDefault(envVarName, "true") // nolint:forbidigo
+	envVar := env.ReadOrDefault(envVarName, "true") // nolint:forbidigo
 	return strings.TrimSpace(strings.ToLower(envVar)) == "true"
 }
 
@@ -503,28 +556,26 @@ const (
 	ExternalDomainNone            = "None"
 )
 
-func getExternalDomainProperty(mdb mdbv1.MongoDB) string {
-	isUniformExternalDomainSpecified := mdb.Spec.GetExternalDomain() != nil
-
+func getExternalDomainPropertyForMongoDB(mdb mdbv1.MongoDB) string {
 	isClusterSpecificExternalDomainSpecified := isExternalDomainSpecifiedInAnyShardedClusterSpec(mdb)
 
-	return mapExternalDomainConfigurationToEnum(isUniformExternalDomainSpecified, isClusterSpecificExternalDomainSpecified)
+	return getExternalDomainGeneric(mdb.Spec.GetExternalDomain(), isClusterSpecificExternalDomainSpecified)
 }
 
 func getExternalDomainPropertyForMongoDBMulti(mdb mdbmultiv1.MongoDBMultiCluster) string {
-	isUniformExternalDomainSpecified := mdb.Spec.GetExternalDomain() != nil
-
 	isClusterSpecificExternalDomainSpecified := isExternalDomainSpecifiedInClusterSpecList(mdb.Spec.ClusterSpecList)
 
-	return mapExternalDomainConfigurationToEnum(isUniformExternalDomainSpecified, isClusterSpecificExternalDomainSpecified)
+	return getExternalDomainGeneric(mdb.Spec.GetExternalDomain(), isClusterSpecificExternalDomainSpecified)
 }
 
-func getExternalDomainPropertyForOpsManager(om omv1.MongoDBOpsManager) string {
-	isUniformExternalDomainSpecified := om.Spec.AppDB.GetExternalDomain() != nil
-
+func getExternalDomainPropertyForAppDB(om omv1.MongoDBOpsManager) string {
 	isClusterSpecificExternalDomainSpecified := isExternalDomainSpecifiedInClusterSpecList(om.Spec.AppDB.ClusterSpecList)
 
-	return mapExternalDomainConfigurationToEnum(isUniformExternalDomainSpecified, isClusterSpecificExternalDomainSpecified)
+	return getExternalDomainGeneric(om.Spec.AppDB.GetExternalDomain(), isClusterSpecificExternalDomainSpecified)
+}
+
+func getExternalDomainGeneric(externalDomain *string, isClusterSpecificExternalDomainSpecified bool) string {
+	return mapExternalDomainConfigurationToEnum(externalDomain != nil, isClusterSpecificExternalDomainSpecified)
 }
 
 func mapExternalDomainConfigurationToEnum(isUniformExternalDomainSpecified bool, isClusterSpecificExternalDomainSpecified bool) string {
@@ -611,4 +662,68 @@ func getAuthenticationAgentMode(security *mdbv1.Security) string {
 	}
 
 	return security.Authentication.Agents.Mode
+}
+
+// populateMigrationFields records the migration lifecycle of a VM-to-Kubernetes migration.
+//
+// Snapshots are point-in-time observations of the Migrating condition, so a single snapshot never
+// carries a migration duration. Instead, an active snapshot reports the exact instant the migration
+// started and a completed snapshot reports the exact instant it finished, both taken from the
+// condition's LastTransitionTime. Duration is derived downstream by aggregating the snapshots of one
+// deploymentUID: migrationCompletedAt minus the earliest migrationStartedAt observed for it.
+func populateMigrationFields(props *DeploymentUsageSnapshotProperties, conditions []metav1.Condition, externalCount int) {
+	cond := meta.FindStatusCondition(conditions, mdbstatus.ConditionMigrating)
+	if cond == nil {
+		return
+	}
+
+	isActive := cond.Status == metav1.ConditionTrue
+	isComplete := cond.Status == metav1.ConditionFalse && cond.Reason == string(mdbstatus.MigratingReasonComplete)
+	if !isActive && !isComplete {
+		return
+	}
+
+	props.MigrationPhase = cond.Reason
+	props.ExternalMembersCount = new(externalCount)
+
+	if isActive {
+		props.MigrationStartedAt = cond.LastTransitionTime.UTC().Format(time.RFC3339)
+	} else if isComplete {
+		props.MigrationCompletedAt = cond.LastTransitionTime.UTC().Format(time.RFC3339)
+	}
+}
+
+func resolveExternalAppDBProperties(ctx context.Context, operatorClusterClient kubeclient.Client, ref *omv1.ExternalAppDBRef) AppDBProperties {
+	key := kubeclient.ObjectKey{Namespace: ref.Namespace, Name: ref.Name}
+
+	appDBProperties := AppDBProperties{
+		ExternalAppDB: ref.Kind,
+	}
+	if ref.Kind == omv1.ExternalAppDBRefKindMongoDB {
+		mdb := &mdbv1.MongoDB{}
+		if err := operatorClusterClient.Get(ctx, key, mdb); err != nil {
+			Logger.Warnf("Couldn't fetch MongoDB %s/%s for OpsManager external database reference: %v", ref.Namespace, ref.Name, err)
+			return appDBProperties
+		}
+
+		if mdb.Spec.Backup != nil {
+			appDBProperties.BackupMode = string(mdb.Spec.Backup.Mode)
+		}
+		appDBProperties.ExternalDomains = getExternalDomainGeneric(mdb.Spec.GetExternalDomain(), false)
+	} else if ref.Kind == "MongoDBMultiCluster" {
+		mdbm := &mdbmultiv1.MongoDBMultiCluster{}
+		if err := operatorClusterClient.Get(ctx, key, mdbm); err != nil {
+			Logger.Warnf("Couldn't fetch MongoDBMultiCluster %s/%s for OpsManager external database reference: %v", ref.Namespace, ref.Name, err)
+			return appDBProperties
+		}
+
+		if mdbm.Spec.Backup != nil {
+			appDBProperties.BackupMode = string(mdbm.Spec.Backup.Mode)
+		}
+		isClusterSpecificExternalDomainSpecified := isExternalDomainSpecifiedInClusterSpecList(mdbm.Spec.ClusterSpecList)
+		appDBProperties.ExternalDomains = getExternalDomainGeneric(mdbm.Spec.GetExternalDomain(), isClusterSpecificExternalDomainSpecified)
+		appDBProperties.Clusters = len(mdbm.Spec.ClusterSpecList)
+	}
+
+	return appDBProperties
 }

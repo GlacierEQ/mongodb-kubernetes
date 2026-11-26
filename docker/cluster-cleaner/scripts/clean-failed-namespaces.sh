@@ -4,15 +4,15 @@ touch error.log
 tail -F error.log &
 
 delete_resources_safely() {
-    resource_type="$1"
-    namespace="$2"
+    resource_type="${1}"
+    namespace="${2}"
 
-    echo "Attempting normal deletion of $resource_type in $namespace..."
+    echo "Attempting normal deletion of ${resource_type} in ${namespace}..."
     kubectl delete "${resource_type}" --all -n "${namespace}" --wait=true --timeout=10s 2>error.log|| true
 
     # Check if any resources are still stuck
     # Let's not fail here and continue deletion
-    resources=$(kubectl get "$resource_type" -n "${namespace}" --no-headers -o custom-columns=":metadata.name" 2>error.log || true)
+    resources=$(kubectl get "${resource_type}" -n "${namespace}" --no-headers -o custom-columns=":metadata.name" 2>error.log || true)
 
     for resource in ${resources}; do
         echo "${resource_type}/${resource} is still present, force deleting..."
@@ -20,6 +20,24 @@ delete_resources_safely() {
         kubectl patch "${resource_type}" "${resource}" -n "${namespace}" -p '{"metadata":{"finalizers":null}}' --type=merge 2>error.log || true
         kubectl delete "${resource_type}" "${resource}" -n "${namespace}" --force --grace-period=0 2>error.log || true
     done
+}
+
+delete_clusterwide_resource() {
+    resource_type="${1}"
+    resource_name="${2}"
+
+    echo "Attempting normal deletion of ${resource_type}/${resource_name}..."
+    kubectl delete "${resource_type}" "${resource_name}" --wait=true --timeout=10s 2>error.log || true
+
+    # Check if resource still exists
+    resource=$(kubectl get "${resource_type}" "${resource_name}" --no-headers -o custom-columns=":metadata.name" 2>error.log || true)
+
+    if [ -n "${resource}" ]; then
+        echo "${resource_type}/${resource_name} is still present, force deleting..."
+
+        kubectl patch "${resource_type}" "${resource_name}" -p '{"metadata":{"finalizers":null}}' --type=merge 2>error.log || true
+        kubectl delete "${resource_type}" "${resource_name}" --force --grace-period=0 2>error.log || true
+    fi
 }
 
 if [ -z ${DELETE_OLDER_THAN_AMOUNT+x} ] || [ -z ${DELETE_OLDER_THAN_UNIT+x} ]; then
@@ -39,7 +57,7 @@ kubectl get namespace -l "${LABELS}" -o name
 for namespace in $(kubectl get namespace -l "${LABELS}" -o name 2>error.log); do
     creation_time=$(kubectl get "${namespace}" -o jsonpath='{.metadata.creationTimestamp}' 2>error.log || echo "")
 
-    if [ -z "$creation_time" ]; then
+    if [ -z "${creation_time}" ]; then
         echo "Namespace ${namespace} does not exist or has no creation timestamp, skipping."
         continue
     fi
@@ -64,6 +82,7 @@ for namespace in $(kubectl get namespace -l "${LABELS}" -o name 2>error.log); do
     delete_resources_safely "mdbmc" "${namespace_name}"
     delete_resources_safely "om" "${namespace_name}"
     delete_resources_safely "clustermongodbroles" "${namespace_name}"
+    delete_clusterwide_resource "validatingwebhookconfiguration" "mdbpolicy.${namespace_name}.mongodb.com"
 
     echo "Attempting to delete namespace: ${namespace_name}"
 

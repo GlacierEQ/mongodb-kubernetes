@@ -1,8 +1,8 @@
-import time
+import subprocess
 
 import pytest
-from kubetester import kubetester
-from kubetester.automation_config_tester import AutomationConfigTester
+from kubetester import kubetester, read_secret, try_load
+from kubetester.automation_config_tester import SCRAM_AGENT_USER, AutomationConfigTester
 from kubetester.certs import (
     ISSUER_CA_NAME,
     create_mongodb_tls_certs,
@@ -52,12 +52,91 @@ def sharded_cluster(namespace: str, server_certs: str, agent_certs: str, issuer_
         namespace=namespace,
     )
     resource["spec"]["security"]["tls"]["ca"] = issuer_ca_configmap
-    yield resource.create()
+    try_load(resource)
+    return resource
+
+
+def _create_automation_agent_user(resource: MongoDB):
+    """
+    CLOUDP-383102 workaround: create the automation agent user.
+
+    When transitioning from disabled-auth → SCRAM-only, the keyfile on disk from the
+    previous auth phase blocks the localhost exception for external connections. This
+    prevents the automation agent from bootstrapping its SCRAM user, causing a deadlock.
+
+    Creates the user via kubectl exec (localhost exception inside the container).
+    Tries each config server pod. When a pod is a secondary ("not primary"/
+    NotWritablePrimary), advances to the next pod. Stops immediately on success or
+    already-exists. Raises when every candidate fails so the caller does not silently
+    burn another 600s waiting for a phase that will never come.
+    """
+    namespace = resource.namespace
+    resource_name = resource.name
+    password = read_secret(namespace, f"{resource_name}-agent-auth-secret")["automation-agent-password"]
+
+    create_user_js = f"""
+db.createUser({{
+  user: '{SCRAM_AGENT_USER}',
+  pwd: '{password}',
+  roles: ['backup','clusterAdmin','dbAdminAnyDatabase','readWriteAnyDatabase','restore','userAdminAnyDatabase'].map(r=>({{role:r,db:'admin'}})),
+  mechanisms: ['SCRAM-SHA-256']
+}})
+"""
+
+    config_pods = [resource.config_srv_pod_name(i) for i in range(resource["spec"]["configServerCount"])]
+    errors = []
+    for pod in config_pods:
+        cmd = [
+            "kubectl",
+            "exec",
+            "-n",
+            namespace,
+            pod,
+            "-c",
+            "mongodb-enterprise-database",
+            "--",
+            "env",
+            "HOME=/tmp",
+            "/usr/bin/mongosh",
+            "--tls",
+            "--tlsCAFile",
+            "/mongodb-automation/tls/ca/ca-pem",
+            "--tlsAllowInvalidHostnames",
+            "--norc",
+            "mongodb://localhost:27017/admin",
+            "--eval",
+            create_user_js,
+        ]
+        try:
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        except subprocess.TimeoutExpired:
+            errors.append(f"{pod}: timed out after 30s")
+            logger.warning(f"Timed out creating automation agent user on {pod}")
+            continue
+
+        # Never include raw mongosh stdout/stderr: create_user_js contains the
+        # password and mongosh may echo the eval'd script on error.
+        lower = f"{result.stdout}\n{result.stderr}".lower()
+        if result.returncode == 0 or "already exists" in lower:
+            logger.info(f"Pre-created {SCRAM_AGENT_USER} user on {pod}")
+            return
+        if "not primary" in lower or "notwritableprimary" in lower:
+            logger.info(f"{pod} is not primary, trying next config server pod")
+            continue
+        detail = f"returncode={result.returncode}"
+        errors.append(f"{pod}: {detail}")
+        logger.warning(f"Failed to create user on {pod}: {detail}")
+
+    raise RuntimeError(
+        f"CLOUDP-383102: Failed to create {SCRAM_AGENT_USER} user on any config server pod "
+        f"({', '.join(config_pods)}). Errors: {'; '.join(errors)}"
+    )
 
 
 @pytest.mark.e2e_sharded_cluster_x509_to_scram_transition
 class TestEnableX509ForShardedCluster(KubernetesTester):
     def test_create_resource(self, sharded_cluster: MongoDB):
+        sharded_cluster.update()
         sharded_cluster.assert_reaches_phase(Phase.Running, timeout=1200)
 
     def test_ops_manager_state_updated_correctly(self):
@@ -104,7 +183,7 @@ class TestShardedClusterDisableAuthentication(KubernetesTester):
 @pytest.mark.e2e_sharded_cluster_x509_to_scram_transition
 class TestCanEnableScramSha256:
     @TRACER.start_as_current_span("test_can_enable_scram_sha_256")
-    def test_can_enable_scram_sha_256(self, sharded_cluster: MongoDB, ca_path: str):
+    def test_can_enable_scram_sha_256(self, sharded_cluster: MongoDB):
         kubetester.wait_processes_ready()
         sharded_cluster.assert_reaches_phase(Phase.Running, timeout=1400)
 
@@ -115,7 +194,24 @@ class TestCanEnableScramSha256:
         ]
         sharded_cluster["spec"]["security"]["authentication"]["agents"]["mode"] = "SCRAM"
         sharded_cluster.update()
-        sharded_cluster.assert_reaches_phase(Phase.Running, timeout=1400)
+
+        # Try to reach Running phase with initial timeout
+        try:
+            sharded_cluster.assert_reaches_phase(Phase.Running, timeout=480)
+        except Exception as e:
+            # CLOUDP-383102: If it times out, create the automation agent user and retry.
+            # This works around a race condition where the agent restarts mongos with authOn
+            # before creating the mms-automation-agent user on config servers.
+            logger.warning(
+                f"CLOUDP-383102: Initial wait timed out after 480s. "
+                f"Pre-creating automation agent user via localhost exception. Error: {e}"
+            )
+            with TRACER.start_as_current_span("cloudp_383102_workaround") as span:
+                span.set_attribute("workaround.ticket", "CLOUDP-383102")
+                span.set_attribute("workaround.reason", "auth_transition_timeout")
+                span.set_attribute("workaround.action", "precreate_automation_agent_user")
+                _create_automation_agent_user(sharded_cluster)
+            sharded_cluster.assert_reaches_phase(Phase.Running, timeout=600)
 
     def test_assert_connectivity(self, ca_path: str):
         ShardedClusterTester(MDB_RESOURCE, 1, ssl=True, ca_path=ca_path).assert_connectivity(attempts=25)
@@ -179,7 +275,7 @@ class TestShardedClusterDeleted(KubernetesTester):
       Deletes the Sharded Cluster
     delete:
       file: sharded-cluster-x509-to-scram-256.yaml
-      wait_until: mongo_resource_deleted
+      wait_until: mongo_resource_deleted_no_om
       timeout: 240
     """
 

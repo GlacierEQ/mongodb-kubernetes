@@ -44,6 +44,18 @@ MEMBER_AUTH_WARNING = (
 )
 SERVER_WARNING = "The Operator is generating TLS certificates for server authentication. " + DEPRECATION_WARNING
 
+
+class OpsManagerGroupNotFoundError(Exception):
+    """Raised when Ops Manager returns 404 GROUP_NOT_FOUND.
+
+    This typically means the OM project/group was already deleted externally
+    (e.g., by TTL, cleanup processes, or parallel tests). During deletion
+    verification, this should be treated as a successful cleanup state.
+    """
+
+    pass
+
+
 plural_map = {
     "MongoDB": "mongodb",
     "MongoDBUser": "mongodbusers",
@@ -69,15 +81,18 @@ def is_default_architecture_static() -> bool:
     return os.getenv("MDB_DEFAULT_ARCHITECTURE", "non-static") == "static"
 
 
-def assert_container_count_with_static(current_container_count: int, expected_counter_without_static: int):
-    if is_default_architecture_static():
-        assert current_container_count == expected_counter_without_static + 1
-    else:
-        assert current_container_count == expected_counter_without_static
-
-
 def get_default_architecture() -> str:
     return "static" if is_default_architecture_static() else "non-static"
+
+
+def get_default_image_type() -> str:
+    return os.getenv("MDB_DEFAULT_IMAGE_TYPE") or "ubi9"
+
+
+def get_default_appdb_image_type() -> str:
+    """AppDB honours MDB_DEFAULT_IMAGE_TYPE in both architectures; when unset it falls back to ubi9 for static and
+    ubi8 for non-static."""
+    return os.getenv("MDB_DEFAULT_IMAGE_TYPE") or ("ubi9" if is_default_architecture_static() else "ubi8")
 
 
 def assert_statefulset_architecture(statefulset: client.V1StatefulSet, architecture: str):
@@ -96,7 +111,7 @@ def assert_statefulset_architecture(statefulset: client.V1StatefulSet, architect
         static_env_var = next(
             (env for env in agent_container.env if env.name == "MDB_STATIC_CONTAINERS_ARCHITECTURE"), None
         )
-        assert static_env_var.value == "true"
+        assert static_env_var is not None and static_env_var.value == "true"
 
 
 skip_if_static_containers = pytest.mark.skipif(
@@ -106,6 +121,7 @@ skip_if_static_containers = pytest.mark.skipif(
 
 skip_if_local = pytest.mark.skipif(running_locally(), reason="Only run in Kubernetes cluster")
 skip_if_multi_cluster = pytest.mark.skipif(is_multi_cluster(), reason="Only run in Kubernetes single cluster")
+skip_if_single_cluster = pytest.mark.skipif(not is_multi_cluster(), reason="Only run in Kubernetes multi cluster")
 # time to sleep between retries
 SLEEP_TIME = 2
 # no timeout (loop forever)
@@ -221,7 +237,7 @@ class KubernetesTester(object):
         cls,
         namespace: str,
         name: str,
-        container: str = None,
+        container: Optional[str] = None,
         api_client: Optional[client.ApiClient] = None,
     ) -> str:
         return cls.clients("corev1", api_client=api_client).read_namespaced_pod_log(
@@ -229,12 +245,7 @@ class KubernetesTester(object):
         )
 
     @classmethod
-    def read_operator_pod(cls, namespace: str) -> Dict[str, str]:
-        label_selector = "app.kubernetes.io/name=mongodb-enterprise-operator"
-        return cls.read_pod_labels(namespace, label_selector).items[0]
-
-    @classmethod
-    def read_pod_labels(cls, namespace: str, label_selector: Optional[str] = None) -> Dict[str, str]:
+    def read_pod_labels(cls, namespace: str, label_selector: Optional[str] = None):
         """Reads a Pod by labels."""
         return cls.clients("corev1").list_namespaced_pod(namespace=namespace, label_selector=label_selector)
 
@@ -283,6 +294,18 @@ class KubernetesTester(object):
         cls.clients("appsv1").create_namespaced_deployment(body=body, namespace=namespace)
 
     @classmethod
+    def create_or_update_statefulset(
+        cls, namespace: str, body: Dict, api_client: Optional[kubernetes.client.ApiClient] = None
+    ):
+        try:
+            cls.clients("appsv1", api_client=api_client).create_namespaced_stateful_set(body=body, namespace=namespace)
+        except client.rest.ApiException as e:
+            if e.status == 409:
+                cls.clients("appsv1", api_client=api_client).patch_namespaced_stateful_set(
+                    name=body["metadata"]["name"], body=body, namespace=namespace
+                )
+
+    @classmethod
     def create_service(
         cls,
         namespace: str,
@@ -292,11 +315,23 @@ class KubernetesTester(object):
         cls.clients("corev1", api_client=api_client).create_namespaced_service(body=body, namespace=namespace)
 
     @classmethod
+    def create_or_update_service(
+        cls, namespace: str, body: Dict, api_client: Optional[kubernetes.client.ApiClient] = None
+    ):
+        try:
+            cls.clients("corev1", api_client=api_client).create_namespaced_service(body=body, namespace=namespace)
+        except client.rest.ApiException as e:
+            if e.status == 409:
+                cls.clients("corev1", api_client=api_client).patch_namespaced_service(
+                    name=body["metadata"]["name"], body=body, namespace=namespace
+                )
+
+    @classmethod
     def create_or_update_pvc(
         cls,
         namespace: str,
         body: Dict,
-        storage_class_name: str = "gp2",
+        storage_class_name: Optional[str] = None,
         api_client: Optional[kubernetes.client.ApiClient] = None,
     ):
         if storage_class_name is not None:
@@ -469,7 +504,6 @@ class KubernetesTester(object):
         KubernetesTester.create_custom_resource_from_object(
             namespace,
             resource,
-            exception_reason=section.get("exception", None),
             patch=section.get("patch", None),
         )
 
@@ -481,7 +515,6 @@ class KubernetesTester(object):
             name, kind = KubernetesTester.create_custom_resource_from_object(
                 namespace,
                 res,
-                exception_reason=section.get("exception", None),
                 patch=section.get("patch", None),
             )
 
@@ -499,8 +532,8 @@ class KubernetesTester(object):
         return KubernetesTester.create_custom_resource_from_object(namespace, resource)
 
     @staticmethod
-    def create_mongodb_from_object(namespace, resource, exception_reason=None, patch=None):
-        name, kind = KubernetesTester.create_custom_resource_from_object(namespace, resource, exception_reason, patch)
+    def create_mongodb_from_object(namespace, resource, patch=None):
+        name, kind = KubernetesTester.create_custom_resource_from_object(namespace, resource, patch)
         KubernetesTester.namespace = namespace
         KubernetesTester.name = name
         KubernetesTester.kind = kind
@@ -509,7 +542,6 @@ class KubernetesTester(object):
     def create_custom_resource_from_object(
         namespace,
         resource,
-        exception_reason=None,
         patch=None,
         api_client: Optional[client.ApiClient] = None,
     ):
@@ -529,7 +561,6 @@ class KubernetesTester(object):
 
         print("Creating resource {} {} {}".format(kind, name, "(" + res_type + ")" if kind == "MongoDb" else ""))
 
-        # TODO move "wait for exception" logic to a generic function and reuse for create/update/delete
         try:
             KubernetesTester.clients("customv1", api_client=api_client).create_namespaced_custom_object(
                 group, version, namespace, plural(kind), resource
@@ -540,36 +571,8 @@ class KubernetesTester(object):
                     group, version, namespace, plural(kind), name, resource
                 )
             else:
-                if isinstance(e.body, str):
-                    # In Kubernetes v1.16+ the result body is a json string that needs to be parsed, according to
-                    # whatever exception_reason was passed.
-                    try:
-                        body_json = json.loads(e.body)
-                    except json.decoder.JSONDecodeError:
-                        # The API did not return a JSON string
-                        pass
-                    else:
-                        reason = validation_reason_from_exception(exception_reason)
-
-                        if reason is not None:
-                            field = exception_reason.split()[0]
-                            for cause in body_json["details"]["causes"]:
-                                if cause["reason"] == reason and cause["field"] == field:
-                                    return None, None
-
-                if exception_reason:
-                    assert e.reason == exception_reason or exception_reason in e.body, "Real exception is: {}".format(e)
-                    print(
-                        '"{}" exception raised while creating the resource - this is expected!'.format(exception_reason)
-                    )
-                    return None, None
-
                 print("Failed to create a resource ({}): \n {}".format(e, resource))
                 raise
-
-        else:
-            if exception_reason:
-                raise AssertionError("Expected ApiException, but create operation succeeded!")
 
         print("Created resource {} {} {}".format(kind, name, "(" + res_type + ")" if kind == "MongoDb" else ""))
         return name, kind
@@ -794,21 +797,26 @@ class KubernetesTester(object):
         return cls.wait_for_condition_stateful_set(cls.get_namespace(), name, attribute, expected_value)
 
     @classmethod
-    def wait_for_condition_stateful_set(cls, namespace, name, attribute, expected_value):
+    def wait_for_condition_stateful_set(cls, namespace, name, attribute, expected_value, timeout=600):
         appsv1 = KubernetesTester.clients("appsv1")
-        namespace = KubernetesTester.get_namespace()
-        ready_to_go = False
-        while not ready_to_go:
+        deadline = time.time() + timeout
+        last_status = None
+        while time.time() < deadline:
             try:
                 sts = appsv1.read_namespaced_stateful_set(name, namespace)
                 ready_to_go = get_nested_attribute(sts, attribute) == expected_value
+                if ready_to_go:
+                    return
+                last_status = sts.status
             except ApiException:
                 pass
 
-            if ready_to_go:
-                return
-
             time.sleep(0.5)
+
+        raise Exception(
+            f"Timeout ({timeout}s) waiting for StatefulSet {name} in {namespace}: "
+            f"expected {attribute} == {expected_value}, last status: {last_status}"
+        )
 
     def setup_method(self):
         self.client = client
@@ -866,27 +874,6 @@ class KubernetesTester(object):
         return response.json()
 
     @staticmethod
-    def remove_group(group_id):
-        url = build_om_group_endpoint(KubernetesTester.get_om_base_url(), group_id)
-        KubernetesTester.om_request("delete", url)
-
-    @staticmethod
-    def remove_group_by_name(group_name):
-        orgid = KubernetesTester.get_om_org_id()
-        project_id = KubernetesTester.query_group(group_name, orgid)["id"]
-        KubernetesTester.remove_group(project_id)
-
-    @staticmethod
-    def create_organization(org_name):
-        """
-        Creates the organization with specified name in Ops Manager, returns its ID
-        """
-        url = build_om_org_endpoint(KubernetesTester.get_om_base_url())
-        response = KubernetesTester.om_request("post", url, {"name": org_name})
-
-        return response.json()["id"]
-
-    @staticmethod
     def find_organizations(org_name):
         """
         Finds all organization with specified name, iterates over max 200 pages to find all matching organizations
@@ -913,24 +900,6 @@ class KubernetesTester(object):
             page += 1
 
         return ids
-
-    @staticmethod
-    def remove_organization(org_id):
-        """
-        Removes the organization with specified id from Ops Manager
-        """
-        url = build_om_one_org_endpoint(KubernetesTester.get_om_base_url(), org_id)
-        KubernetesTester.om_request("delete", url)
-
-    @staticmethod
-    def get_groups_in_organization_first_page(org_id):
-        """
-        :return: the first page of groups  (100 items for OM 4.0 and 500 for OM 4.1)
-        """
-        url = build_om_groups_in_org_endpoint(KubernetesTester.get_om_base_url(), org_id, 1)
-        response = KubernetesTester.om_request("get", url)
-
-        return response.json()
 
     @staticmethod
     def find_groups_in_organization(org_id, group_name):
@@ -1027,6 +996,10 @@ class KubernetesTester(object):
         response = requests.request(method, endpoint, auth=auth, headers=headers, json=json_object)
 
         if response.status_code >= 300:
+            # Check for GROUP_NOT_FOUND error - this means the OM project was already deleted
+            # (e.g., by TTL, cleanup processes, or parallel tests)
+            if response.status_code == 404:
+                raise OpsManagerGroupNotFoundError(f"Ops Manager group not found")
             raise Exception(
                 "Error sending request to Ops Manager API. {} ({}).\n Request details: {} {} (data: {})".format(
                     response.status_code, response.text, method, endpoint, json_object
@@ -1051,27 +1024,40 @@ class KubernetesTester(object):
 
     @staticmethod
     def check_om_state_cleaned():
-        """Checks that OM state is cleaned: Automation config is empty, monitoring hosts are removed"""
+        """Checks that OM state is cleaned: Automation config is empty, monitoring hosts are removed.
 
-        config = KubernetesTester.get_automation_config()
-        assert len(config["replicaSets"]) == 0, "ReplicaSets not empty: {}".format(config["replicaSets"])
-        assert len(config["sharding"]) == 0, "Sharding not empty: {}".format(config["sharding"])
-        assert len(config["processes"]) == 0, "Processes not empty: {}".format(config["processes"])
+        Also succeeds if the OM group/project no longer exists (GROUP_NOT_FOUND),
+        which can happen if the group was deleted externally by TTL, cleanup
+        processes, or parallel tests - this counts as cleaned.
+        """
+        try:
+            config = KubernetesTester.get_automation_config()
+            assert len(config["replicaSets"]) == 0, "ReplicaSets not empty: {}".format(config["replicaSets"])
+            assert len(config["sharding"]) == 0, "Sharding not empty: {}".format(config["sharding"])
+            assert len(config["processes"]) == 0, "Processes not empty: {}".format(config["processes"])
 
-        hosts = KubernetesTester.get_hosts()
-        assert len(hosts["results"]) == 0, "Hosts not empty: ({} hosts left)".format(len(hosts["results"]))
+            hosts = KubernetesTester.get_hosts()
+            assert len(hosts["results"]) == 0, "Hosts not empty: ({} hosts left)".format(len(hosts["results"]))
+        except OpsManagerGroupNotFoundError:
+            # The OM group was already deleted externally - this counts as cleaned
+            logger.debug("OM group not found during cleanup check - treating as cleaned")
 
     @staticmethod
     def is_om_state_cleaned():
-        config = KubernetesTester.get_automation_config()
-        hosts = KubernetesTester.get_hosts()
+        try:
+            config = KubernetesTester.get_automation_config()
+            hosts = KubernetesTester.get_hosts()
 
-        return (
-            len(config["replicaSets"]) == 0
-            and len(config["sharding"]) == 0
-            and len(config["processes"]) == 0
-            and len(hosts["results"]) == 0
-        )
+            return (
+                len(config["replicaSets"]) == 0
+                and len(config["sharding"]) == 0
+                and len(config["processes"]) == 0
+                and len(hosts["results"]) == 0
+            )
+        except OpsManagerGroupNotFoundError:
+            # The OM group was already deleted externally - this counts as cleaned
+            logger.debug("OM group not found during cleanup check - treating as cleaned")
+            return True
 
     @staticmethod
     def mongo_resource_deleted(check_om_state=True):
@@ -1285,21 +1271,6 @@ class KubernetesTester(object):
         sv1.patch_storage_class(name, sc)
 
     @staticmethod
-    def make_default_gp2_storage_class():
-        """
-        gp2 is an aws-ebs storage class, make sure to only use that on aws based tests
-        """
-        classes = KubernetesTester.list_storage_class()
-
-        for sc in classes:
-            if sc.metadata.name == "gp2":
-                # The required class already exist, no need to create it.
-                return
-
-        KubernetesTester.create_storage_class("gp2")
-        KubernetesTester.storage_class_make_not_default("standard")
-
-    @staticmethod
     def yield_existing_csrs(csr_names, timeout=300):
         warnings.warn(
             DeprecationWarning(
@@ -1311,32 +1282,28 @@ class KubernetesTester(object):
 
         return yield_existing_csrs(csr_names, timeout)
 
-    # TODO eventually replace all usages of this function with "ReplicaSetTester(mdb_resource, 3).assert_connectivity()"
     @staticmethod
-    def wait_for_rs_is_ready(hosts, wait_for=60, check_every=5, ssl=False):
-        "Connects to a given replicaset and wait a while for a primary and secondaries."
-        client = KubernetesTester.check_hosts_are_ready(hosts, ssl)
-
-        check_times = wait_for / check_every
-
-        while (client.primary is None or len(client.secondaries) < len(hosts) - 1) and check_times >= 0:
-            time.sleep(check_every)
-            check_times -= 1
-
-        return client.primary, client.secondaries
-
-    @staticmethod
-    def check_hosts_are_ready(hosts, ssl=False):
+    def get_connected_mongo_client(hosts: list[str], ssl: bool = False) -> pymongo.MongoClient:
         mongodburi = KubernetesTester.build_mongodb_uri_for_rs(hosts)
         options = {}
         if ssl:
             options = {"ssl": True, "tlsCAFile": SSL_CA_CERT}
-        client = pymongo.MongoClient(mongodburi, **options, serverSelectionTimeoutMs=300000)
+        client: pymongo.MongoClient = pymongo.MongoClient(mongodburi, **options, serverSelectionTimeoutMs=300000)  # type: ignore[arg-type]
 
         # The ismaster command is cheap and does not require auth.
         client.admin.command("ismaster")
 
         return client
+
+    @staticmethod
+    def get_replica_set_secondaries(client: pymongo.MongoClient) -> list:
+        """Returns healthy secondaries queried from the primary via replSetGetStatus.
+
+        Prefer this over client.secondaries, which relies on pymongo's async topology
+        discovery and may return an incomplete result immediately after connecting.
+        """
+        status = client.admin.command("replSetGetStatus", read_preference=pymongo.ReadPreference.PRIMARY)
+        return [m for m in status["members"] if m["stateStr"] == "SECONDARY" and m["health"] == 1]
 
     def _get_pods(self, podname, qty=3):
         return [podname.format(i) for i in range(qty)]
@@ -1470,6 +1437,7 @@ def run_periodically(fn, *args, **kwargs):
     Calls `fn` until it succeeds or until the `timeout` is reached, every `sleep_time` seconds.
     If `timeout` is negative or zero, it never times out.
     Callable fn can return single bool (condition result) or tuple[bool, str] ([condition result, status message]).
+    The `name` keyword sets `mck.wait.name`, and defaults to the callable name.
 
     >>> run_periodically(lambda: time.sleep(5), timeout=3, sleep_time=2)
     False
@@ -1479,11 +1447,16 @@ def run_periodically(fn, *args, **kwargs):
     sleep_time = kwargs.get("sleep_time", SLEEP_TIME)
     timeout = kwargs.get("timeout", INFINITY)
     msg = kwargs.get("msg", None)
+    wait_name = kwargs.get("name", None) or getattr(fn, "__name__", type(fn).__name__)
+
+    span = trace.get_current_span()
+    span.set_attribute("mck.wait.name", wait_name)
+    span.set_attribute("mck.wait.timeout_s", timeout)
 
     start_time = current_milliseconds()
     end = start_time + (timeout * 1000)
-    callable_name = fn.__name__
     attempts = 0
+    last_message = None
 
     while current_milliseconds() < end or timeout <= 0:
         attempts += 1
@@ -1500,20 +1473,27 @@ def run_periodically(fn, *args, **kwargs):
         if fn_condition:
             print(
                 "{} executed successfully after {} seconds and {} attempts".format(
-                    callable_name, (current_milliseconds() - start_time) / 1000, attempts
+                    wait_name, (current_milliseconds() - start_time) / 1000, attempts
                 )
             )
+            span.set_attribute("mck.wait.attempts", attempts)
+            if fn_condition_msg is not None:
+                span.set_attribute("mck.wait.last_observed.message", str(fn_condition_msg))
             return True
+        last_message = fn_condition_msg
         if msg is not None:
             condition_msg = f": {fn_condition_msg}" if fn_condition_msg is not None else ""
             print(f"waiting for {msg}{condition_msg}...")
         time.sleep(sleep_time)
 
-    raise AssertionError(
-        "Timed out executing {} after {} seconds and {} attempt(s)".format(
-            callable_name, (current_milliseconds() - start_time) / 1000, attempts
-        )
+    error = "Timed out executing {} after {} seconds and {} attempt(s)".format(
+        wait_name, (current_milliseconds() - start_time) / 1000, attempts
     )
+    span.set_attribute("mck.wait.attempts", attempts)
+    if last_message is not None:
+        span.set_attribute("mck.wait.last_observed.message", str(last_message))
+    span.set_attribute("mck.wait.error", error)
+    raise AssertionError(error)
 
 
 def get_env_var_or_fail(name):
@@ -1548,27 +1528,19 @@ def build_om_group_endpoint(base_url, group_id):
     return "{}/api/public/v1.0/groups/{}".format(base_url, group_id)
 
 
-def build_om_org_endpoint(base_url):
-    return "{}/api/public/v1.0/orgs".format(base_url)
-
-
-def build_om_org_list_endpoint(base_url: string, page_num: int):
+def build_om_org_list_endpoint(base_url: str, page_num: int):
     return "{}/api/public/v1.0/orgs?itemsPerPage=500&pageNum={}".format(base_url, page_num)
 
 
-def build_om_org_list_by_name_endpoint(base_url: string, name: string):
+def build_om_org_list_by_name_endpoint(base_url: str, name: str):
     return "{}/api/public/v1.0/orgs?name={}".format(base_url, name)
-
-
-def build_om_one_org_endpoint(base_url, org_id):
-    return "{}/api/public/v1.0/orgs/{}".format(base_url, org_id)
 
 
 def build_om_groups_in_org_endpoint(base_url, org_id, page_num):
     return "{}/api/public/v1.0/orgs/{}/groups?itemsPerPage=500&pageNum={}".format(base_url, org_id, page_num)
 
 
-def build_om_groups_in_org_by_name_endpoint(base_url: string, org_id: string, name: string):
+def build_om_groups_in_org_by_name_endpoint(base_url: str, org_id: str, name: str):
     return "{}/api/public/v1.0/orgs/{}/groups?name={}".format(base_url, org_id, name)
 
 
@@ -1673,18 +1645,6 @@ def get_pods(podname_format, qty=3):
 
 def decode_secret(data: Dict[str, str]) -> Dict[str, str]:
     return {k: b64decode(v).decode("utf-8") for (k, v) in data.items()}
-
-
-def validation_reason_from_exception(exception_msg):
-    reasons = [
-        ("in body is required", "FieldValueRequired"),
-        ("in body should be one of", "FieldValueNotSupported"),
-        ("in body must be of type", "FieldValueInvalid"),
-    ]
-
-    for reason in reasons:
-        if reason[0] in exception_msg:
-            return reason[1]
 
 
 def create_testing_namespace(

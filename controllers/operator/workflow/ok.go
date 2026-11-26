@@ -6,14 +6,13 @@ import (
 	"go.uber.org/zap"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
-	"github.com/mongodb/mongodb-kubernetes/api/v1/status"
+	"github.com/mongodb/mongodb-kubernetes/api/mongodb/v1/status"
 	"github.com/mongodb/mongodb-kubernetes/pkg/util"
 )
 
 // okStatus indicates that the reconciliation process must be suspended and CR should get "Pending" status
 type okStatus struct {
 	commonStatus
-	requeue      bool
 	requeueAfter time.Duration
 }
 
@@ -31,12 +30,17 @@ func (o *okStatus) WithAdditionalOptions(options ...status.Option) *okStatus {
 	return o
 }
 
+func (o *okStatus) WithRetry(retryInSeconds int) *okStatus {
+	o.requeueAfter = time.Duration(retryInSeconds) * time.Second
+	return o
+}
+
 func (o *okStatus) ReconcileResult() (reconcile.Result, error) {
-	return reconcile.Result{Requeue: o.requeue, RequeueAfter: o.requeueAfter}, nil
+	return reconcile.Result{RequeueAfter: o.requeueAfter}, nil
 }
 
 func (o *okStatus) IsOK() bool {
-	return !o.requeue
+	return true
 }
 
 func (o *okStatus) Merge(other Status) Status {
@@ -58,10 +62,4 @@ func (o *okStatus) Log(_ *zap.SugaredLogger) {
 
 func (o *okStatus) Phase() status.Phase {
 	return status.PhaseRunning
-}
-
-func (o *okStatus) Requeue() Status {
-	o.requeueAfter = 0
-	o.requeue = true
-	return o
 }

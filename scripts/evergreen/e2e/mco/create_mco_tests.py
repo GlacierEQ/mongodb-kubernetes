@@ -5,10 +5,9 @@ from shrub.v2.task import Task
 # Define the list of dynamically generated task names
 task_names = [
     "replica_set",
-    "replica_set_enterprise_upgrade_4_5",
-    "replica_set_enterprise_upgrade_5_6",
     "replica_set_enterprise_upgrade_6_7",
     "replica_set_enterprise_upgrade_7_8",
+    "replica_set_enterprise_upgrade_8_9",
     "replica_set_recovery",
     "replica_set_mongod_readiness",
     "replica_set_scale",
@@ -42,7 +41,7 @@ for task_name in task_names:
     task = Task(
         name=task_name,
         commands=[
-            FunctionCall(name="e2e_test"),
+            FunctionCall("e2e_test"),
         ],
     )
     tasks.append(task)
@@ -65,7 +64,7 @@ group = TaskGroup(
         FunctionCall("upload_e2e_logs_gotest"),
         FunctionCall("teardown_kubernetes_environment"),
     ],
-    teardown_group=[FunctionCall("prune_docker_resources"), FunctionCall("run_retry_script")],
+    teardown_group=[FunctionCall("prune_docker_resources")],
 )
 
 

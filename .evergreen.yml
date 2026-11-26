@@ -1,5 +1,16 @@
 # For .evergreen.yml configuration and usage reference, see EVERGREEN.md file
 
+# Ensure path filtering only applies to PR patches, not merge queue or mainline.
+disable_merge_queue_path_filtering: true
+
+# Never schedule any build for commits/PRs that only touch these files.
+ignore:
+  - "**/*.md"
+  - ".gitignore"
+  - "**/OWNERS"
+  - ".github/**"
+  - "!changelog/**"
+
 # 2h timeout for all the tasks
 exec_timeout_secs: 7200
 
@@ -9,13 +20,25 @@ include:
   - filename: .evergreen-mco.yml
   - filename: .evergreen-snippets.yml
   - filename: .evergreen-release.yml
+  - filename: .evergreen-release-publish.yml
 
 variables:
+  # NOTE: This is a denylist to prevent missing changes that shoudl trigger e2e.
+  # If you add a new non-production folder/file type, add it to this ignore list
+  # to save CI costs and increase PR reliability by skipping unnecesary E2E runs.
+  - &production_code_paths
+    paths:
+      - "**"
+      - "!ci/**" # CI tooling that is fully unit-tests covered and should not affect prod
+      - "!.evergreen-release.yml" # Prevent the release config itself from triggering E2E on PR
+
   - &ops_manager_60_latest 6.0.27 # The order/index is important, since these are anchors. Please do not change
 
-  - &ops_manager_70_latest 7.0.19 # The order/index is important, since these are anchors. Please do not change
+  - &ops_manager_70_latest 7.0.23 # The order/index is important, since these are anchors. Please do not change
 
-  - &ops_manager_80_latest 8.0.16 # The order/index is important, since these are anchors. Please do not change
+  - &ops_manager_80_latest 8.0.28 # The order/index is important, since these are anchors. Please do not change
+
+  - &ops_manager_90_latest 9.0.2 # The order/index is important, since these are anchors. Please do not change
 
   # The dependency unification between static and non-static is intentional here.
   # Even though some images are exclusive, in EVG they all are built once and in parallel.
@@ -31,9 +54,11 @@ variables:
         variant: init_test_run
       - name: build_database_image_ubi
         variant: init_test_run
-      - name: build_test_image
+      - name: build_readiness_probe_image
         variant: init_test_run
-      - name: build_init_appdb_images_ubi
+      - name: build_version_upgrade_hook_image
+        variant: init_test_run
+      - name: build_test_image
         variant: init_test_run
       - name: build_init_om_images_ubi
         variant: init_test_run
@@ -42,19 +67,17 @@ variables:
 
   - &base_no_om_image_dependency
     depends_on:
-      - name: build_om_images
-        variant: build_om70_images
       - name: build_operator_ubi
         variant: init_test_run
       - name: build_init_database_image_ubi
         variant: init_test_run
       - name: build_database_image_ubi
         variant: init_test_run
-      - name: build_init_om_images_ubi
+      - name: build_readiness_probe_image
+        variant: init_test_run
+      - name: build_version_upgrade_hook_image
         variant: init_test_run
       - name: build_test_image
-        variant: init_test_run
-      - name: build_init_appdb_images_ubi
         variant: init_test_run
       - name: publish_helm_chart
         variant: init_test_run
@@ -62,6 +85,8 @@ variables:
   - &community_dependency
     depends_on:
       - name: build_operator_ubi
+        variant: init_test_run
+      - name: build_agent_images_ubi
         variant: init_test_run
       - name: build_test_image
         variant: init_test_run
@@ -126,7 +151,6 @@ variables:
   - &teardown_group
     teardown_group:
       - func: prune_docker_resources
-      - func: run_retry_script
 
   - &base_om7_dependency
     depends_on:
@@ -138,14 +162,21 @@ variables:
         variant: init_test_run
       - name: build_database_image_ubi
         variant: init_test_run
-      - name: build_test_image
+      - name: build_readiness_probe_image
         variant: init_test_run
-      - name: build_init_appdb_images_ubi
+      - name: build_version_upgrade_hook_image
+        variant: init_test_run
+      - name: build_test_image
         variant: init_test_run
       - name: build_init_om_images_ubi
         variant: init_test_run
       - name: publish_helm_chart
         variant: init_test_run
+      # Wait for OM images to be published to quay.io on commit builds (staging).
+      # On patch builds, this dependency is skipped (task doesn't exist).
+      - name: release_om_and_agents
+        variant: release_om_and_agents
+        patch_optional: true
 
   - &base_om7_dependency_with_race
     depends_on:
@@ -157,9 +188,11 @@ variables:
         variant: init_test_run
       - name: build_database_image_ubi
         variant: init_test_run
-      - name: build_test_image
+      - name: build_readiness_probe_image
         variant: init_test_run
-      - name: build_init_appdb_images_ubi
+      - name: build_version_upgrade_hook_image
+        variant: init_test_run
+      - name: build_test_image
         variant: init_test_run
       - name: build_init_om_images_ubi
         variant: init_test_run
@@ -177,20 +210,76 @@ variables:
         variant: init_test_run
       - name: build_database_image_ubi
         variant: init_test_run
+      - name: build_readiness_probe_image
+        variant: init_test_run
+      - name: build_version_upgrade_hook_image
+        variant: init_test_run
       - name: build_test_image
         variant: init_test_run
-      - name: build_init_appdb_images_ubi
+      - name: build_init_om_images_ubi
+        variant: init_test_run
+      - name: build_agent_images_ubi
+        variant: init_test_run
+      - name: publish_helm_chart
+        variant: init_test_run
+      # Wait for OM images to be published to quay.io on commit builds (staging).
+      # On patch builds, this dependency is skipped (task doesn't exist).
+      - name: release_om_and_agents
+        variant: release_om_and_agents
+        patch_optional: true
+
+  - &base_om9_dependency
+    depends_on:
+      - name: build_om_images
+        variant: build_om90_images
+      - name: build_operator_ubi
+        variant: init_test_run
+      - name: build_init_database_image_ubi
+        variant: init_test_run
+      - name: build_database_image_ubi
+        variant: init_test_run
+      - name: build_readiness_probe_image
+        variant: init_test_run
+      - name: build_version_upgrade_hook_image
+        variant: init_test_run
+      - name: build_test_image
         variant: init_test_run
       - name: build_init_om_images_ubi
+        variant: init_test_run
+      - name: build_agent_images_ubi
+        variant: init_test_run
+      - name: publish_helm_chart
+        variant: init_test_run
+      # Wait for OM images to be published to quay.io on commit builds (staging).
+      # On patch builds, this dependency is skipped (task doesn't exist).
+      - name: release_om_and_agents
+        variant: release_om_and_agents
+        patch_optional: true
+
+  - &base_om_dev_dependency
+    depends_on:
+      - name: build_om_dev_image
+        variant: build_om_dev_images
+      - name: build_operator_ubi
+        variant: init_test_run
+      - name: build_init_database_image_ubi
+        variant: init_test_run
+      - name: build_database_image_ubi
+        variant: init_test_run
+      - name: build_readiness_probe_image
+        variant: init_test_run
+      - name: build_version_upgrade_hook_image
+        variant: init_test_run
+      - name: build_test_image
+        variant: init_test_run
+      - name: build_init_om_images_ubi
+        variant: init_test_run
+      - name: build_agent_images_ubi
         variant: init_test_run
       - name: publish_helm_chart
         variant: init_test_run
 
 parameters:
-  - key: evergreen_retry
-    value: "true"
-    description: set this to false to suppress retries on failure
-
   - key: OVERRIDE_VERSION_ID
     value: ""
     description: "Patch id to reuse images from other Evergreen build"
@@ -207,13 +296,25 @@ parameters:
     value: "0"
     description: set this to 1 if you want shell scripts to enable set -x
 
+  - key: mdb_custom_agent_url
+    value: ""
+    description: "Full URL to a custom agent tarball. When set (via Evergreen expansion from mms-automation downstream_expansions.set), agent and init-database image builds use this URL instead of the production S3 path. Agent builds also tag the image with the version in the filename, because the operator derives the Agent image tag from that filename."
+
+  - key: om_download_url
+    value: ""
+    description: "Full URL of a custom Ops Manager tarball. Must be used together with om_version (the image tag). Only the ops-manager image build uses it."
+
+  - key: om_version
+    value: ""
+    description: "Image tag override for the Ops Manager image. Required with om_download_url, otherwise the image is tagged with the build's OM version. Without a URL it must be a released OM version, whose release tarball is downloaded."
+
 # Triggered manually or by PCT.
 patch_aliases:
   - alias: "periodic_teardowns"
     variant_tags: [ "periodic_teardown" ]
     task: ".*"
-  - alias: "release_agent"
-    variant_tags: [ "release_agent" ]
+  - alias: "release_specific_agent_manually"
+    variant_tags: [ "release_specific_agent_manually" ]
     task: ".*"
   - alias: "release_all_agents_manually"
     variant_tags: [ "release_all_agents_manually" ]
@@ -227,22 +328,122 @@ patch_aliases:
   - alias: "smoke_test"
     variant_tags: [ "e2e_smoke_test_suite" ]
     task_tags: [ "patch-run" ]
-  - alias: "patch-run-cloudqa"
+  - alias: "cloudqa"
     variant_tags: [ "cloudqa_non_static" ]
     task: ".*"
-  - alias: "release"
-    variant_tags: [ "release" ]
+  - alias: "preflight_release_test"
+    description: "Release-style preflight only (no image release, no Pyxis submit); patch-only. See EVERGREEN.md."
+    variant_tags: [ "preflight_release_test" ]
     task: ".*"
   - alias: "staging"
     variant_tags: [ "staging" ]
     task: ".*"
-  - alias: "pr_patch"
-    variant_tags: [ "pr_patch" ]
+  - alias: "static"
+    description: "Run all static container variants"
+    variant_tags: [ "static" ]
+    task: ".*"
+  - alias: "static_light"
+    description: "Run the light static set selected by evergreen:e2e-static-light"
+    variant_tags: [ "static_light" ]
+    task: ".*"
+  - alias: "non_static"
+    description: "Run all non-static container variants"
+    variant_tags: [ "non_static" ]
+    task: ".*"
+  - alias: "multi_cluster"
+    description: "Run all non-static multi-cluster variants"
+    variant_tags: [ "multi_cluster" ]
+    task: ".*"
+  - alias: "om7"
+    description: "Run OM7 variants (static and non-static)"
+    variant_tags: [ "om7" ]
+    task: ".*"
+  - alias: "om9"
+    description: "Run OM9 variants"
+    variant_tags: [ "om9" ]
+    task: ".*"
+  - alias: "race"
+    description: "Run race detector variants"
+    variant_tags: [ "race" ]
+    task: ".*"
+  - alias: "deprecated-release"
+    description: "Legacy release process (rebuilds and retests before publishing)"
+    variant_tags: [ "deprecated-release" ]
+    task: ".*"
+  - alias: "release-publish"
+    description: "New release process (publishes already-promoted images without rebuilding)"
+    variant_tags: [ "release-publish" ]
+    task: ".*"
+  - alias: "public_docs_snippets"
+    description: "Run public docs snippets refresh (generation + PR creation)"
+    variant_tags: [ "public_docs_snippets" ]
     task: ".*"
 
 # Triggered whenever the GitHub PR is created
 github_pr_aliases:
-  - variant_tags: [ "pr_patch" ]
+  - variant_tags: [ "static" ]
+    task: ".*"
+    required_labels:
+      - "evergreen:e2e-static"
+  - variant_tags: [ "static_light" ]
+    task: ".*"
+    required_labels:
+      - "evergreen:e2e-static-light"
+  - variant_tags: [ "non_static" ]
+    task: ".*"
+    required_labels:
+      - "evergreen:e2e-non-static"
+  - variant_tags: [ "multi_cluster" ]
+    task: ".*"
+    required_labels:
+      - "evergreen:multi-cluster"
+  - variant_tags: [ "cloudqa" ]
+    task: ".*"
+    required_labels:
+      - "evergreen:e2e-cloudqa"
+  - variant_tags: [ "e2e_mco_test_suite" ]
+    task: ".*"
+    required_labels:
+      - "evergreen:e2e-community"
+  # MUST only be applied manually by a human engineer: extremely expensive (~1370 tasks). Agents must not apply it.
+  - variant_tags: [ "e2e_test_suite" ]
+    task: ".*"
+    required_labels:
+      - "evergreen:e2e-all"
+  - variant_tags: [ "e2e_test_suite !static !om7 !race" ]
+    task: ".*"
+    required_labels:
+      - "evergreen:e2e-default"
+  - variant_tags: [ "e2e_test_suite" ]
+    task_tags: [ "e2e_light" ]
+    required_labels:
+      - "evergreen:e2e-light"
+  - variant_tags: [ "e2e_test_suite" ]
+    task_tags: [ "e2e_medium" ]
+    required_labels:
+      - "evergreen:e2e-medium"
+  - variant_tags: [ "om7" ]
+    task: ".*"
+    required_labels:
+      - "evergreen:om7"
+  - variant_tags: [ "om9" ]
+    task: ".*"
+    required_labels:
+      - "evergreen:om9"
+  - variant_tags: [ "race" ]
+    task: ".*"
+    required_labels:
+      - "evergreen:race"
+  - variant_tags: [ "e2e_test_suite !static !om7 !om9 !race !cloudqa" ]
+    task_tags: [ "e2e_search_images" ]
+    required_labels:
+      - "evergreen:e2e-search-images"
+  - variant_tags: [ "ops_manager_license" ]
+    task: ".*"
+    required_labels:
+      - "evergreen:e2e-license"
+  # Variants that always run on PRs, regardless of labels
+  - variant_tags: [ "auto_bump", "unit_tests", "ocp_version_drift" ]
     task: ".*"
 
 # Allows to see evergreen checks in GitHub commits
@@ -251,10 +452,12 @@ github_checks_aliases:
   - variant: ".*"
     task: ".*"
 
-# Triggered on git tag
+# Triggered on git tag. A decider task inspects the tag annotation:
+# "[new]" → release-publish pipeline, otherwise → deprecated-release.
+# The decider creates an Evergreen patch via the matching alias.
 git_tag_aliases:
-  - git_tag: "^(\\d+\\.)?(\\d+\\.)?(\\d+)$"
-    variant_tags: [ "release" ]
+  - git_tag: "^1\\.\\d+\\.\\d+$" # Bump with major releases
+    variant_tags: [ "release-decider" ]
     task: ".*"
 
 tasks:
@@ -280,26 +483,40 @@ tasks:
     # See https://docs.devprod.prod.corp.mongodb.com/evergreen/Project-Configuration/Project-Configuration-Files#limiting-when-a-task-or-variant-will-run
     patchable: false
     commands:
-      - func: "test_sboms"
+      - func: "test_python_sbom"
 
   - name: lint_repo
     tags: [ "unit_tests" ]
     commands:
       - func: lint_repo
 
-  # pct only triggers this variant once a new agent image is out
-  - name: release_agent
-    # this enables us to run this variant either manually (patch) which pct does or during an OM bump (github_pr)
-    allowed_requesters: [ "patch", "github_pr" ]
+  - name: bash_tests
+    tags: [ "unit_tests" ]
+    commands:
+      - func: test_bash
+
+  - name: go_bump_policy_tests
+    tags: [ "unit_tests" ]
+    commands:
+      - func: "test_go_bump_policy"
+
+  # Runs on every merge - detects release.json changes and releases appropriate images
+  - name: release_om_and_agents
+    allowed_requesters: [ "commit" ]
     commands:
       - func: clone
+      - func: python_venv
       - func: setup_building_host
       - func: quay_login
       - func: setup_docker_sbom
-      - func: pipeline
-        vars:
-          image_name: agent
-          build_scenario: release
+      - func: assume_devprod_platforms_ecr_role
+      - func: write_devprod_platforms_ecr_aws_profile
+      - command: subprocess.exec
+        params:
+          working_dir: src/github.com/mongodb/mongodb-kubernetes
+          binary: scripts/dev/run_python.sh
+          args:
+            - scripts/release/release_om_and_agents.py
 
   - name: migrate_all_agents
     # this enables us to run this variant manually to build all the agents for the new agent registry
@@ -320,11 +537,15 @@ tasks:
       - func: clone
       - func: python_venv
       - func: download_kube_tools
-      - func: setup_shellcheck
       - command: github.generate_token
         params:
           expansion_name: GH_TOKEN
+          # Only pushes the pre-commit bump commit: needs contents:write.
+          permissions:
+            contents: write
       - func: setup_chart_testing_cli
+      - func: setup_prek
+      - func: setup_evergreen_cli
       - command: subprocess.exec
         type: setup
         params:
@@ -332,6 +553,16 @@ tasks:
             - GH_TOKEN
           working_dir: src/github.com/mongodb/mongodb-kubernetes
           binary: scripts/evergreen/precommit_bump.sh
+
+  - name: run_conditionally_precommit_and_push
+    tags: [ "patch-run" ]
+    commands:
+      - func: clone
+      - func: run_task_conditionally
+        vars:
+          condition_script: scripts/evergreen/should_run_precommit_and_push.sh
+          variant: run_pre_commit
+          task: run_precommit_and_push
 
   - name: rebuild_all_agents
     # this enables us to run this manually (patch) and rebuild all agent versions to verify
@@ -343,8 +574,9 @@ tasks:
       - func: quay_login
       - func: pipeline
         vars:
+          agent_version: all
           image_name: agent
-          flags: "--parallel --all-agents --skip-if-exists=false"
+          flags: "--parallel --skip-if-exists=false"
 
   - name: rebuild_currently_used_agents
     # this enables us to run this manually (patch) and rebuild current agent versions to verify
@@ -356,22 +588,38 @@ tasks:
       - func: quay_login
       - func: pipeline
         vars:
+          agent_version: current
           image_name: agent
-          flags: "--parallel --current-agents --skip-if-exists=false"
+          flags: "--parallel --skip-if-exists=false"
+
+  - name: rebuild_specific_agent
+    # this enables us to run this manually (patch) and rebuild specific agent versions to verify
+    # Dockerfile, script changes etc.
+    # You need to specify agent_version and agent_tools_version for this task via --param flag!
+    allowed_requesters: [ "patch" ]
+    commands:
+      - func: clone
+      - func: setup_building_host
+      - func: quay_login
+      - func: pipeline
+        vars:
+          image_name: agent
+          flags: "--skip-if-exists=false"
 
   - name: build_kubectl_mongodb_plugin
     commands:
       - func: clone
       - func: setup_building_host
-      - func: build_multi_cluster_binary
+      - func: build_kubectl_plugin
 
   - name: build_test_image
     commands:
       - func: clone
       - func: setup_building_host
-      - func: download_multi_cluster_binary
+      - func: download_kubectl_plugin
         vars:
           platform: linux/amd64
+      - func: quay_staging_login
       - func: pipeline
         vars:
           image_name: meko-tests
@@ -380,9 +628,10 @@ tasks:
     commands:
       - func: clone
       - func: setup_building_host
-      - func: download_multi_cluster_binary
+      - func: download_kubectl_plugin
         vars:
           platform: linux/arm64
+      - func: quay_staging_login
       - func: pipeline
         vars:
           image_name: meko-tests-arm64
@@ -393,10 +642,7 @@ tasks:
       - func: setup_building_host_minikube
         vars:
           skip_minikube_setup: true
-          skip_install_python_requirements: false
-      - func: download_multi_cluster_binary
-        vars:
-          platform: linux/s390x
+      - func: quay_staging_login
       - func: pipeline
         vars:
           image_name: meko-tests-ibm-z
@@ -407,10 +653,7 @@ tasks:
       - func: setup_building_host_minikube
         vars:
           skip_minikube_setup: true
-          skip_install_python_requirements: false
-      - func: download_multi_cluster_binary
-        vars:
-          platform: linux/ppc64le
+      - func: quay_staging_login
       - func: pipeline
         vars:
           image_name: meko-tests-ibm-power
@@ -419,6 +662,7 @@ tasks:
     commands:
       - func: clone
       - func: setup_building_host
+      - func: quay_staging_login
       - func: pipeline
         vars:
           image_name: mco-tests
@@ -427,6 +671,7 @@ tasks:
     commands:
       - func: clone
       - func: setup_building_host
+      - func: quay_staging_login
       - func: pipeline
         vars:
           image_name: operator
@@ -435,6 +680,7 @@ tasks:
     commands:
       - func: clone
       - func: setup_building_host
+      - func: quay_staging_login
       - func: pipeline
         vars:
           image_name: operator-race
@@ -443,32 +689,27 @@ tasks:
     commands:
       - func: clone
       - func: setup_building_host
+      - func: quay_staging_login
       - func: pipeline
         vars:
           image_name: init-ops-manager
-
-  - name: build_init_appdb_images_ubi
-    commands:
-      - func: clone
-      - func: setup_building_host
-      - func: pipeline
-        vars:
-          image_name: init-appdb
 
   - name: build_agent_images_ubi
     commands:
       - func: clone
       - func: setup_building_host
-      - func: quay_login
+      - func: quay_staging_login
       - func: pipeline
         vars:
           image_name: agent
-          flags: "--parallel --all-agents"
+          agent_version: all
+          flags: "--parallel"
 
   - name: build_init_database_image_ubi
     commands:
       - func: clone
       - func: setup_building_host
+      - func: quay_staging_login
       - func: pipeline
         vars:
           image_name: init-database
@@ -477,6 +718,7 @@ tasks:
     commands:
       - func: clone
       - func: setup_building_host
+      - func: quay_staging_login
       - func: pipeline
         vars:
           image_name: database
@@ -485,6 +727,7 @@ tasks:
     commands:
       - func: clone
       - func: setup_building_host
+      - func: quay_staging_login
       - func: pipeline
         vars:
           image_name: readiness-probe
@@ -493,6 +736,7 @@ tasks:
     commands:
       - func: clone
       - func: setup_building_host
+      - func: quay_staging_login
       - func: pipeline
         vars:
           image_name: upgrade-hook
@@ -503,8 +747,7 @@ tasks:
       - func: python_venv
       - func: setup_kubectl
       - func: setup_aws
-      - func: prepare_aws
-      - func: helm_registry_login
+      - func: helm_registry_login_staging
       - func: publish_helm_chart
 
   - name: prepare_aws
@@ -515,15 +758,11 @@ tasks:
       - func: setup_aws
       - func: prepare_aws
 
-  - name: run_retry_script
-    tags: [ "patch-run" ]
-    commands:
-      - func: run_retry_script
-
   - name: generate_perf_tasks_one_thread
     commands:
       - func: clone
       - func: switch_context
+      - func: python_venv
       - func: generate_perf_tests_tasks
         vars:
           variant: e2e_operator_perf_one_thread
@@ -533,6 +772,7 @@ tasks:
     commands:
       - func: clone
       - func: switch_context
+      - func: python_venv
       - func: generate_perf_tests_tasks
         vars:
           variant: e2e_operator_perf
@@ -542,6 +782,7 @@ tasks:
     commands:
       - func: clone
       - func: switch_context
+      - func: python_venv
       - func: generate_perf_tests_tasks
         vars:
           variant: e2e_operator_perf_thirty
@@ -552,21 +793,21 @@ tasks:
       - func: clone
       - func: switch_context
       - func: setup_building_host
+      - func: quay_staging_login
       - func: pipeline
         vars:
           image_name: ops-manager
 
-  - name: publish_ops_manager
+  - name: build_om_dev_image
     commands:
       - func: clone
       - func: switch_context
       - func: setup_building_host
-      - func: quay_login
-      - func: setup_docker_sbom
+      - func: quay_staging_login
+      - func: assume_om_dev_tarball_role
       - func: pipeline
         vars:
           image_name: ops-manager
-          build_scenario: release
 
   - name: prepare_and_upload_openshift_bundles_for_e2e
     commands:
@@ -576,47 +817,67 @@ tasks:
       - func: setup_prepare_openshift_bundles
       - func: prepare_openshift_bundles_for_e2e
 
-  - name: backup_csv_images_dry_run
+  # Runs after all staging tests pass on a master merge: promotes every release
+  # image (build_info.json) at the merged commit to its primary staging repo.
+  - name: mckci_release_promote
     commands:
       - func: clone
-      - func: quay_login
+      - func: setup_building_host
+      - command: shell.exec
+        type: test
+        params:
+          shell: bash
+          add_expansions_to_env: true
+          working_dir: src/github.com/mongodb/mongodb-kubernetes
+          script: |
+            source .generated/context.export.env
+            # target_commit is the actual tagged commit; revision is the Evergreen merge commit.
+            release_commit="$target_commit"
+            if [ -z "$release_commit" ]; then release_commit="$revision"; fi
+            echo "TRACE: using commit=$release_commit"
+            scripts/mckci release promote images --commit "$release_commit" --latest-marker "latest-${branch_name}"
+
+  # Notify Slack about build failures
+  # On patches: stdout only. On mainline: stdout + Slack
+  - name: notify_master_build_status
+    commands:
+      - func: clone
+      - func: python_venv
+      - func: notify_master_failures
+
+  # Weekly flaky test report - queries Honeycomb and sends summary to Slack
+  - name: notify_flaky_tests_weekly
+    tags: [ "notification" ]
+    commands:
+      - func: clone
+      - func: python_venv
       - command: subprocess.exec
         params:
           working_dir: src/github.com/mongodb/mongodb-kubernetes
-          binary: python3
+          binary: scripts/dev/run_python.sh
           args:
-            - scripts/dev/release/backup_csv_images.py
-            - scripts/dev/release/1.2.0.clusterserviceversion.yaml
-            - --dry-run
-            - --verbose
-  - name: backup_csv_images_limit_3
-    commands:
-      - func: clone
-      - func: quay_login
-      - command: subprocess.exec
-        params:
-          working_dir: src/github.com/mongodb/mongodb-kubernetes
-          binary: python3
-          args:
-            - scripts/dev/release/backup_csv_images.py
-            - scripts/dev/release/1.2.0.clusterserviceversion.yaml
-            - --limit
-            - "3"
-            - --verbose
-  - name: backup_csv_images_all
-    commands:
-      - func: clone
-      - func: quay_login
-      - command: subprocess.exec
-        params:
-          working_dir: src/github.com/mongodb/mongodb-kubernetes
-          binary: python3
-          args:
-            - scripts/dev/release/backup_csv_images.py
-            - scripts/dev/release/1.2.0.clusterserviceversion.yaml
-            - --verbose
+            - scripts/evergreen/notify_flaky_tests.py
+          include_expansions_in_env:
+            - HONEYCOMB_API_KEY
+            - SLACK_WEBHOOK_URL
 
 task_groups:
+  - name: check_ocp_version_drift_task_group
+    setup_group:
+      - func: clone
+      - command: github.generate_token
+        params:
+          expansion_name: GH_TOKEN
+          # Pushes the version-bump branch (contents:write) and opens the drift
+          # PR via `gh pr list` / `gh pr create` (pull_requests:write).
+          permissions:
+            contents: write
+            pull_requests: write
+      - func: setup_openshift_client
+      - func: setup_gh
+    tasks:
+      - check_ocp_version_drift_task
+
   - name: unit_task_group
     max_hosts: -1
     setup_group_can_fail_task: true
@@ -624,48 +885,39 @@ task_groups:
       - func: clone
       - func: python_venv
       - func: download_kube_tools
-      - func: setup_shellcheck
     tasks:
       - lint_repo
+      - bash_tests
       - unit_tests_golang
       - unit_tests_python
       - unit_tests_helm
       - sbom_tests
+      - go_bump_policy_tests
+    teardown_task:
+      - command: attach.xunit_results
+        params:
+          files: [ "src/github.com/mongodb/mongodb-kubernetes/*-result.xml" ]
+
 
   # Task group for deploying mongodbcommunity resources and testing the (former) MCO
   - name: e2e_mdb_community_task_group
     max_hosts: -1
-    <<: *setup_group
-    <<: *setup_and_teardown_task
+    <<: [ *setup_group, *setup_and_teardown_task ]
     tasks:
       - e2e_community_replicaset_scale
-      - e2e_search_community_basic
-      - e2e_search_community_tls
-      - e2e_search_external_basic
-      - e2e_search_external_tls
 
   # This is the task group that contains all the tests run in the e2e_mdb_kind_ubi_cloudqa build variant
   - name: e2e_mdb_kind_cloudqa_task_group
     max_hosts: -1
-    <<: *setup_group
-    <<: *setup_and_teardown_task_cloudqa
+    <<: [ *setup_group, *setup_and_teardown_task_cloudqa, *teardown_group ]
     tasks:
       # e2e_kube_only_task_group
-      - e2e_crd_validation
       - e2e_replica_set_config_map
       - e2e_replica_set_exposed_externally
       - e2e_replica_set_pv
       - e2e_replica_set_pv_multiple
-      - e2e_replica_set_schema_validation
-      - e2e_replica_set_statefulset_status
       - e2e_sharded_cluster_pv
       - e2e_sharded_cluster_recovery
-      - e2e_sharded_cluster_schema_validation
-      - e2e_sharded_cluster_statefulset_status
-      - e2e_standalone_config_map
-      - e2e_standalone_recovery
-      - e2e_standalone_schema_validation
-      - e2e_users_schema_validation
       - e2e_replica_set_tls_default
       - e2e_replica_set_tls_override
       - e2e_replica_set_ignore_unknown_users
@@ -673,9 +925,7 @@ task_groups:
       - e2e_all_mongodb_resources_parallel
       - e2e_multiple_cluster_failures
       - e2e_replica_set_custom_podspec
-      - e2e_replica_set_custom_sa
       - e2e_replica_set_report_pending_pods
-      - e2e_replica_set_recovery
       - e2e_replica_set_upgrade_downgrade
       - e2e_replica_set_agent_flags_and_readinessProbe
       - e2e_sharded_cluster
@@ -683,11 +933,11 @@ task_groups:
       - e2e_sharded_cluster_upgrade_downgrade
       - e2e_sharded_cluster_custom_podspec
       - e2e_sharded_cluster_agent_flags
-      - e2e_standalone_upgrade_downgrade
-      - e2e_standalone_custom_podspec
-      - e2e_standalone_agent_flags
       - e2e_replica_set_process_hostnames
       - e2e_replica_set_member_options
+      # e2e_replication_state_awareness: skipped on static containers (@skip_if_static_containers) since
+      # it fails on e2e_static_mdb_kind_ubi_cloudqa; needs investigation.
+      - e2e_replication_state_awareness
       # e2e_tls_task_group
       - e2e_replica_set_tls_allow
       - e2e_replica_set_tls_prefer
@@ -697,7 +947,7 @@ task_groups:
       - e2e_tls_rs_intermediate_ca
       - e2e_tls_sharded_cluster_certs_prefix
       - e2e_sharded_cluster_migration
-      - e2e_standalone_no_tls_no_status_is_set
+      - e2e_replica_set_no_tls_no_status_is_set
       - e2e_feature_controls_authentication
       - e2e_replica_set
       - e2e_replica_set_liveness_probe
@@ -705,15 +955,17 @@ task_groups:
       - e2e_replica_set_readiness_probe
       - e2e_replica_set_update_delete_parallel
       - e2e_sharded_cluster_scale_shards
+      - e2e_sharded_cluster_scale_shards_name_overrides
       - e2e_sharded_cluster_shard_overrides
       - e2e_sharded_cluster_mongod_options_and_log_rotation
       - e2e_tls_rs_external_access
       - e2e_replica_set_tls_require
+      - e2e_replica_set_tls_require_custom_ca_path
       - e2e_replica_set_tls_certs_secret_prefix
       - e2e_disable_tls_and_scale
       - e2e_replica_set_tls_require_and_disable
+      - e2e_replica_set_tls_require_to_allow
       # e2e_x509_task_group
-      - e2e_configure_tls_and_x509_simultaneously_st
       - e2e_configure_tls_and_x509_simultaneously_rs
       - e2e_configure_tls_and_x509_simultaneously_sc
       - e2e_tls_x509_rs
@@ -728,7 +980,7 @@ task_groups:
       - e2e_sharded_cluster_ldap
       - e2e_replica_set_ldap_tls
       - e2e_replica_set_ldap_user_to_dn_mapping
-      # e2e_replica_set_ldap_agent_auth
+      - e2e_replica_set_ldap_agent_auth
       - e2e_replica_set_ldap_agent_client_certs
       - e2e_replica_set_ldap_custom_roles
       - e2e_replica_set_update_roles_no_privileges
@@ -740,16 +992,18 @@ task_groups:
       - e2e_replica_set_scram_sha_1_user_connectivity
       - e2e_replica_set_scram_sha_1_upgrade
       - e2e_replica_set_scram_x509_ic_manual_certs
+      - e2e_replica_set_scram_x509_internal_cluster
       - e2e_sharded_cluster_scram_sha_1_upgrade
       - e2e_sharded_cluster_scram_sha_256_user_connectivity
       - e2e_sharded_cluster_scram_sha_1_user_connectivity
       - e2e_sharded_cluster_scram_x509_ic_manual_certs
+      - e2e_sharded_cluster_scram_x509_internal_cluster
       - e2e_sharded_cluster_external_access
       - e2e_replica_set_scram_sha_256_switch_project
       - e2e_sharded_cluster_scram_sha_256_switch_project
       - e2e_replica_set_scram_sha_1_switch_project
       - e2e_sharded_cluster_scram_sha_1_switch_project
-      # Disabled these tests as they don't use the password secret, and project migrations aren't fully supported yet.  
+      # TODO CLOUDP-349093 - Disabled these tests as they don't use the password secret, and project migrations aren't fully supported yet.
       # e2e_sharded_cluster_x509_switch_project
       # e2e_replica_set_x509_switch_project
       # e2e_replica_set_ldap_switch_project
@@ -760,9 +1014,6 @@ task_groups:
       - e2e_sharded_cluster_scram_sha_and_x509
       - e2e_sharded_cluster_x509_to_scram_transition
       - e2e_sharded_cluster_internal_cluster_transition
-      # e2e_webhook_validation_task_group
-      - e2e_mongodb_validation_webhook
-      - e2e_mongodb_roles_validation_webhook
       - e2e_vault_setup
       - e2e_vault_setup_tls
       # this test will either migrate from static to non-static or the other way around
@@ -776,41 +1027,189 @@ task_groups:
       - e2e_replica_set_oidc_workforce
       - e2e_sharded_cluster_oidc_m2m_group
       - e2e_sharded_cluster_oidc_m2m_user
-      # MongoDBSearch test group
+
+  # All MongoDBSearch tests that fit on large instances (mongot requires 2 CPU).
+  # Added to cloudqa-large variants.
+  - name: e2e_mdb_kind_search_task_group
+    max_hosts: -1
+    <<: [ *setup_group, *setup_and_teardown_task_cloudqa, *teardown_group ]
+    tasks: &single_cluster_search_tasks
+      - e2e_search_community_basic
+      - e2e_search_community_auto_embedding
+      - e2e_search_community_auto_embedding_multi_mongot
+      - e2e_search_auto_embedding_bad_secret
+      - e2e_search_auto_embedding_key_handling
+      - e2e_search_enterprise_external_auto_embedding
+      - e2e_search_community_tls
+      - e2e_search_community_external_mongod_basic
+      - e2e_search_community_external_mongod_tls
       - e2e_search_enterprise_basic
-      - e2e_search_enterprise_tls
+      - e2e_search_replicaset_external_mongodb_single_mongot
+      - e2e_search_sharded_internal_mongodb_single_mongot
+      - e2e_search_enterprise_enc_mtls
       - e2e_search_enterprise_x509_cluster_auth
-    <<: *teardown_group
+      - e2e_search_sharded_external_mongodb_single_mongot
+      - e2e_search_sharded_external_mongodb_multi_mongot_unmanaged_lb
+      - e2e_search_replicaset_external_mongodb_multi_mongot_unmanaged_lb
+      - e2e_search_replicaset_internal_mongodb_multi_mongot_unmanaged_lb
+      - e2e_search_mongot_replicaset_x509_auth
+      - e2e_search_enterprise_oidc
+
+  # VM migration tests (migrating an existing VM-hosted deployment into Kubernetes).
+  # Kept separate from the search task groups since they share no setup with MongoDBSearch.
+  # Added to cloudqa-large variants.
+  - name: e2e_vm_migration_task_group
+    max_hosts: -1
+    <<: [*setup_group, *setup_and_teardown_task_cloudqa, *teardown_group]
+    tasks:
+      - e2e_vm_migration_replicaset_x509
+      - e2e_vm_migration_replicaset_ldap
+      - e2e_vm_migration_replicaset_prometheus
+      - e2e_vm_migration_replicaset_oidc
+      - e2e_vm_migration_replicaset_oidc_group
+      - e2e_vm_migration_replicaset_oidc_workforce
+      - e2e_vm_migration_replicaset_scram_sha256
+      - e2e_vm_migration_replicaset_scram_sha1
+      - e2e_vm_migration_replicaset_scram_sha256_tls
+      - e2e_vm_migration_replicaset_no_auth
+      - e2e_vm_migration_replicaset_manual_rollback
+      - e2e_vm_migration_replicaset_mck_to_mck
+      - e2e_vm_migration_replicaset_external_access
+      - e2e_vm_migration_replicaset_search
+      - e2e_vm_migration_shardedcluster_no_auth
+      - e2e_vm_migration_shardedcluster_x509
+      - e2e_vm_migration_shardedcluster_scram_sha256
+      - e2e_vm_migration_shardedcluster_scram_sha1
+      - e2e_vm_migration_shardedcluster_scram_sha256_tls
+      - e2e_vm_migration_shardedcluster_ldap
+      - e2e_vm_migration_shardedcluster_oidc
+      - e2e_vm_migration_shardedcluster_oidc_group
+      - e2e_vm_migration_shardedcluster_oidc_workforce
+      - e2e_vm_migration_shardedcluster_prometheus
+      - e2e_vm_migration_shardedcluster_external_access
+      - e2e_vm_migration_shardedcluster_search
+      - e2e_vm_migration_shardedcluster_voting_scale_up
+
+  # MongoDBSearch tests that require a large instance (multiple mongots per shard:
+  # 2 shards x 2 mongots x 2 CPU = 8 CPU). Added to cloudqa-large variants.
+  - name: e2e_mdb_kind_search_large_task_group
+    max_hosts: -1
+    <<: [ *setup_group, *setup_and_teardown_task_cloudqa, *teardown_group ]
+    tasks:
+      - e2e_search_sharded_internal_mongodb_multi_mongot_unmanaged_lb
+      - e2e_search_sharded_internal_mongodb_multi_mongot_managed_lb
+      - e2e_search_sharded_scale_shards_managed_lb
+      - e2e_search_sharded_enterprise_external_mongod_managed_lb
+      - e2e_search_replicaset_internal_mongodb_multi_mongot_managed_lb
+      - e2e_search_replicaset_external_mongodb_multi_mongot_managed_lb
+      - e2e_search_replicaset_external_mongodb_proxy_service
+      - e2e_search_connectivity_tool
+      - e2e_search_connectivity_tool_sharded
+      - e2e_search_connectivity_rolling_restarts
+      - e2e_search_sharded_routed_from_another_shard
+      - e2e_search_sharded_onboarding_no_outage
+      - e2e_search_cds_hot_reload
+      - e2e_search_envoy_retry_policy
+      - e2e_search_auto_embedding_rolling_restart
+
+  # Same as e2e_mdb_kind_search_task_group but for the Ops Manager (om80/om90) variants.
+  # Uses setup_and_teardown_task (not cloudqa) since ops_manager_version is not 'cloud_qa'.
+  # Metrics-forwarder tests require Ops Manager, so they run only on the om variant.
+  - name: e2e_om_kind_search_task_group
+    max_hosts: -1
+    <<: [ *setup_group, *setup_and_teardown_task, *teardown_group ]
+    tasks:
+      - e2e_search_community_basic
+      - e2e_search_community_auto_embedding
+      - e2e_search_community_auto_embedding_multi_mongot
+      - e2e_search_auto_embedding_bad_secret
+      - e2e_search_auto_embedding_key_handling
+      - e2e_search_enterprise_external_auto_embedding
+      - e2e_search_community_tls
+      - e2e_search_community_external_mongod_basic
+      - e2e_search_community_external_mongod_tls
+      - e2e_search_enterprise_basic
+      - e2e_search_replicaset_external_mongodb_single_mongot
+      - e2e_search_sharded_internal_mongodb_single_mongot
+      - e2e_search_enterprise_enc_mtls
+      - e2e_search_enterprise_x509_cluster_auth
+      - e2e_search_sharded_external_mongodb_single_mongot
+      - e2e_search_sharded_external_mongodb_multi_mongot_unmanaged_lb
+      - e2e_search_replicaset_external_mongodb_multi_mongot_unmanaged_lb
+      - e2e_search_replicaset_internal_mongodb_multi_mongot_unmanaged_lb
+      - e2e_search_mongot_replicaset_x509_auth
+      - e2e_search_enterprise_metrics_forwarder_replicaset
+      - e2e_search_external_metrics_forwarder_replicaset
+
+  # Same as e2e_mdb_kind_search_large_task_group but for the Ops Manager (om80/om90) variants.
+  # Uses setup_and_teardown_task (not cloudqa) since ops_manager_version is not 'cloud_qa'.
+  # Metrics-forwarder tests require Ops Manager, so they run only on the om variant.
+  - name: e2e_om_kind_search_large_task_group
+    max_hosts: -1
+    <<: [ *setup_group, *setup_and_teardown_task, *teardown_group ]
+    tasks:
+      - e2e_search_sharded_internal_mongodb_multi_mongot_unmanaged_lb
+      - e2e_search_sharded_internal_mongodb_multi_mongot_managed_lb
+      - e2e_search_sharded_scale_shards_managed_lb
+      - e2e_search_sharded_enterprise_external_mongod_managed_lb
+      - e2e_search_replicaset_internal_mongodb_multi_mongot_managed_lb
+      - e2e_search_replicaset_external_mongodb_multi_mongot_managed_lb
+      - e2e_search_replicaset_external_mongodb_proxy_service
+      - e2e_search_connectivity_tool
+      - e2e_search_connectivity_tool_sharded
+      - e2e_search_connectivity_rolling_restarts
+      - e2e_search_sharded_routed_from_another_shard
+      - e2e_search_sharded_onboarding_no_outage
+      - e2e_search_cds_hot_reload
+      - e2e_search_envoy_retry_policy
+      - e2e_search_auto_embedding_rolling_restart
+      - e2e_search_enterprise_metrics_forwarder_sharded
+      - e2e_search_external_metrics_forwarder_sharded
+
+  # Verifies the operator's OTLP exporter forwards MCK deployment mappings to Ops Manager (>= 8.0.27).
+  - name: e2e_om_kind_deployment_mappings_task_group
+    max_hosts: -1
+    <<: [*setup_group, *setup_and_teardown_task, *teardown_group]
+    tasks:
+      - e2e_om_deployment_mappings_replica_set
+      - e2e_om_deployment_mappings_sharded_cluster
+      - e2e_om_deployment_mappings_switch_project_replica_set
+      - e2e_om_deployment_mappings_switch_project_sharded_cluster
 
   # this task group contains just a one task, which is smoke testing whether the operator
   # works correctly when we run it without installing webhook cluster roles
   - name: e2e_mdb_kind_no_webhook_roles_cloudqa_task_group
     max_hosts: -1
-    <<: *setup_group
-    <<: *setup_and_teardown_task_cloudqa
+    <<: [ *setup_group, *setup_and_teardown_task_cloudqa, *teardown_group ]
     tasks:
       - e2e_replica_set_agent_flags_and_readinessProbe
-    <<: *teardown_group
 
   # This task group mostly duplicates tests running in e2e_mdb_kind_ubi_cloudqa
   # This is mostly a smoke test, so we execute only a few essential ones.
   - name: e2e_mdb_openshift_ubi_cloudqa_task_group
-    # OM tests are also run on the same Openshift cluster, so we use 1 max host to not
-    # allow the helm installations to interfere with each other during the setup of the tests.
-    max_hosts: 1
-    <<: *setup_group
-    <<: *setup_and_teardown_task_cloudqa
+    max_hosts: 2
+    <<: [ *setup_group, *setup_and_teardown_task_cloudqa, *teardown_group ]
     tasks:
-      - e2e_crd_validation
       - e2e_replica_set_scram_sha_256_user_connectivity
       - e2e_sharded_cluster_scram_sha_256_user_connectivity
       - e2e_replica_set_pv
       - e2e_sharded_cluster_pv
 
+  - name: e2e_mdb_container_image_type_task_group
+    max_hosts: 1
+    <<: [ *setup_group, *setup_and_teardown_task_cloudqa, *teardown_group ]
+    tasks:
+      - e2e_replica_set_container_image_type
+
+  - name: e2e_mdb_openshift_search_ubi_cloudqa_task_group
+    max_hosts: 1
+    <<: [ *setup_group, *setup_and_teardown_task_cloudqa, *teardown_group ]
+    tasks:
+      - e2e_search_sharded_openshift_external
+
   - name: e2e_custom_domain_task_group
     max_hosts: -1
-    <<: *setup_group
-    <<: *setup_and_teardown_task_cloudqa
+    <<: [ *setup_group, *setup_and_teardown_task_cloudqa ]
     tasks:
       - e2e_replica_set
 
@@ -818,52 +1217,53 @@ task_groups:
   # cluster-wide resources so should be run in isolated K8s clusters only (Kind or Minikube).
   - name: e2e_operator_task_group
     max_hosts: -1
-    <<: *setup_group
-    <<: *setup_and_teardown_task_cloudqa
+    <<: [ *setup_group, *setup_and_teardown_task_cloudqa, *teardown_group ]
     tasks:
       - e2e_operator_upgrade_replica_set
+      - e2e_operator_upgrade_search
       - e2e_sharded_cluster_operator_upgrade_v1_27_to_mck
-      - e2e_operator_upgrade_ops_manager
       - e2e_operator_proxy
       - e2e_operator_partial_crd
       - e2e_operator_clusterwide
       - e2e_operator_multi_namespaces
       - e2e_appdb_tls_operator_upgrade_v1_32_to_mck
       - e2e_meko_mck_upgrade
-    <<: *teardown_group
+      - e2e_standalone_to_replicaset_migration
+
+  - name: e2e_om_kind_license_task_group
+    max_hosts: -1
+    <<: [ *setup_group, *setup_and_teardown_task, *teardown_group ]
+    tasks:
+      - e2e_om_ops_manager_license
+      - e2e_om_ops_manager_license_air_gapped
 
   # e2e_operator_race_with_telemetry_task_group includes the tests for testing the operator with race detector enabled
   # additionally, it sends telemetry to cloud-dev; more here: https://wiki.corp.mongodb.com/display/MMS/Telemetry
   - name: e2e_operator_race_with_telemetry_task_group
     max_hosts: -1
-    <<: *setup_group_multi_cluster
-    <<: *setup_and_teardown_task
+    <<: [ *setup_group_multi_cluster, *setup_and_teardown_task, *teardown_group ]
     tasks:
       - e2e_om_reconcile_race_with_telemetry
-    <<: *teardown_group
 
   # e2e_operator_task_group includes the tests for the specific Operator configuration/behavior. They may deal with
   # cluster-wide resources so should be run in isolated K8s clusters only (Kind or Minikube).
   - name: e2e_static_operator_task_group
     max_hosts: -1
-    <<: *setup_group
-    <<: *setup_and_teardown_task_cloudqa
+    <<: [ *setup_group, *setup_and_teardown_task_cloudqa, *teardown_group ]
     tasks:
       - e2e_operator_upgrade_replica_set
+      - e2e_operator_upgrade_search
       - e2e_sharded_cluster_operator_upgrade_v1_27_to_mck
-      - e2e_operator_upgrade_ops_manager
       - e2e_operator_proxy
       - e2e_operator_partial_crd
       - e2e_operator_clusterwide
       - e2e_operator_multi_namespaces
       - e2e_appdb_tls_operator_upgrade_v1_32_to_mck
       - e2e_meko_mck_upgrade
-    <<: *teardown_group
 
   - name: e2e_multi_cluster_kind_task_group
     max_hosts: -1
-    <<: *setup_group
-    <<: *setup_and_teardown_task_cloudqa
+    <<: [ *setup_group, *setup_and_teardown_task_cloudqa, *teardown_group ]
     tasks:
       - e2e_multi_cluster_replica_set
       - e2e_multi_cluster_replica_set_migration
@@ -875,8 +1275,7 @@ task_groups:
       - e2e_multi_cluster_tls_with_x509
       - e2e_multi_cluster_tls_no_mesh
       - e2e_multi_cluster_enable_tls
-      # e2e_multi_cluster_with_ldap
-      # e2e_multi_cluster_with_ldap_custom_roles
+      - e2e_multi_cluster_clusterwide
       - e2e_multi_cluster_mtls_test
       - e2e_multi_cluster_replica_set_deletion
       - e2e_multi_cluster_replica_set_scale_up
@@ -888,11 +1287,11 @@ task_groups:
       - e2e_multi_cluster_tls_with_scram
       - e2e_multi_cluster_upgrade_downgrade
       - e2e_multi_cluster_backup_restore
+      - e2e_multi_cluster_backup_enabled_outside_operator
       - e2e_multi_cluster_backup_restore_no_mesh
       - e2e_multi_cluster_disaster_recovery
       - e2e_multi_cluster_multi_disaster_recovery
       - e2e_multi_cluster_recover_network_partition
-      - e2e_multi_cluster_validation
       - e2e_multi_cluster_agent_flags
       - e2e_multi_cluster_replica_set_ignore_unknown_users
       - e2e_multi_cluster_pvc_resize
@@ -915,9 +1314,9 @@ task_groups:
       - e2e_sharded_cluster_pv_resize
       - e2e_sharded_cluster_recovery
       - e2e_sharded_cluster_scale_shards
+      - e2e_sharded_cluster_scale_shards_name_overrides
       - e2e_sharded_cluster_shard_overrides
       - e2e_sharded_cluster_secret
-      - e2e_sharded_cluster_statefulset_status
       - e2e_sharded_cluster_upgrade_downgrade
       - e2e_configure_tls_and_x509_simultaneously_sc
       - e2e_sharded_cluster_tls_require_custom_ca
@@ -925,33 +1324,46 @@ task_groups:
       - e2e_tls_sc_additional_certs
       - e2e_tls_x509_configure_all_options_sc
       - e2e_tls_x509_sc
-      - e2e_meko_mck_upgrade
       - e2e_mongodb_custom_roles
       - e2e_sharded_cluster_oidc_m2m_group
       - e2e_sharded_cluster_oidc_m2m_user
       - e2e_multi_cluster_oidc_m2m_group
       - e2e_multi_cluster_oidc_m2m_user
+      # KUBE-448 - disabled: multicluster LDAP-over-TLS fails in the Istio mesh (member mongod never starts)
+      # e2e_multi_cluster_with_ldap
+      # e2e_multi_cluster_with_ldap_custom_roles
+      - e2e_search_simulated_mc_rs
+      - e2e_search_simulated_mc_sharded
 
-    <<: *teardown_group
+
+  - name: e2e_multi_cluster_kind_meko_upgrade_task_group
+    max_hosts: -1
+    <<: [ *setup_group, *setup_and_teardown_task_cloudqa, *teardown_group ]
+    tasks:
+      - e2e_meko_mck_upgrade
 
   - name: e2e_multi_cluster_2_clusters_task_group
     max_hosts: -1
-    <<: *setup_group
-    <<: *setup_and_teardown_task_cloudqa
+    <<: [ *setup_group, *setup_and_teardown_task_cloudqa, *teardown_group ]
     tasks:
       - e2e_multi_cluster_2_clusters_replica_set
       - e2e_multi_cluster_2_clusters_clusterwide
-    <<: *teardown_group
+      - e2e_search_q2_mc_rs_steady
+      - e2e_search_q3_mc_sharded_external_mtls
+      - e2e_search_connectivity_tool_mc_rs
+      - e2e_search_connectivity_tool_mc_sharded
+      - e2e_search_ext_mc_rs_x509_enc_mtls
+      - e2e_search_ext_mc_sharded_scram_enc_mtls
 
   - name: e2e_multi_cluster_om_appdb_task_group
     max_hosts: -1
-    <<: *setup_group_multi_cluster
-    <<: *setup_and_teardown_task
+    <<: [ *setup_group_multi_cluster, *setup_and_teardown_task, *teardown_group ]
     tasks:
       # Dedicated AppDB Multi-Cluster tests
-      - e2e_multi_cluster_appdb_validation
-      - e2e_multi_cluster_om_validation
       - e2e_multi_cluster_appdb
+      - e2e_om_external_multi_cluster_appdb_fresh
+      - e2e_om_external_multi_cluster_appdb_forward
+      - e2e_om_external_multi_cluster_appdb_backup_and_restore
       - e2e_multi_cluster_appdb_cleanup
       - e2e_multi_cluster_appdb_s3_based_backup_restore
       - e2e_multi_cluster_appdb_disaster_recovery
@@ -959,7 +1371,11 @@ task_groups:
       - e2e_multi_cluster_om_networking_clusterwide
       - e2e_multi_cluster_om_appdb_no_mesh
       # Reused OM tests with AppDB Multi-Cluster topology
-      - e2e_appdb_tls_operator_upgrade_v1_32_to_mck
+      # e2e_appdb_tls_operator_upgrade_v1_32_to_mck is disabled while this variant runs against the
+      # OM 9.0 release candidate: it starts from a previously released operator, whose baked
+      # om_version_mapping.json has no 9.x entry, so the AppDB monitoring agent resolves to an
+      # empty image tag.
+      #    - e2e_appdb_tls_operator_upgrade_v1_32_to_mck
       - e2e_om_appdb_flags_and_config
       - e2e_om_appdb_upgrade
       - e2e_om_appdb_monitoring_tls
@@ -968,7 +1384,6 @@ task_groups:
       - e2e_om_ops_manager_backup_liveness_probe
       - e2e_om_ops_manager_pod_spec
       - e2e_om_ops_manager_secure_config
-      - e2e_om_appdb_validation
       - e2e_om_appdb_scram
       - e2e_om_external_connectivity
       - e2e_om_jvm_params
@@ -991,21 +1406,19 @@ task_groups:
       - e2e_om_ops_manager_upgrade
       - e2e_om_update_before_reconciliation
       - e2e_om_feature_controls
-      - e2e_multi_cluster_appdb_upgrade_downgrade_v1_27_to_mck
+      # disabled against the OM 9.0 RC for the same reason as
+      # e2e_appdb_tls_operator_upgrade_v1_32_to_mck above
+      #    - e2e_multi_cluster_appdb_upgrade_downgrade_v1_27_to_mck
       - e2e_multi_cluster_sharded_disaster_recovery
     # disabled tests:
     #    - e2e_om_multiple # multi-cluster failures in EVG
     #    - e2e_om_appdb_scale_up_down # test not "reused" for multi-cluster appdb
-    <<: *teardown_group
 
   - name: e2e_static_multi_cluster_om_appdb_task_group
     max_hosts: -1
-    <<: *setup_group_multi_cluster
-    <<: *setup_and_teardown_task
+    <<: [ *setup_group_multi_cluster, *setup_and_teardown_task, *teardown_group ]
     tasks:
       # Dedicated AppDB Multi-Cluster tests
-      - e2e_multi_cluster_appdb_validation
-      - e2e_multi_cluster_om_validation
       - e2e_multi_cluster_appdb
       - e2e_multi_cluster_appdb_cleanup
       - e2e_multi_cluster_appdb_s3_based_backup_restore
@@ -1022,7 +1435,6 @@ task_groups:
       - e2e_om_ops_manager_backup_liveness_probe
       - e2e_om_ops_manager_pod_spec
       - e2e_om_ops_manager_secure_config
-      - e2e_om_appdb_validation
       - e2e_om_appdb_scram
       - e2e_om_external_connectivity
       - e2e_om_jvm_params
@@ -1043,39 +1455,63 @@ task_groups:
       - e2e_om_ops_manager_backup_sharded_cluster
       - e2e_om_ops_manager_backup_kmip
       - e2e_om_ops_manager_scale
-      - e2e_om_ops_manager_upgrade
-      - e2e_multi_cluster_appdb_upgrade_downgrade_v1_27_to_mck
+      # disabled against the OM 9.0 RC for the same reason as
+      # e2e_appdb_tls_operator_upgrade_v1_32_to_mck above
+      #    - e2e_multi_cluster_appdb_upgrade_downgrade_v1_27_to_mck
       - e2e_om_update_before_reconciliation
       - e2e_om_feature_controls
       - e2e_multi_cluster_sharded_disaster_recovery
-    <<: *teardown_group
+
+  - name: e2e_static_multi_cluster_om_appdb_ops_manager_upgrade_task_group
+    max_hosts: -1
+    <<: [ *setup_group_multi_cluster, *setup_and_teardown_task, *teardown_group ]
+    tasks:
+      - e2e_om_ops_manager_upgrade
+
+  # Multi-cluster MongoDBSearch tests that need a self-hosted Ops Manager:
+  # the metrics forwarder requires OM >= 8.0.25, so these cannot run on the
+  # cloud-qa multi-cluster variants.
+  - name: e2e_multi_cluster_om80_search_task_group
+    max_hosts: -1
+    <<: [ *setup_group_multi_cluster, *setup_and_teardown_task, *teardown_group ]
+    tasks:
+      - e2e_search_mc_sharded_om_lifecycle
+
+  # Operator upgrade/downgrade test that must run against OM 7.0: it starts from
+  # the released v1.27 operator, whose baked om_version_mapping.json tops out at
+  # OM 7.0.9, so against OM 8.x/9.x the AppDB monitoring agent image resolves to
+  # an empty tag (ErrImagePull).
+  - name: e2e_multi_cluster_om70_appdb_upgrade_task_group
+    max_hosts: -1
+    <<: [*setup_group_multi_cluster, *setup_and_teardown_task, *teardown_group]
+    tasks:
+      - e2e_multi_cluster_appdb_upgrade_downgrade_v1_27_to_mck
 
   # Dedicated task group for deploying OM Multi-Cluster when the operator is in the central cluster
   # that is not in the mesh
   - name: e2e_multi_cluster_om_operator_not_in_mesh_task_group
     max_hosts: -1
-    <<: *setup_group_multi_cluster
-    <<: *setup_and_teardown_task
+    <<: [ *setup_group_multi_cluster, *setup_and_teardown_task, *teardown_group ]
     tasks:
       - e2e_multi_cluster_om_clusterwide_operator_not_in_mesh_networking
-    <<: *teardown_group
 
 
-  # This task group runs on Kind clusters. In theory ALL Ops Manager tests should be added here
-  # including the cluster-wide resources changing. Uses Cloud-qa. TODO why Cloud-qa? those are OM tests
+  # This task group runs on Kind clusters and includes ALL Ops Manager tests
+  # including the cluster-wide resources changing and operator upgrade tests.
   - name: e2e_ops_manager_kind_only_task_group
     max_hosts: -1
-    <<: *setup_group
-    <<: *setup_and_teardown_task
+    <<: [ *setup_group, *setup_and_teardown_task, *teardown_group ]
     tasks:
+      - e2e_om_appdb_container_image_type
       - e2e_om_appdb_external_connectivity
       - e2e_om_appdb_flags_and_config
       - e2e_om_appdb_monitoring_tls
       - e2e_om_appdb_multi_change
       - e2e_om_appdb_scale_up_down
       - e2e_om_appdb_upgrade
-      - e2e_om_appdb_validation
       - e2e_om_appdb_scram
+      - e2e_om_external_appdb_forward
+      - e2e_om_external_appdb_fresh
       - e2e_om_external_connectivity
       - e2e_om_jvm_params
       - e2e_om_migration
@@ -1085,9 +1521,10 @@ task_groups:
       - e2e_om_weak_password
       - e2e_om_ops_manager_backup_delete_sts_and_log_rotation
       - e2e_om_ops_manager_backup_light
+      - e2e_om_ops_manager_backup_enabled_outside_operator
       - e2e_om_ops_manager_backup_tls
       - e2e_om_ops_manager_backup_s3_tls
-      - e2e_om_ops_manager_backup_restore_minio
+      - e2e_om_ops_manager_backup_restore_rustfs
       - e2e_om_ops_manager_backup_tls_custom_ca
       - e2e_om_ops_manager_backup_liveness_probe
       - e2e_om_ops_manager_backup_sharded_cluster
@@ -1098,28 +1535,27 @@ task_groups:
       - e2e_om_ops_manager_https_enabled_internet_mode
       - e2e_om_ops_manager_https_enabled_prefix
       - e2e_om_ops_manager_scale
-      - e2e_om_validation_webhook
       - e2e_om_ops_manager_secure_config
       - e2e_om_update_before_reconciliation
       - e2e_om_multiple
       - e2e_om_feature_controls
       - e2e_vault_setup_om
       - e2e_vault_setup_om_backup
-    <<: *teardown_group
 
   - name: e2e_static_ops_manager_kind_only_task_group
     max_hosts: -1
-    <<: *setup_group
-    <<: *setup_and_teardown_task
+    <<: [ *setup_group, *setup_and_teardown_task, *teardown_group ]
     tasks:
+      - e2e_om_appdb_container_image_type
       - e2e_om_appdb_external_connectivity
       - e2e_om_appdb_flags_and_config
       - e2e_om_appdb_monitoring_tls
       - e2e_om_appdb_multi_change
       - e2e_om_appdb_scale_up_down
       - e2e_om_appdb_upgrade
-      - e2e_om_appdb_validation
       - e2e_om_appdb_scram
+      - e2e_om_external_appdb_forward
+      - e2e_om_external_appdb_fresh
       - e2e_om_external_connectivity
       - e2e_om_jvm_params
       - e2e_om_weak_password
@@ -1127,14 +1563,13 @@ task_groups:
       - e2e_om_ops_manager_backup_light
       - e2e_om_ops_manager_backup_tls
       - e2e_om_ops_manager_backup_s3_tls
-      - e2e_om_ops_manager_backup_restore_minio
+      - e2e_om_ops_manager_backup_restore_rustfs
       - e2e_om_ops_manager_backup_tls_custom_ca
       - e2e_om_ops_manager_backup_liveness_probe
       - e2e_om_ops_manager_backup_sharded_cluster
       - e2e_om_ops_manager_backup_kmip
       - e2e_om_ops_manager_pod_spec
       - e2e_om_ops_manager_scale
-      - e2e_om_validation_webhook
       - e2e_om_ops_manager_secure_config
       - e2e_om_update_before_reconciliation
       - e2e_om_multiple
@@ -1148,95 +1583,86 @@ task_groups:
     #    - e2e_om_ops_manager_https_enabled_internet_mode
     #    - e2e_om_ops_manager_https_enabled
     #    - e2e_om_ops_manager_https_enabled_prefix
-    <<: *teardown_group
 
   - name: e2e_smoke_task_group
     max_hosts: -1
-    <<: *setup_group
-    <<: *setup_and_teardown_task
+    <<: [ *setup_group, *setup_and_teardown_task, *teardown_group ]
     tasks:
       - e2e_om_ops_manager_backup
-    <<: *teardown_group
 
   - name: e2e_smoke_arm_task_group
     max_hosts: -1
-    <<: *setup_group
-    <<: *setup_and_teardown_task_cloudqa
+    <<: [ *setup_group, *setup_and_teardown_task_cloudqa, *teardown_group ]
     tasks:
       - e2e_replica_set
-    <<: *teardown_group
 
   - name: e2e_smoke_ibm_task_group
     max_hosts: -1
-    <<: *setup_group_ibm
-    <<: *setup_and_teardown_task_cloudqa
+    <<: [ *setup_group_ibm, *setup_and_teardown_task_cloudqa, *teardown_group ]
     tasks:
       - e2e_replica_set
-    <<: *teardown_group
 
   - name: e2e_ops_manager_kind_5_0_only_task_group
     max_hosts: -1
-    <<: *setup_group
-    <<: *setup_and_teardown_task
+    <<: [ *setup_group, *setup_and_teardown_task, *teardown_group ]
     tasks:
       - e2e_om_remotemode
       - e2e_om_ops_manager_backup_restore
       - e2e_om_ops_manager_queryable_backup
       - e2e_om_ops_manager_backup
-    <<: *teardown_group
 
   # TODO (CLOUDP-346008): Remove this task group once the issue with queryable backup task is resolved in OM8
   - name: e2e_ops_manager_kind_5_0_only_task_group_without_queryable_backup
     max_hosts: -1
-    <<: *setup_group
-    <<: *setup_and_teardown_task
+    <<: [ *setup_group, *setup_and_teardown_task, *teardown_group ]
     tasks:
       - e2e_om_remotemode
       - e2e_om_ops_manager_backup_restore
       - e2e_om_ops_manager_backup
-    <<: *teardown_group
 
   # Tests features only supported on OM60
   - name: e2e_ops_manager_kind_6_0_only_task_group
     max_hosts: -1
-    <<: *setup_group
-    <<: *setup_and_teardown_task
+    <<: [ *setup_group, *setup_and_teardown_task, *teardown_group ]
     tasks:
       - e2e_om_ops_manager_prometheus
-    <<: *teardown_group
 
   # Tests features only supported on OM80
   - name: e2e_ops_manager_kind_8_0_only_task_group
     max_hosts: -1
-    <<: *setup_group
-    <<: *setup_and_teardown_task
+    <<: [ *setup_group, *setup_and_teardown_task, *teardown_group ]
     tasks:
-      - e2e_search_enterprise_tls
-      - e2e_search_enterprise_x509_cluster_auth
-    <<: *teardown_group
+      - e2e_om_ops_manager_backup_object_lock
+      - e2e_om_external_appdb_backup_and_restore
 
-  # Tests features only supported on OM70 and OM80, its only upgrade test as we test upgrading from 6 to 7 or 7 to 8
+  # Ops Manager upgrade test (e2e_om_ops_manager_upgrade). Upgrades both Ops Manager and its
+  # Application Database in one step, then verifies each independently. Runs on OM7/OM8 (6->7,
+  # 7->8) and on OM9 (8->9, with the appdb upgraded 8.0.6-ent -> 9.0.2-ent via the om90
+  # context). The managed MongoDB workload is upgraded separately in TestMongoDbsVersionUpgrade.
   - name: e2e_ops_manager_upgrade_only_task_group
     max_hosts: -1
-    <<: *setup_group
-    <<: *setup_and_teardown_task
+    <<: [ *setup_group, *setup_and_teardown_task, *teardown_group ]
     tasks:
       - e2e_om_ops_manager_upgrade
-    <<: *teardown_group
+
+  # Operator upgrade test (starts from a previously released operator). Kept in a dedicated
+  # group so the OM9 variants can omit it until a released operator ships a 9.x om_version_mapping.
+  - name: e2e_operator_upgrade_only_task_group
+    max_hosts: -1
+    <<: [*setup_group, *setup_and_teardown_task, *teardown_group]
+    tasks:
+      - e2e_operator_upgrade_ops_manager
 
   # Tests features only supported on OM60
   - name: e2e_static_ops_manager_kind_6_0_only_task_group
     max_hosts: -1
-    <<: *setup_group
-    <<: *setup_and_teardown_task
+    <<: [ *setup_group, *setup_and_teardown_task, *teardown_group ]
     tasks:
       - e2e_om_ops_manager_prometheus
-    <<: *teardown_group
 
   - name: e2e_kind_olm_group
     max_hosts: -1
-    <<: *setup_group
-    <<: *setup_and_teardown_task
+    <<: [ *setup_group, *setup_and_teardown_task, *teardown_group ]
     setup_task_can_fail_task: true
     setup_task:
       # Even if the two first tasks are already part of setup_and_teardown_task,
@@ -1250,14 +1676,24 @@ task_groups:
       - e2e_olm_operator_upgrade
       - e2e_olm_operator_upgrade_with_resources
       - e2e_olm_meko_operator_upgrade_with_resources
-    <<: *teardown_group
 
 buildvariants:
+  ## OCP version drift check — opens a PR if the cluster version has changed
+  ## and kubernetes-versions.json is out of date.
+
+  - name: check_ocp_version_drift
+    display_name: check_ocp_version_drift
+    tags: [ "staging", "ocp_version_drift" ]
+    run_on:
+      - ubuntu2404-small
+    tasks:
+      - name: check_ocp_version_drift_task_group
+
   ## Unit tests + lint build variant
 
   - name: unit_tests
     display_name: "unit_tests"
-    tags: [ "pr_patch", "staging", "unit_tests" ]
+    tags: [ "staging", "unit_tests" ]
     run_on:
       - ubuntu2204-small #TODO: Uses older ubuntu2204, because for some reason on ubuntu2404 the helm binary is not found
     tasks:
@@ -1275,52 +1711,66 @@ buildvariants:
   # MongoDBCommunity build variant
   - name: e2e_mdb_community
     display_name: e2e_mdb_community
-    tags: [ "pr_patch", "staging", "e2e_test_suite" ]
+    tags: [ "staging", "e2e_mco_test_suite", "e2e_test_suite" ]
+    <<: [ *production_code_paths, *community_dependency ]
     run_on:
       - ubuntu2404-large
-    <<: *community_dependency
     tasks:
       - name: e2e_mdb_community_task_group
 
   ## MongoDB build variants
   - name: e2e_mdb_kind_ubi_cloudqa
+    batchtime: 60
     display_name: e2e_mdb_kind_ubi_cloudqa
-    tags: [ "pr_patch", "staging", "e2e_test_suite", "cloudqa", "cloudqa_non_static" ]
+    tags: [ "staging", "cloudqa", "cloudqa_non_static", "e2e_test_suite", "non_static" ]
+    <<: [ *production_code_paths, *base_no_om_image_dependency ]
     run_on:
       - ubuntu2404-medium
-    <<: *base_no_om_image_dependency
     tasks:
       - name: e2e_mdb_kind_cloudqa_task_group
 
   - name: e2e_custom_domain_mdb_kind_ubi_cloudqa
+    batchtime: 60
     display_name: e2e_custom_domain_mdb_kind_ubi_cloudqa
-    tags: [ "pr_patch", "staging", "e2e_test_suite", "cloudqa", "cloudqa_non_static" ]
+    tags: [ "staging", "cloudqa", "cloudqa_non_static", "e2e_test_suite", "non_static" ]
+    <<: [ *production_code_paths, *base_no_om_image_dependency ]
     run_on:
       - ubuntu2404-large
-    <<: *base_no_om_image_dependency
     tasks:
       - name: e2e_custom_domain_task_group
 
   - name: e2e_static_mdb_kind_ubi_cloudqa
+    batchtime: 60
     display_name: e2e_static_mdb_kind_ubi_cloudqa
-    tags: [ "pr_patch", "staging", "e2e_test_suite", "cloudqa", "static" ]
+    tags: [ "staging", "cloudqa", "e2e_test_suite", "static", "static_light" ]
+    <<: [ *production_code_paths, *base_no_om_image_dependency ]
     run_on:
       - ubuntu2404-medium
-    <<: *base_no_om_image_dependency
     tasks:
       - name: e2e_mdb_kind_cloudqa_task_group
+      - name: e2e_mdb_container_image_type_task_group
+
+  - name: e2e_static_mdb_kind_ubi9_slim_cloudqa
+    batchtime: 60
+    display_name: e2e_static_mdb_kind_ubi9_slim_cloudqa
+    tags: [ "staging", "e2e_test_suite", "cloudqa", "static" ]
+    <<: [ *production_code_paths, *base_no_om_image_dependency ]
+    run_on:
+      - ubuntu2404-medium
+    tasks:
+      - name: e2e_mdb_kind_cloudqa_task_group
+      - name: e2e_mdb_container_image_type_task_group
 
   - name: e2e_static_custom_domain_mdb_kind_ubi_cloudqa
+    batchtime: 60
     display_name: e2e_static_custom_domain_mdb_kind_ubi_cloudqa
-    tags: [ "pr_patch", "staging", "e2e_test_suite", "cloudqa", "static" ]
+    tags: [ "staging", "cloudqa", "e2e_test_suite", "static", "static_light" ]
     run_on:
       - ubuntu2404-large
     depends_on:
       - name: build_operator_ubi
         variant: init_test_run
       - name: build_test_image
-        variant: init_test_run
-      - name: build_init_appdb_images_ubi
         variant: init_test_run
       - name: build_init_om_images_ubi
         variant: init_test_run
@@ -1332,10 +1782,33 @@ buildvariants:
     tasks:
       - name: e2e_custom_domain_task_group
 
-  # We do not want to run openshift variants on every PR.
+  - name: e2e_mdb_kind_ubi_cloudqa_large
+    batchtime: 60
+    display_name: e2e_mdb_kind_ubi_cloudqa_large
+    tags: [ "staging", "cloudqa", "cloudqa_non_static", "e2e_test_suite", "non_static" ]
+    <<: [ *production_code_paths, *base_no_om_image_dependency ]
+    run_on:
+      - ubuntu2404-large
+    tasks:
+      - name: e2e_mdb_kind_search_task_group
+      - name: e2e_mdb_kind_search_large_task_group
+      - name: e2e_vm_migration_task_group
+
+  - name: e2e_static_mdb_kind_ubi_cloudqa_large
+    batchtime: 60
+    display_name: e2e_static_mdb_kind_ubi_cloudqa_large
+    tags: [ "staging", "cloudqa", "e2e_test_suite", "static" ]
+    run_on:
+      - ubuntu2404-large
+    <<: *base_no_om_image_dependency
+    tasks:
+      - name: e2e_mdb_kind_search_task_group
+      - name: e2e_mdb_kind_search_large_task_group
+      - name: e2e_vm_migration_task_group
+
   - name: e2e_mdb_openshift_ubi_cloudqa
     display_name: e2e_mdb_openshift_ubi_cloudqa
-    tags: [ "staging", "e2e_openshift_test_suite", "cloudqa", "cloudqa_non_static" ]
+    tags: [ "staging", "e2e_openshift_test_suite" ]
     depends_on:
       - name: build_operator_ubi
         variant: init_test_run
@@ -1350,9 +1823,25 @@ buildvariants:
     tasks:
       - name: e2e_mdb_openshift_ubi_cloudqa_task_group
 
-  # We do not want to run openshift variants on every PR.
   - name: e2e_static_openshift_mdb_ubi_cloudqa
     display_name: e2e_static_openshift_mdb_ubi_cloudqa
+    tags: [ "staging", "e2e_openshift_test_suite" ]
+    depends_on:
+      - name: build_operator_ubi
+        variant: init_test_run
+      - name: build_test_image
+        variant: init_test_run
+      - name: build_init_database_image_ubi
+        variant: init_test_run
+    run_on:
+      - ubuntu2404-small
+    tasks:
+      - name: e2e_mdb_openshift_ubi_cloudqa_task_group
+      - name: e2e_mdb_container_image_type_task_group
+
+  - name: e2e_static_openshift_mdb_ubi9_slim_cloudqa
+    batchtime: 60
+    display_name: e2e_static_openshift_mdb_ubi9_slim_cloudqa
     tags: [ "staging", "e2e_openshift_test_suite", "cloudqa", "static" ]
     depends_on:
       - name: build_operator_ubi
@@ -1361,18 +1850,28 @@ buildvariants:
         variant: init_test_run
       - name: build_init_database_image_ubi
         variant: init_test_run
-
     run_on:
       - ubuntu2404-small
     tasks:
       - name: e2e_mdb_openshift_ubi_cloudqa_task_group
+      - name: e2e_mdb_container_image_type_task_group
+
+  - name: e2e_mdb_openshift_search_ubi_cloudqa
+    display_name: e2e_mdb_openshift_search_ubi_cloudqa
+    tags: [ "staging", "e2e_openshift_test_suite" ]
+    run_on:
+      - ubuntu2404-small
+    <<: *base_no_om_image_dependency
+    tasks:
+      - name: e2e_mdb_openshift_search_ubi_cloudqa_task_group
 
   ## Ops Manager build variants
 
-  # Isolated Ops Manager Tests for 6.0 version
+  # Isolated Ops Manager Tests for 6.0 version - kept for on-demand testing only
   - name: e2e_om60_kind_ubi
     display_name: e2e_om60_kind_ubi
-    tags: [ "pr_patch", "staging", "e2e_test_suite" ]
+    tags: [ "manual_patch", "e2e_test_suite" ]
+    allowed_requesters: [ "patch" ] # only on demand
     run_on:
       - ubuntu2204-medium-high-memory
     <<: *base_om6_dependency
@@ -1380,21 +1879,24 @@ buildvariants:
       - name: e2e_ops_manager_kind_only_task_group
       - name: e2e_ops_manager_kind_5_0_only_task_group
       - name: e2e_ops_manager_kind_6_0_only_task_group
+      - name: e2e_operator_upgrade_only_task_group
 
-  # Isolated Ops Manager Tests for 6.0 version
+  # Isolated Ops Manager Tests for 6.0 version - kept for on-demand testing only
   - name: e2e_static_om60_kind_ubi
     display_name: e2e_static_om60_kind_ubi
-    tags: [ "pr_patch", "staging", "e2e_test_suite", "static" ]
+    tags: [ "manual_patch", "e2e_test_suite" ]
+    allowed_requesters: [ "patch" ] # only on demand
     run_on:
       - ubuntu2404-large
     <<: *base_om6_dependency
     tasks:
       - name: e2e_static_ops_manager_kind_only_task_group
       - name: e2e_static_ops_manager_kind_6_0_only_task_group
+      - name: e2e_operator_upgrade_only_task_group
 
   - name: e2e_om70_kind_ubi
     display_name: e2e_om70_kind_ubi
-    tags: [ "pr_patch", "staging", "e2e_test_suite", "patch" ]
+    tags: [ "staging", "e2e_test_suite", "om7", "patch", "non_static" ]
     run_on:
       - ubuntu2204-medium-high-memory
     <<: *base_om7_dependency
@@ -1403,10 +1905,11 @@ buildvariants:
       - name: e2e_ops_manager_kind_5_0_only_task_group
       - name: e2e_ops_manager_kind_6_0_only_task_group
       - name: e2e_ops_manager_upgrade_only_task_group
+      - name: e2e_operator_upgrade_only_task_group
 
   - name: e2e_static_om70_kind_ubi
     display_name: e2e_static_om70_kind_ubi
-    tags: [ "pr_patch", "staging", "e2e_test_suite", "static" ]
+    tags: [ "staging", "e2e_test_suite", "om7", "static" ]
     run_on:
       - ubuntu2404-large
     <<: *base_om7_dependency
@@ -1414,24 +1917,86 @@ buildvariants:
       - name: e2e_static_ops_manager_kind_only_task_group
       - name: e2e_static_ops_manager_kind_6_0_only_task_group
       - name: e2e_ops_manager_upgrade_only_task_group
+      - name: e2e_operator_upgrade_only_task_group
 
   - name: e2e_om80_kind_ubi
     display_name: e2e_om80_kind_ubi
-    tags: [ "pr_patch", "staging", "e2e_test_suite" ]
+    tags: [ "staging", "e2e_test_suite", "non_static" ]
+    <<: [ *production_code_paths, *base_om8_dependency ]
     run_on:
       - ubuntu2204-medium-high-memory
-    <<: *base_om8_dependency
     tasks:
       - name: e2e_ops_manager_kind_only_task_group
       # TODO (CLOUDP-346008): Replace this task group with e2e_ops_manager_kind_5_0_only_task_group once the issue with queryable backup task is resolved in OM8
       - name: e2e_ops_manager_kind_5_0_only_task_group_without_queryable_backup
       - name: e2e_ops_manager_kind_6_0_only_task_group
       - name: e2e_ops_manager_upgrade_only_task_group
+      - name: e2e_operator_upgrade_only_task_group
       - name: e2e_ops_manager_kind_8_0_only_task_group
+
+  # Ops Manager Tests for the 9.0 release candidate
+  - name: e2e_om90_kind_ubi
+    display_name: e2e_om90_kind_ubi
+    tags: [ "staging", "e2e_test_suite", "om9", "non_static" ]
+    run_on:
+      - ubuntu2204-medium-high-memory
+    <<: [*production_code_paths, *base_om9_dependency]
+    tasks:
+      - name: e2e_ops_manager_kind_only_task_group
+      # TODO (CLOUDP-346008): Replace this task group with e2e_ops_manager_kind_5_0_only_task_group once the issue with queryable backup task is resolved
+      - name: e2e_ops_manager_kind_5_0_only_task_group_without_queryable_backup
+      - name: e2e_ops_manager_kind_6_0_only_task_group
+      - name: e2e_ops_manager_upgrade_only_task_group
+      # e2e_operator_upgrade_only_task_group is intentionally omitted: it starts from a
+      # previously released operator, whose baked om_version_mapping.json has no 9.x entry,
+      # so the AppDB monitoring agent resolves to an empty image tag.
+      - name: e2e_ops_manager_kind_8_0_only_task_group
+
+  - name: e2e_om_dev_kind_ubi
+    display_name: e2e_om_dev_kind_ubi
+    tags: [ "staging", "ops_manager_license" ]
+    run_on:
+      - ubuntu2204-medium-high-memory
+    <<: [ *production_code_paths, *base_om_dev_dependency ]
+    tasks:
+      - name: e2e_om_kind_license_task_group
+
+  - name: e2e_static_om90_kind_ubi
+    display_name: e2e_static_om90_kind_ubi
+    tags: [ "staging", "e2e_test_suite", "om9", "static", "static_light" ]
+    run_on:
+      - ubuntu2404-large
+    <<: *base_om9_dependency
+    tasks:
+      - name: e2e_static_ops_manager_kind_only_task_group
+      - name: e2e_static_ops_manager_kind_6_0_only_task_group
+      - name: e2e_ops_manager_upgrade_only_task_group
+      # e2e_operator_upgrade_only_task_group omitted for the same reason as in
+      # e2e_om90_kind_ubi above.
+
+  - name: e2e_om90_kind_ubi_large
+    display_name: e2e_om90_kind_ubi_large
+    tags: [ "staging", "e2e_test_suite", "om9", "non_static" ]
+    run_on:
+      - ubuntu2404-large
+    <<: [*production_code_paths, *base_om9_dependency]
+    tasks:
+      - name: e2e_om_kind_search_task_group
+      - name: e2e_om_kind_search_large_task_group
+
+  - name: e2e_static_om90_kind_ubi_large
+    display_name: e2e_static_om90_kind_ubi_large
+    tags: [ "staging", "e2e_test_suite", "om9", "static" ]
+    run_on:
+      - ubuntu2404-large
+    <<: *base_om9_dependency
+    tasks:
+      - name: e2e_om_kind_search_task_group
+      - name: e2e_om_kind_search_large_task_group
 
   - name: e2e_static_om80_kind_ubi
     display_name: e2e_static_om80_kind_ubi
-    tags: [ "pr_patch", "staging", "e2e_test_suite", "static" ]
+    tags: [ "staging", "e2e_test_suite", "static" ]
     run_on:
       - ubuntu2404-large
     <<: *base_om8_dependency
@@ -1439,10 +2004,51 @@ buildvariants:
       - name: e2e_static_ops_manager_kind_only_task_group
       - name: e2e_static_ops_manager_kind_6_0_only_task_group
       - name: e2e_ops_manager_upgrade_only_task_group
+      - name: e2e_operator_upgrade_only_task_group
+
+  - name: e2e_static_om80_kind_ubi9_slim
+    display_name: e2e_static_om80_kind_ubi9_slim
+    tags: [ "staging", "e2e_test_suite", "static" ]
+    run_on:
+      - ubuntu2404-large
+    <<: *base_om8_dependency
+    tasks:
+      - name: e2e_static_ops_manager_kind_only_task_group
+
+  - name: e2e_static_om90_kind_ubi9_slim
+    display_name: e2e_static_om90_kind_ubi9_slim
+    tags: [ "staging", "e2e_test_suite", "om9", "static" ]
+    run_on:
+      - ubuntu2404-large
+    <<: *base_om9_dependency
+    tasks:
+      - name: e2e_static_ops_manager_kind_only_task_group
+
+  - name: e2e_om80_kind_ubi_large
+    display_name: e2e_om80_kind_ubi_large
+    tags: [ "staging", "e2e_test_suite", "non_static" ]
+    <<: [ *production_code_paths, *base_om8_dependency ]
+    run_on:
+      - ubuntu2404-large
+    tasks:
+      - name: e2e_om_kind_search_task_group
+      - name: e2e_om_kind_search_large_task_group
+      - name: e2e_om_kind_deployment_mappings_task_group
+
+  - name: e2e_static_om80_kind_ubi_large
+    display_name: e2e_static_om80_kind_ubi_large
+    tags: [ "staging", "e2e_test_suite", "static" ]
+    run_on:
+      - ubuntu2404-large
+    <<: *base_om8_dependency
+    tasks:
+      - name: e2e_om_kind_search_task_group
+      - name: e2e_om_kind_search_large_task_group
+      - name: e2e_om_kind_deployment_mappings_task_group
 
   - name: e2e_operator_race_ubi_with_telemetry
     display_name: e2e_operator_race_ubi_with_telemetry
-    tags: [ "pr_patch", "staging", "e2e_test_suite" ]
+    tags: [ "staging", "e2e_test_suite", "race" ]
     run_on:
       - ubuntu2404-xlarge
     <<: *base_om7_dependency_with_race
@@ -1491,6 +2097,27 @@ buildvariants:
     tasks:
       - name: e2e_smoke_ibm_task_group
 
+  - name: e2e_static_smoke_ibm_power_ubi9_slim
+    display_name: e2e_static_smoke_ibm_power_ubi9_slim
+    tags: [ "staging", "e2e_smoke_test_suite", "static" ]
+    run_on:
+      - rhel9-power-small
+      - rhel9-power-large
+    allowed_requesters: [ "patch", "commit" ]
+    depends_on:
+      - name: build_operator_ubi
+        variant: init_test_run
+      - name: build_init_database_image_ubi
+        variant: init_test_run
+      - name: build_database_image_ubi
+        variant: init_test_run
+      - name: build_test_image_ibm_power
+        variant: init_test_run_ibm_power
+      - name: publish_helm_chart
+        variant: init_test_run
+    tasks:
+      - name: e2e_smoke_ibm_task_group
+
   - name: e2e_smoke_ibm_z
     display_name: e2e_smoke_ibm_z
     tags: [ "staging", "e2e_smoke_test_suite" ]
@@ -1498,9 +2125,6 @@ buildvariants:
       - rhel9-zseries-small
       - rhel9-zseries-large
     allowed_requesters: [ "patch", "commit" ]
-    # TODO: Re-enable when ibm_z series is stable
-    # https://jira.mongodb.org/browse/DEVPROD-23283
-    disable: true
     depends_on:
       - name: build_operator_ubi
         variant: init_test_run
@@ -1518,9 +2142,25 @@ buildvariants:
   - name: e2e_static_smoke_ibm_z
     display_name: e2e_static_smoke_ibm_z
     tags: [ "staging", "e2e_smoke_test_suite", "static" ]
-    # TODO: Re-enable when ibm_z series is stable
-    # https://jira.mongodb.org/browse/DEVPROD-23283
-    disable: true
+    run_on:
+      - rhel9-zseries-small
+      - rhel9-zseries-large
+    allowed_requesters: [ "patch", "commit" ]
+    depends_on:
+      - name: build_operator_ubi
+        variant: init_test_run
+      - name: build_init_database_image_ubi
+        variant: init_test_run
+      - name: build_test_image_ibm_z
+        variant: init_test_run_ibm_z
+      - name: publish_helm_chart
+        variant: init_test_run
+    tasks:
+      - name: e2e_smoke_ibm_task_group
+
+  - name: e2e_static_smoke_ibm_z_ubi9_slim
+    display_name: e2e_static_smoke_ibm_z_ubi9_slim
+    tags: [ "staging", "e2e_smoke_test_suite", "static" ]
     run_on:
       - rhel9-zseries-small
       - rhel9-zseries-large
@@ -1575,83 +2215,171 @@ buildvariants:
     tasks:
       - name: e2e_smoke_arm_task_group
 
+  - name: e2e_static_smoke_arm_ubi9_slim
+    display_name: e2e_static_smoke_arm_ubi9_slim
+    tags: [ "staging", "e2e_smoke_test_suite", "static" ]
+    run_on:
+      - ubuntu2404-arm64-large
+    allowed_requesters: [ "patch", "commit" ]
+    depends_on:
+      - name: build_operator_ubi
+        variant: init_test_run
+      - name: build_init_database_image_ubi
+        variant: init_test_run
+      - name: build_test_image_arm
+        variant: init_test_run_arm
+      - name: publish_helm_chart
+        variant: init_test_run
+    tasks:
+      - name: e2e_smoke_arm_task_group
+
   - name: e2e_multi_cluster_kind
+    batchtime: 60
     display_name: e2e_multi_cluster_kind
-    tags: [ "pr_patch", "staging", "e2e_test_suite", "cloudqa", "cloudqa_non_static" ]
+    tags: [ "staging", "cloudqa", "cloudqa_non_static", "e2e_test_suite", "non_static", "multi_cluster" ]
+    <<: [*production_code_paths, *base_om8_dependency]
     run_on:
       - ubuntu2404-large
-    <<: *base_om6_dependency
     tasks:
       - name: e2e_multi_cluster_kind_task_group
+      - name: e2e_multi_cluster_kind_meko_upgrade_task_group
 
   - name: e2e_static_multi_cluster_kind
+    batchtime: 60
     display_name: e2e_static_multi_cluster_kind
-    tags: [ "pr_patch", "staging", "e2e_test_suite", "cloudqa", "static" ]
+    tags: [ "staging", "cloudqa", "e2e_test_suite", "static", "static_light" ]
     run_on:
       - ubuntu2404-large
-    <<: *base_om6_dependency
+    <<: *base_om8_dependency
+    tasks:
+      - name: e2e_multi_cluster_kind_task_group
+      - name: e2e_multi_cluster_kind_meko_upgrade_task_group
+
+  - name: e2e_static_multi_cluster_kind_ubi9_slim
+    batchtime: 60
+    display_name: e2e_static_multi_cluster_kind_ubi9_slim
+    tags: [ "staging", "e2e_test_suite", "cloudqa", "static" ]
+    run_on:
+      - ubuntu2404-large
+    <<: *base_om8_dependency
     tasks:
       - name: e2e_multi_cluster_kind_task_group
 
   - name: e2e_multi_cluster_2_clusters
+    batchtime: 60
     display_name: e2e_multi_cluster_2_clusters
-    tags: [ "pr_patch", "staging", "e2e_test_suite", "cloudqa", "cloudqa_non_static" ]
+    tags: [ "staging", "cloudqa", "cloudqa_non_static", "e2e_test_suite", "non_static", "multi_cluster" ]
+    <<: [ *production_code_paths, *base_om7_dependency ]
     run_on:
       - ubuntu2404-large
-    <<: *base_om6_dependency
     tasks:
       - name: e2e_multi_cluster_2_clusters_task_group
 
   - name: e2e_static_multi_cluster_2_clusters
+    batchtime: 60
     display_name: e2e_static_multi_cluster_2_clusters
-    tags: [ "pr_patch", "staging", "e2e_test_suite", "cloudqa", "static" ]
+    tags: [ "staging", "cloudqa", "e2e_test_suite", "static" ]
     run_on:
       - ubuntu2404-large
-    <<: *base_om6_dependency
+    <<: *base_om7_dependency
     tasks:
       - name: e2e_multi_cluster_2_clusters_task_group
 
-  - name: e2e_multi_cluster_om_appdb
-    display_name: e2e_multi_cluster_om_appdb
-    tags: [ "pr_patch", "staging", "e2e_test_suite" ]
+  - name: e2e_static_multi_cluster_2_clusters_ubi9_slim
+    batchtime: 60
+    display_name: e2e_static_multi_cluster_2_clusters_ubi9_slim
+    tags: [ "staging", "e2e_test_suite", "cloudqa", "static" ]
     run_on:
       - ubuntu2404-large
-    <<: *base_om6_dependency
+    <<: *base_om7_dependency
+    tasks:
+      - name: e2e_multi_cluster_2_clusters_task_group
+
+  # The multi-cluster OM variants below run against the 9.0 release candidate.
+  - name: e2e_multi_cluster_om_appdb
+    display_name: e2e_multi_cluster_om_appdb
+    tags: [ "staging", "e2e_test_suite", "om9", "non_static", "multi_cluster" ]
+    <<: [*production_code_paths, *base_om9_dependency]
+    run_on:
+      - ubuntu2404-large
     tasks:
       - name: e2e_multi_cluster_om_appdb_task_group
 
   - name: e2e_static_multi_cluster_om_appdb
     display_name: e2e_static_multi_cluster_om_appdb
-    tags: [ "pr_patch", "staging", "e2e_test_suite", "static" ]
+    tags: [ "staging", "e2e_test_suite", "om9", "static" ]
     run_on:
       - ubuntu2404-large
-    <<: *base_om6_dependency
+    <<: *base_om9_dependency
     tasks:
       - name: e2e_static_multi_cluster_om_appdb_task_group
+      - name: e2e_static_multi_cluster_om_appdb_ops_manager_upgrade_task_group
 
-  - name: e2e_multi_cluster_om_operator_not_in_mesh
-    display_name: e2e_multi_cluster_om_operator_not_in_mesh
-    tags: [ "pr_patch", "staging", "e2e_test_suite" ]
+  # The multi-cluster AppDB operator upgrade/downgrade test cannot run against
+  # OM 8.x/9.x (it starts from the released v1.27 operator whose baked
+  # om_version_mapping.json tops out at OM 7.0.9), so it runs on these OM 7.0
+  # variants, as it did on master.
+  - name: e2e_multi_cluster_om70_appdb_upgrade
+    display_name: e2e_multi_cluster_om70_appdb_upgrade
+    tags: [ "staging", "e2e_test_suite", "non_static", "multi_cluster" ]
+    <<: [*production_code_paths, *base_om7_dependency]
+    run_on:
+      - ubuntu2404-large
+    tasks:
+      - name: e2e_multi_cluster_om70_appdb_upgrade_task_group
+
+  - name: e2e_static_multi_cluster_om70_appdb_upgrade
+    display_name: e2e_static_multi_cluster_om70_appdb_upgrade
+    tags: [ "staging", "e2e_test_suite", "static" ]
     run_on:
       - ubuntu2404-large
     <<: *base_om7_dependency
+    tasks:
+      - name: e2e_multi_cluster_om70_appdb_upgrade_task_group
+
+  - name: e2e_static_multi_cluster_om_appdb_ubi9_slim
+    display_name: e2e_static_multi_cluster_om_appdb_ubi9_slim
+    tags: [ "staging", "e2e_test_suite", "static" ]
+    run_on:
+      - ubuntu2404-large
+    <<: *base_om9_dependency
+    tasks:
+      - name: e2e_static_multi_cluster_om_appdb_task_group
+
+  - name: e2e_multi_cluster_om80_search
+    display_name: e2e_multi_cluster_om80_search
+    tags: [ "staging", "e2e_test_suite", "non_static", "multi_cluster" ]
+    <<: [ *production_code_paths, *base_om8_dependency ]
+    run_on:
+      - ubuntu2404-large
+    tasks:
+      - name: e2e_multi_cluster_om80_search_task_group
+
+  - name: e2e_multi_cluster_om_operator_not_in_mesh
+    display_name: e2e_multi_cluster_om_operator_not_in_mesh
+    tags: [ "staging", "e2e_test_suite", "om9", "non_static", "multi_cluster" ]
+    <<: [*production_code_paths, *base_om9_dependency]
+    run_on:
+      - ubuntu2404-large
     tasks:
       - name: e2e_multi_cluster_om_operator_not_in_mesh_task_group
 
   ## Operator tests build variants
 
   - name: e2e_operator_kind_ubi_cloudqa
+    batchtime: 60
     display_name: e2e_operator_kind_ubi_cloudqa
-    tags: [ "pr_patch", "staging", "e2e_test_suite", "cloudqa", "cloudqa_non_static" ]
+    tags: [ "staging", "cloudqa", "cloudqa_non_static", "e2e_test_suite", "non_static" ]
+    <<: [ *production_code_paths, *base_no_om_image_dependency ]
     run_on:
       - ubuntu2404-large
-    <<: *base_no_om_image_dependency
     tasks:
       - name: e2e_operator_task_group
 
   - name: e2e_static_operator_kind_ubi_cloudqa
+    batchtime: 60
     display_name: e2e_static_operator_kind_ubi_cloudqa
-    tags: [ "pr_patch", "staging", "e2e_test_suite", "cloudqa", "static" ]
+    tags: [ "staging", "cloudqa", "e2e_test_suite", "static", "static_light" ]
     run_on:
       - ubuntu2404-large
     <<: *base_no_om_image_dependency
@@ -1659,22 +2387,22 @@ buildvariants:
       - name: e2e_static_operator_task_group
 
   - name: e2e_operator_no_webhook_roles_cloudqa
+    batchtime: 60
     display_name: e2e_operator_no_webhook_roles_cloudqa
-    tags: [ "pr_patch", "staging", "e2e_test_suite", "cloudqa", "cloudqa_non_static" ]
+    tags: [ "staging", "cloudqa", "cloudqa_non_static", "e2e_test_suite", "non_static" ]
+    <<: [ *production_code_paths, *base_no_om_image_dependency ]
     run_on:
       - ubuntu2404-large
-    <<: *base_no_om_image_dependency
     tasks:
       - name: e2e_mdb_kind_no_webhook_roles_cloudqa_task_group
 
   - name: e2e_kind_olm_ubi
     display_name: e2e_kind_olm_ubi
-    tags: [ "pr_patch", "staging", "e2e_test_suite" ]
+    tags: [ "staging", "e2e_test_suite", "non_static" ]
+    <<: *production_code_paths
     run_on:
       - ubuntu2404-large
     depends_on:
-      - name: build_om_images
-        variant: build_om60_images
       - name: build_operator_ubi
         variant: init_test_run
       - name: build_test_image
@@ -1685,8 +2413,6 @@ buildvariants:
         variant: init_test_run
       - name: build_database_image_ubi
         variant: init_test_run
-      - name: build_init_appdb_images_ubi
-        variant: init_test_run
       - name: prepare_and_upload_openshift_bundles_for_e2e
         variant: init_tests_with_olm
     tasks:
@@ -1694,19 +2420,15 @@ buildvariants:
 
   - name: e2e_static_kind_olm_ubi
     display_name: e2e_static_kind_olm_ubi
-    tags: [ "pr_patch", "staging", "e2e_test_suite", "static" ]
+    tags: [ "staging", "e2e_test_suite", "static", "static_light" ]
     run_on:
       - ubuntu2404-large
     depends_on:
-      - name: build_om_images
-        variant: build_om60_images
       - name: build_operator_ubi
         variant: init_test_run
       - name: build_test_image
         variant: init_test_run
       - name: build_init_om_images_ubi
-        variant: init_test_run
-      - name: build_init_appdb_images_ubi
         variant: init_test_run
       - name: prepare_and_upload_openshift_bundles_for_e2e
         variant: init_tests_with_olm
@@ -1718,8 +2440,8 @@ buildvariants:
     # This variants runs the tests from MCO with the MEKO operator binary
   - name: e2e_mco_tests
     display_name: "e2e_mco_tests"
-    tags: [ "pr_patch", "staging", "e2e_mco_test_suite" ]
-    <<: *community_dependency
+    tags: [ "staging", "e2e_mco_test_suite", "e2e_test_suite" ]
+    <<: [ *production_code_paths, *community_dependency ]
     run_on:
       - ubuntu2404-large
 
@@ -1730,7 +2452,7 @@ buildvariants:
     tags: [ "manual_patch", "e2e_perf_test_suite" ]
     allowed_requesters: [ "patch" ]
     run_on:
-      - ubuntu1804-xlarge
+      - ubuntu2404-xlarge
     <<: *base_om7_dependency
     tasks:
       - name: generate_perf_tasks_10_thread
@@ -1740,7 +2462,7 @@ buildvariants:
     tags: [ "manual_patch", "e2e_perf_test_suite" ]
     allowed_requesters: [ "patch" ]
     run_on:
-      - ubuntu1804-xlarge
+      - ubuntu2404-xlarge
     <<: *base_om7_dependency
     tasks:
       - name: generate_perf_tasks_one_thread
@@ -1750,7 +2472,7 @@ buildvariants:
     tags: [ "manual_patch", "e2e_perf_test_suite" ]
     allowed_requesters: [ "patch" ]
     run_on:
-      - ubuntu1804-xlarge
+      - ubuntu2404-xlarge
     <<: *base_om7_dependency
     tasks:
       - name: generate_perf_tasks_30_thread
@@ -1759,8 +2481,7 @@ buildvariants:
 
   - name: init_test_run
     display_name: init_test_run
-    max_hosts: -1
-    tags: [ "pr_patch", "staging" ]
+    tags: [ "staging", "static", "non_static", "static_light" ]
     run_on:
       - ubuntu2404-small
     tasks:
@@ -1770,7 +2491,6 @@ buildvariants:
         depends_on:
           - name: build_kubectl_mongodb_plugin
       - name: build_mco_test_image
-      - name: build_init_appdb_images_ubi
       - name: build_init_om_images_ubi
       - name: build_init_database_image_ubi
       - name: build_database_image_ubi
@@ -1783,7 +2503,6 @@ buildvariants:
 
   - name: init_test_run_ibm_power
     display_name: init_test_run_ibm_power
-    max_hosts: -1
     tags: [ "staging" ]
     run_on:
       - rhel9-power-small
@@ -1796,11 +2515,7 @@ buildvariants:
 
   - name: init_test_run_ibm_z
     display_name: init_test_run_ibm_z
-    max_hosts: -1
     tags: [ "staging" ]
-    # TODO: Re-enable when ibm_z series is stable
-    # https://jira.mongodb.org/browse/DEVPROD-23283
-    disable: true
     run_on:
       - rhel9-zseries-small
       - rhel9-zseries-large
@@ -1812,7 +2527,6 @@ buildvariants:
 
   - name: init_test_run_arm
     display_name: init_test_run_arm
-    max_hosts: -1
     tags: [ "staging" ]
     run_on:
       - ubuntu2204-arm64-small
@@ -1823,20 +2537,17 @@ buildvariants:
       - name: build_test_image_arm
 
   - name: run_pre_commit
-    priority: 70
     display_name: run_pre_commit
     allowed_requesters: [ "patch", "github_pr" ]
-    tags: [ "pr_patch", "auto_bump" ]
+    tags: [ "auto_bump" ]
     run_on:
       - ubuntu2404-small
     tasks:
-      - name: run_precommit_and_push
+      - name: run_conditionally_precommit_and_push
 
   - name: init_tests_with_olm
     display_name: init_tests_with_olm
     depends_on:
-      - name: build_om_images
-        variant: build_om60_images
       - name: build_operator_ubi
         variant: init_test_run
       - name: build_init_database_image_ubi
@@ -1845,11 +2556,9 @@ buildvariants:
         variant: init_test_run
       - name: build_test_image
         variant: init_test_run
-      - name: build_init_appdb_images_ubi
-        variant: init_test_run
       - name: build_init_om_images_ubi
         variant: init_test_run
-    tags: [ "pr_patch", "staging" ]
+    tags: [ "staging", "static", "non_static", "static_light" ]
     run_on:
       - ubuntu2404-small
     tasks:
@@ -1859,6 +2568,7 @@ buildvariants:
 
   ### Variants that run on each commit
 
+  # Toolchain smoke: one check-only preflight (operator image) every staging build so preflight regressions surface before release.
   - name: preflight_release_images_check_only
     display_name: preflight_release_images_check_only
     tags: [ "staging" ]
@@ -1867,11 +2577,27 @@ buildvariants:
     expansions:
       preflight_submit: false
     tasks:
-      - name: preflight_images_task_group
+      - name: preflight_check_smoke
 
+  # Preflight OM + agent images after release_om_and_agents (same version set as that script). Check-only on master.
+  - name: preflight_om_and_agents
+    display_name: preflight_om_and_agents
+    tags: [ "staging" ]
+    run_on:
+      - rhel90-large
+    allowed_requesters: [ "commit" ]
+    depends_on:
+      - name: release_om_and_agents
+        variant: release_om_and_agents
+    expansions:
+      preflight_submit: false
+    tasks:
+      - name: preflight_om_and_agents_task_group
+
+  # OM60 images build - kept for on-demand testing only
   - name: build_om60_images
     display_name: build_om60_images
-    tags: [ "pr_patch", "staging" ]
+    tags: [ "manual_patch" ]
     run_on:
       - ubuntu2404-small
     tasks:
@@ -1879,7 +2605,7 @@ buildvariants:
 
   - name: build_om70_images
     display_name: build_om70_images
-    tags: [ "pr_patch", "staging" ]
+    tags:  [ "staging", "om7", "static", "non_static" ]
     run_on:
       - ubuntu2404-small
     tasks:
@@ -1887,31 +2613,27 @@ buildvariants:
 
   - name: build_om80_images
     display_name: build_om80_images
-    tags: [ "pr_patch", "staging" ]
+    tags: [ "staging", "om8", "static", "non_static" ]
     run_on:
       - ubuntu2404-small
     tasks:
       - name: build_om_images
 
-    # It will be called by pct while bumping the agent cloud manager image
-  - name: release_agent
-    display_name: release_agent
-    tags: [ "manual_patch", "release_agent" ]
+  - name: build_om_dev_images
+    display_name: build_om_dev_images
+    tags: [ "staging", "ops_manager_license" ]
     run_on:
-      - release-ubuntu2404-small # This is required for CISA attestation https://jira.mongodb.org/browse/DEVPROD-17780
-    depends_on:
-      - variant: init_test_run
-        name: build_agent_images_ubi # this ensures the agent gets released to ECR as well
-      - variant: e2e_multi_cluster_kind
-        name: '*'
-      - variant: e2e_static_multi_cluster_2_clusters
-        name: '*'
-      - variant: e2e_mdb_kind_ubi_cloudqa
-        name: '*'
-      - variant: e2e_static_mdb_kind_ubi_cloudqa
-        name: '*'
+      - ubuntu2404-small
     tasks:
-      - name: release_agent
+      - name: build_om_dev_image
+
+  - name: build_om90_images
+    display_name: build_om90_images
+    tags: [ "staging", "om9", "static", "non_static", "static_light" ]
+    run_on:
+      - ubuntu2404-small
+    tasks:
+      - name: build_om_images
 
     # Only called manually, It's used for testing the task release_agents in case the release.json
     # has not changed, and you still want to push the images to registry.
@@ -1933,63 +2655,19 @@ buildvariants:
     tasks:
       - name: rebuild_currently_used_agents
 
+    # Only called manually. It's used for releasing or rebuilding specific agent image version.
+    # Example command:
+    # evergreen patch -p mongodb-kubernetes -a release_specific_agent_manually -d "Rebuild 13.49.0.10397-1 CM agent" -u --path .evergreen.yml --param agent_version=13.49.0.10397-1 --param agent_tools_version=100.14.0
+    # To target staging or release repositories specify correct e.g. --param BUILD_SCENARIO=staging or --param BUILD_SCENARIO=release
+  - name: manual_release_specific_agent
+    display_name: manual_release_specific_agent
+    tags: [ "manual_patch", "release_specific_agent_manually" ]
+    run_on:
+      - ubuntu2404-large
+    tasks:
+      - name: rebuild_specific_agent
+
   ### Build variants for manual patch only
-
-  - name: backup_csv_images
-    display_name: "Backup CSV Images"
-    tags: [ "manual_patch" ]
-    allowed_requesters: [ "patch" ]
-    run_on:
-      - ubuntu2404-small
-    tasks:
-      - name: backup_csv_images_dry_run
-      - name: backup_csv_images_limit_3
-      - name: backup_csv_images_all
-
-  - name: publish_om60_images
-    display_name: publish_om60_images
-    tags: [ "manual_patch" ]
-    allowed_requesters: [ "patch", "github_pr" ]
-    run_on:
-      - release-ubuntu2404-small # This is required for CISA attestation https://jira.mongodb.org/browse/DEVPROD-17780
-    depends_on:
-      - variant: e2e_om60_kind_ubi
-        name: '*'
-      - variant: e2e_static_om60_kind_ubi
-        name: '*'
-    tasks:
-      - name: publish_ops_manager
-      - name: release_agent
-
-  - name: publish_om70_images
-    display_name: publish_om70_images
-    tags: [ "manual_patch" ]
-    allowed_requesters: [ "patch", "github_pr" ]
-    run_on:
-      - release-ubuntu2404-small # This is required for CISA attestation https://jira.mongodb.org/browse/DEVPROD-17780
-    depends_on:
-      - variant: e2e_om70_kind_ubi
-        name: '*'
-      - variant: e2e_static_om70_kind_ubi
-        name: '*'
-    tasks:
-      - name: publish_ops_manager
-      - name: release_agent
-
-  - name: publish_om80_images
-    display_name: publish_om80_images
-    tags: [ "manual_patch" ]
-    allowed_requesters: [ "patch", "github_pr" ]
-    run_on:
-      - release-ubuntu2404-small # This is required for CISA attestation https://jira.mongodb.org/browse/DEVPROD-17780
-    depends_on:
-      - variant: e2e_om80_kind_ubi
-        name: '*'
-      - variant: e2e_static_om80_kind_ubi
-        name: '*'
-    tasks:
-      - name: publish_ops_manager
-      - name: release_agent
 
   - name: migrate_all_agents
     display_name: migrate_all_agents
@@ -1999,3 +2677,60 @@ buildvariants:
       - ubuntu2404-large
     tasks:
       - name: migrate_all_agents
+
+  # Runs on every merge to master or a backporting branch and releases images auxiliary to the operator release like OM and the Agent
+  - name: release_om_and_agents
+    display_name: release_om_and_agents
+    tags: [ "staging" ]
+    allowed_requesters: [ "commit" ]  # Only run on commit builds
+    run_on:
+      - release-ubuntu2404-small
+    tasks:
+      - name: release_om_and_agents
+
+  # Notification task - runs after all staging tasks complete to report build status.
+  # Runs after all staging tests (including GKE snippets) succeed on a merge to
+  # master or a backporting branch.
+  # Only on commit builds — see DEVPROD-27436 note on notify_master_build_status below.
+  - name: mckci_release_promote
+    display_name: mckci_release_promote
+    batchtime: 60
+    allowed_requesters: [ "commit" ]
+    depends_on:
+      - name: "*"
+        variant: ".staging"
+        status: "success"
+    run_on:
+      - ubuntu2404-small
+    tasks:
+      - name: mckci_release_promote
+
+  # Only runs on commit builds (not patches) because of Evergreen bug DEVPROD-27436:
+  # depends_on with patch_optional:true generates phantom dependencies for tasks that
+  # don't exist in the patch, causing the task to hang indefinitely.
+  # Reference: https://github.com/10gen/ops-manager-kubernetes/pull/4038 (working example)
+  - name: notify_master_build_status
+    display_name: notify_master_build_status
+    # Only runs on commit builds (not patches) because of Evergreen bug DEVPROD-27436:
+    # depends_on with name:"*" creates phantom dependencies for tasks with patchable:false
+    # The IBM Z variants are excluded because the zseries queue can block this task
+    # for hours. notify_master_failures.py reports their results when they finish
+    # before the report and lists them as skipped otherwise.
+    allowed_requesters: [ "commit" ]
+    depends_on:
+      - name: "*"
+        variant: ".staging !.cloudqa !init_test_run_ibm_z !e2e_smoke_ibm_z !e2e_static_smoke_ibm_z !e2e_static_smoke_ibm_z_ubi9_slim"
+        status: "*"
+    run_on:
+      - ubuntu2404-small
+    tasks:
+      - name: notify_master_build_status
+
+  # Weekly flaky test report - runs every Monday at 9 AM UTC
+  - name: flaky_test_report
+    display_name: "Flaky Test Weekly Report"
+    cron: "0 9 * * 1"
+    run_on:
+      - ubuntu2404-small
+    tasks:
+      - name: notify_flaky_tests_weekly

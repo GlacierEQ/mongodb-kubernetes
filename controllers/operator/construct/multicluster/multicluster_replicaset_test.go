@@ -6,17 +6,16 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"k8s.io/utils/ptr"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-	"github.com/mongodb/mongodb-kubernetes/api/v1/mdb"
-	"github.com/mongodb/mongodb-kubernetes/api/v1/mdbmulti"
+	v1 "github.com/mongodb/mongodb-kubernetes/api/mongodb/v1"
+	"github.com/mongodb/mongodb-kubernetes/api/mongodb/v1/mdb"
+	"github.com/mongodb/mongodb-kubernetes/api/mongodb/v1/mdbmulti"
 	"github.com/mongodb/mongodb-kubernetes/controllers/operator/construct"
 	"github.com/mongodb/mongodb-kubernetes/controllers/operator/mock"
-	"github.com/mongodb/mongodb-kubernetes/mongodb-community-operator/api/v1/common"
 	"github.com/mongodb/mongodb-kubernetes/pkg/util"
 	"github.com/mongodb/mongodb-kubernetes/pkg/util/architectures"
 )
@@ -58,6 +57,42 @@ func getMultiClusterMongoDB() mdbmulti.MongoDBMultiCluster {
 	return mdbmulti.MongoDBMultiCluster{Spec: spec, ObjectMeta: metav1.ObjectMeta{Name: "pod-aff", Namespace: mock.TestNamespace}}
 }
 
+func TestMultiClusterAgentSettingsSourceMatchesOptions(t *testing.T) {
+	specLevel := &v1.StatefulSetConfiguration{SpecWrapper: v1.StatefulSetSpecWrapper{
+		Spec: appsv1.StatefulSetSpec{Replicas: new(int32(2))},
+	}}
+	clusterOverride := &appsv1.StatefulSetSpec{Replicas: new(int32(4))}
+
+	tests := map[string]struct {
+		config          *v1.StatefulSetConfiguration
+		clusterOverride *appsv1.StatefulSetSpec
+	}{
+		"no override":           {},
+		"cluster override only": {clusterOverride: clusterOverride},
+		"spec-level only":       {config: specLevel},
+		"spec-level and cluster override": {
+			config:          specLevel,
+			clusterOverride: clusterOverride,
+		},
+	}
+
+	for name, testCase := range tests {
+		t.Run(name, func(t *testing.T) {
+			mdbm := getMultiClusterMongoDB()
+			mdbm.Spec.StatefulSetConfiguration = testCase.config
+
+			optsFunc := MultiClusterReplicaSetOptions(construct.GetPodEnvOptions())
+			if testCase.clusterOverride != nil {
+				optsFunc = MultiClusterReplicaSetOptions(construct.GetPodEnvOptions(), WithStsOverride(testCase.clusterOverride))
+			}
+
+			source := MultiClusterAgentSettingsSource(mdbm, testCase.clusterOverride)
+			assert.Equal(t, &mdbm.Spec.Agent, source.Config)
+			assert.Equal(t, optsFunc(mdbm).StatefulSetSpecOverride, source.Override)
+		})
+	}
+}
+
 func TestMultiClusterStatefulSet(t *testing.T) {
 	t.Run("No override provided", func(t *testing.T) {
 		mdbm := getMultiClusterMongoDB()
@@ -71,11 +106,19 @@ func TestMultiClusterStatefulSet(t *testing.T) {
 		expectedReplicas := mdbm.Spec.ClusterSpecList[0].Members
 		assert.Equal(t, expectedReplicas, int(*sts.Spec.Replicas))
 	})
+	t.Run("agent settings are applied after the override merge", func(t *testing.T) {
+		mdbm := getMultiClusterMongoDB()
+		sts := MultiClusterStatefulSet(mdbm, MultiClusterReplicaSetOptions(WithClusterNum(0), WithMemberCount(3), construct.GetPodEnvOptions()))
+		agent := construct.AgentContainer(sts)
+		require.NotNil(t, agent)
+		assert.Contains(t, agent.VolumeMounts, corev1.VolumeMount{Name: construct.AgentSettingsVolume, MountPath: construct.AgentSettingsPath, ReadOnly: true})
+		assert.Len(t, sts.Spec.Template.Annotations[construct.AgentSettingsHash], 64)
+	})
 
 	t.Run("Override provided at clusterSpecList level only", func(t *testing.T) {
-		singleClusterOverride := &common.StatefulSetConfiguration{SpecWrapper: common.StatefulSetSpecWrapper{
+		singleClusterOverride := &v1.StatefulSetConfiguration{SpecWrapper: v1.StatefulSetSpecWrapper{
 			Spec: appsv1.StatefulSetSpec{
-				Replicas: ptr.To(int32(4)),
+				Replicas: new(int32(4)),
 				Selector: &metav1.LabelSelector{
 					MatchLabels: map[string]string{"foo": "bar"},
 				},
@@ -103,9 +146,24 @@ func TestMultiClusterStatefulSet(t *testing.T) {
 		assert.Equal(t, expectedMatchLabels, sts.Spec.Selector.MatchLabels)
 	})
 
+	t.Run("AppDB role selects on the per-cluster StatefulSet name", func(t *testing.T) {
+		mdbm := getMultiClusterMongoDB()
+		mdbm.Spec.Role = mdb.RoleAppDB
+		opts := MultiClusterReplicaSetOptions(
+			WithClusterNum(0),
+			WithMemberCount(3),
+			construct.GetPodEnvOptions(),
+		)
+
+		sts := MultiClusterStatefulSet(mdbm, opts)
+
+		assert.Equal(t, mdbm.Name+"-0", sts.Spec.Selector.MatchLabels["pod-anti-affinity"])
+		assert.Equal(t, mdbm.Name+"-0", sts.Spec.Template.Labels["pod-anti-affinity"])
+	})
+
 	t.Run("Override provided only at Spec level", func(t *testing.T) {
-		stsOverride := &common.StatefulSetConfiguration{
-			SpecWrapper: common.StatefulSetSpecWrapper{
+		stsOverride := &v1.StatefulSetConfiguration{
+			SpecWrapper: v1.StatefulSetSpecWrapper{
 				Spec: appsv1.StatefulSetSpec{
 					Selector: &metav1.LabelSelector{
 						MatchLabels: map[string]string{"foo": "bar"},
@@ -132,8 +190,8 @@ func TestMultiClusterStatefulSet(t *testing.T) {
 	})
 
 	t.Run("Override provided at both Spec and clusterSpecList level", func(t *testing.T) {
-		stsOverride := &common.StatefulSetConfiguration{
-			SpecWrapper: common.StatefulSetSpecWrapper{
+		stsOverride := &v1.StatefulSetConfiguration{
+			SpecWrapper: v1.StatefulSetSpecWrapper{
 				Spec: appsv1.StatefulSetSpec{
 					Selector: &metav1.LabelSelector{
 						MatchLabels: map[string]string{"foo": "bar"},
@@ -143,11 +201,11 @@ func TestMultiClusterStatefulSet(t *testing.T) {
 			},
 		}
 
-		singleClusterOverride := &common.StatefulSetConfiguration{
-			SpecWrapper: common.StatefulSetSpecWrapper{
+		singleClusterOverride := &v1.StatefulSetConfiguration{
+			SpecWrapper: v1.StatefulSetSpecWrapper{
 				Spec: appsv1.StatefulSetSpec{
 					ServiceName: "clusteroverrideservice",
-					Replicas:    ptr.To(int32(4)),
+					Replicas:    new(int32(4)),
 				},
 			},
 		}
@@ -167,6 +225,57 @@ func TestMultiClusterStatefulSet(t *testing.T) {
 		assert.Equal(t, singleClusterOverride.SpecWrapper.Spec.ServiceName, sts.Spec.ServiceName)
 		assert.Equal(t, singleClusterOverride.SpecWrapper.Spec.Replicas, sts.Spec.Replicas)
 	})
+}
+
+func TestMultiClusterStatefulSet_Labels(t *testing.T) {
+	const userLabelKey = "user-label"
+
+	mdbm := getMultiClusterMongoDB()
+	mdbm.Labels = map[string]string{userLabelKey: "user-value"}
+	ownerLabels := mdbm.GetOwnerLabels()
+
+	opts := MultiClusterReplicaSetOptions(
+		WithClusterNum(0),
+		WithMemberCount(3),
+		construct.GetPodEnvOptions(),
+	)
+	sts := MultiClusterStatefulSet(mdbm, opts)
+
+	assert.Equal(t, "user-value", sts.Labels[userLabelKey])
+	require.NotEmpty(t, sts.Spec.VolumeClaimTemplates)
+	for _, claim := range sts.Spec.VolumeClaimTemplates {
+		assert.Equal(t, "user-value", claim.Labels[userLabelKey], "user labels must reach the PVC %s", claim.Name)
+	}
+
+	// Owner labels stay on the StatefulSet only: they flip during the AppDB handover and
+	// spec.volumeClaimTemplates is immutable (CLOUDP-208587).
+	for _, key := range []string{util.MongoDBMultiClusterResourceOwnerLabel, util.MongoDBOpsManagerResourceOwnerLabel, util.MongoDBResourceOwnerLabel} {
+		assert.Equal(t, ownerLabels[key], sts.Labels[key], "owner label %s must be on the StatefulSet", key)
+		for _, claim := range sts.Spec.VolumeClaimTemplates {
+			assert.NotContains(t, claim.Labels, key, "owner label %s must not reach the PVC %s", key, claim.Name)
+		}
+	}
+}
+
+func TestMultiClusterStatefulSet_StripsOwnerLabels(t *testing.T) {
+	mdbm := getMultiClusterMongoDB()
+	mdbm.Labels = map[string]string{"app": "demo", util.MongoDBOpsManagerResourceOwnerLabel: "spoofed-om"}
+
+	opts := MultiClusterReplicaSetOptions(
+		WithClusterNum(0),
+		WithMemberCount(3),
+		construct.GetPodEnvOptions(),
+	)
+	sts := MultiClusterStatefulSet(mdbm, opts)
+
+	assert.Equal(t, "demo", sts.Labels["app"], "non-reserved user label must survive")
+	assert.NotContains(t, sts.Labels, util.MongoDBOpsManagerResourceOwnerLabel, "spoofed participant key must be stripped")
+
+	ownerLabels := mdbm.GetOwnerLabels()
+	require.NotEmpty(t, ownerLabels)
+	for k, v := range ownerLabels {
+		assert.Equal(t, v, sts.Labels[k], "owner label %s applied via StsLabels must be present", k)
+	}
 }
 
 func TestPVCOverride(t *testing.T) {
@@ -232,7 +341,7 @@ func TestPVCOverride(t *testing.T) {
 	for _, tt := range tests {
 		mdbm := getMultiClusterMongoDB()
 
-		stsOverrideConfiguration := &common.StatefulSetConfiguration{SpecWrapper: common.StatefulSetSpecWrapper{Spec: tt.inp}}
+		stsOverrideConfiguration := &v1.StatefulSetConfiguration{SpecWrapper: v1.StatefulSetSpecWrapper{Spec: tt.inp}}
 		opts := MultiClusterReplicaSetOptions(
 			WithClusterNum(0),
 			WithMemberCount(3),
@@ -286,14 +395,13 @@ func TestMultiClusterStatefulSet_StaticContainersEnvVars(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			t.Setenv(architectures.DefaultEnvArchitecture, tt.defaultArchitecture)
-
 			mdbm := getMultiClusterMongoDB()
 			mdbm.Annotations = tt.annotations
 			opts := MultiClusterReplicaSetOptions(
 				WithClusterNum(0),
 				WithMemberCount(3),
 				construct.GetPodEnvOptions(),
+				construct.WithDefaultArchitecture(architectures.DefaultArchitecture(tt.defaultArchitecture)),
 			)
 
 			sts := MultiClusterStatefulSet(mdbm, opts)

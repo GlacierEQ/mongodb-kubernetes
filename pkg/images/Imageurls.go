@@ -6,12 +6,14 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/mongodb/mongodb-kubernetes/mongodb-community-operator/controllers/construct"
-	"github.com/mongodb/mongodb-kubernetes/mongodb-community-operator/pkg/util/envvar"
 	"github.com/mongodb/mongodb-kubernetes/pkg/util"
 	"github.com/mongodb/mongodb-kubernetes/pkg/util/architectures"
 	"github.com/mongodb/mongodb-kubernetes/pkg/util/env"
 )
+
+// preReleaseRegex matches semver pre-release qualifiers we ship images for, e.g. 9.0.0-rc0 or 4.4.0-rc2.
+// Those are part of the version itself and must not be mistaken for an image type suffix.
+var preReleaseRegex = regexp.MustCompile(`-(rc|alpha|beta)\.?\d*$`)
 
 // replaceImageTagOrDigestToTag returns the image with the tag or digest replaced to a given version
 func replaceImageTagOrDigestToTag(image string, newVersion string) string {
@@ -60,15 +62,15 @@ func LoadImageUrlsFromEnv() ImageUrls {
 		//   - New env var has a RELATED_IMAGE_* counterpart
 		//   - New env var contains an image URL or part of the URL
 		//     and it will be used in container for MongoDB workfloads
-		construct.MongodbRepoUrlEnv:           "",
-		construct.MongodbImageEnv:             "",
+		util.MongodbRepoUrlEnv:                "",
+		util.MongodbImageEnv:                  "",
 		util.InitOpsManagerImageUrl:           "",
 		util.OpsManagerImageUrl:               "",
 		util.InitDatabaseImageUrlEnv:          "",
-		util.InitAppdbImageUrlEnv:             "",
 		util.NonStaticDatabaseEnterpriseImage: "",
-		construct.AgentImageEnv:               "",
-		architectures.MdbAgentImageRepo:       architectures.MdbAgentImageRepoDefault,
+		util.AgentImageEnv:                    "",
+		util.AgentImageUrlEnv:                 util.AgentImageUrlDefault,
+		util.OperatorImageEnv:                 "", // Used by migration dry-run Jobs (connectivity-validator in same image).
 	} {
 		imageUrls[imageName] = env.ReadOrDefault(imageName, defaultValue) // nolint:forbidigo
 	}
@@ -117,36 +119,29 @@ func ContainerImage(imageUrls ImageUrls, imageName string, version string) strin
 	return fmt.Sprintf("%s:%s", imageURL, version)
 }
 
-func GetOfficialImage(imageUrls ImageUrls, version string, annotations map[string]string) string {
-	repoUrl := imageUrls[construct.MongodbRepoUrlEnv]
-	// TODO: rethink the logic of handling custom image types. We are currently only handling ubi9 and ubi8 and we never
+func GetOfficialImage(imageUrls ImageUrls, version string, annotations map[string]string, defaultArchitecture architectures.DefaultArchitecture, defaultImageType architectures.ImageType) string {
+	repoUrl := imageUrls[util.MongodbRepoUrlEnv]
+	// TODO: rethink the logic of handling custom image types. We are currently only handling supported UBI types and we never
 	// were really handling erroneus types, we just leave them be if specified (e.g. -ubuntu).
-	// envvar.GetEnvOrDefault(construct.MongoDBImageType, string(architectures.DefaultImageType))
-	var imageType string
+	imageType := string(architectures.GetImageType(annotations, defaultArchitecture, defaultImageType))
 
-	if architectures.IsRunningStaticArchitecture(annotations) {
-		imageType = string(architectures.ImageTypeUBI9)
-	} else {
-		// For non-static architecture, we need to default to UBI8 to support customers running MongoDB versions < 6.0.4,
-		// which don't have UBI9 binaries.
-		imageType = string(architectures.ImageTypeUBI8)
-	}
-
-	imageURL := imageUrls[construct.MongodbImageEnv]
+	imageURL := imageUrls[util.MongodbImageEnv]
 
 	if strings.HasSuffix(repoUrl, "/") {
 		repoUrl = strings.TrimRight(repoUrl, "/")
 	}
 
-	assumeOldFormat := envvar.ReadBool(util.MdbAppdbAssumeOldFormat) // nolint:forbidigo
+	assumeOldFormat := env.ReadBoolOrDefault(util.MdbAppdbAssumeOldFormat, false) // nolint:forbidigo
 	if IsEnterpriseImage(imageURL) && !assumeOldFormat {
 		// 5.0.6-ent -> 5.0.6-ubi8
 		if strings.HasSuffix(version, "-ent") {
 			version = fmt.Sprintf("%s%s", strings.TrimSuffix(version, "ent"), imageType)
 		}
 		// 5.0.6 ->  5.0.6-ubi8
+		// 9.0.0-rc0 -> 9.0.0-rc0-ubi8: a pre-release qualifier is part of the version, not an image
+		// type, so it still needs the suffix appended.
 		r := regexp.MustCompile("-.+$")
-		if !r.MatchString(version) {
+		if !r.MatchString(version) || preReleaseRegex.MatchString(version) {
 			version = version + "-" + imageType
 		}
 		if found, suffix := architectures.HasSupportedImageTypeSuffix(version); found {
@@ -155,7 +150,7 @@ func GetOfficialImage(imageUrls ImageUrls, version string, annotations map[strin
 		// if neither, let's not change it: 5.0.6-ubi8 -> 5.0.6-ubi8
 	}
 
-	mongoImageName := ContainerImage(imageUrls, construct.MongodbImageEnv, version)
+	mongoImageName := ContainerImage(imageUrls, util.MongodbImageEnv, version)
 
 	if strings.Contains(mongoImageName, "@sha256:") || strings.HasPrefix(mongoImageName, repoUrl) {
 		return mongoImageName
@@ -165,5 +160,5 @@ func GetOfficialImage(imageUrls ImageUrls, version string, annotations map[strin
 }
 
 func IsEnterpriseImage(mongodbImage string) bool {
-	return strings.Contains(mongodbImage, util.OfficialEnterpriseServerImageUrl)
+	return strings.Contains(mongodbImage, util.OfficialEnterpriseServerImageName)
 }

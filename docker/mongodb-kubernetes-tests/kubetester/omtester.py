@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+import base64
 import logging
 import os
 import re
 import tempfile
 import time
 import urllib.parse
-from datetime import datetime
+from datetime import datetime, timezone
 from enum import Enum
 from typing import Dict, List, Optional
 
@@ -15,12 +16,7 @@ import pytest
 import requests
 import semver
 from kubetester.automation_config_tester import AutomationConfigTester
-from kubetester.kubetester import (
-    KubernetesTester,
-    build_agent_auth,
-    build_auth,
-    run_periodically,
-)
+from kubetester.kubetester import KubernetesTester, build_agent_auth, build_auth, fcv_from_version, run_periodically
 from kubetester.mongotester import BackgroundHealthChecker
 from kubetester.om_queryable_backups import OMQueryableBackup
 from opentelemetry import trace
@@ -31,6 +27,8 @@ from tests.common.ops_manager.cloud_manager import is_cloud_qa
 skip_if_cloud_manager = pytest.mark.skipif(is_cloud_qa(), reason="Do not run in Cloud Manager")
 
 logger = test_logger.get_test_logger(__name__)
+
+from kubetester.scram import build_sha1_creds, build_sha256_creds
 
 
 class BackupStatus(str, Enum):
@@ -111,7 +109,21 @@ class OMTester(object):
 
     def ensure_group_id(self):
         if self.context.project_id is None:
-            self.context.project_id = self.find_group_id()
+            try:
+                self.context.project_id = self.find_group_id()
+            except Exception as e:
+                print(f"Failed to find group id for group name {self.context.group_name} with error {e}")
+                self.ensure_new_group_and_agent_api_key()
+
+    def ensure_new_group_and_agent_api_key(self):
+        if self.context.agent_api_key is None or self.context.project_id is None:
+            res = self.api_create_group()
+            self.context.project_id = res["id"]
+            self.context.agent_api_key = res["agentApiKey"]
+
+    def ensure_agent_api_key(self):
+        if self.context.agent_api_key is None:
+            self.context.agent_api_key = self.api_create_agent_api_key()
 
     def get_project_events(self):
         return self.om_request("get", f"/groups/{self.context.project_id}/events")
@@ -132,20 +144,51 @@ class OMTester(object):
     def get_latest_backup_completion_time(self):
         return self.latest_backup_completion_time or 0
 
-    def create_restore_job_pit(self, pit_milliseconds: int, retry: int = 120):
-        """creates a restore job to restore the mongodb cluster to some version specified by the parameter."""
-        cluster_id = self.get_backup_cluster_id()
+    def create_restore_job_pit(
+        self,
+        pit_milliseconds: int,
+        retry: int = 120,
+        timeout_seconds: int = 600,
+        cluster_id: Optional[str] = None,
+    ) -> str:
+        """Creates a restore job to restore the mongodb cluster to some version specified by the parameter.
+
+        Returns the restore job id.
+
+        Retries on 409 Conflict or 'Invalid restore point' until the request succeeds or
+        timeout_seconds is reached (the API can return 409 temporarily until the restore point is available).
+
+        If cluster_id is provided, it is used directly instead of looking up the backup config.
+        This is needed when a project has multiple backup configs (e.g. after a disaster restore)
+        and the caller wants to target a specific one.
+        """
+        if cluster_id is None:
+            cluster_id = self.get_backup_cluster_id()
+        start_time = time.time()
+        attempt = 0
         while retry > 0:
             try:
                 span = trace.get_current_span()
                 span.set_attribute(key="mck.pit_retries", value=retry)
-                self.api_create_restore_job_pit(cluster_id, pit_milliseconds)
-                return
+                response = self.api_create_restore_job_pit(cluster_id, pit_milliseconds)
+                return response.json()["results"][0]["id"]
             except Exception as e:
-                # this exception is usually raised for some time (some oplog slices not received or whatever)
-                # but eventually is gone and restore job is started.
-                if "Invalid restore point:" not in str(e):
+                elapsed = time.time() - start_time
+                if elapsed >= timeout_seconds:
+                    raise Exception(
+                        f"Failed to create PIT restore job after {timeout_seconds}s (last error: {e})"
+                    ) from e
+                # Retry on 409 Conflict or invalid restore point; both can clear once the restore point is ready.
+                error_str = str(e)
+                if " 409 " not in error_str and "Invalid restore point:" not in error_str:
                     raise e
+                attempt += 1
+                logger.info(
+                    "PIT restore returned 409 or invalid restore point (attempt %d, %.0fs elapsed), retrying: %s",
+                    attempt,
+                    elapsed,
+                    error_str[:200],
+                )
             retry -= 1
             time.sleep(1)
         raise Exception("Failed to create a restore job!")
@@ -159,7 +202,12 @@ class OMTester(object):
     ):
         """waits until at least 'expected_count' backup snapshots is in complete state"""
         start_time = time.time()
-        cluster_id = self.get_backup_cluster_id(expected_config_count, is_sharded_cluster)
+        configs = self.api_read_backup_configs()
+        if expected_count == 0 and not configs:
+            # A terminated backup removes its config, so no snapshot can exist.
+            print(f"No backup config in project {self.context.group_name}: nothing to wait for")
+            return
+        cluster_id = self.get_backup_cluster_id(expected_config_count, is_sharded_cluster, configs=configs)
 
         if expected_count == 1:
             print(f"Waiting until 1 snapshot is ready (can take a while)")
@@ -174,12 +222,13 @@ class OMTester(object):
                 span = trace.get_current_span()
                 span.set_attribute(key="mck.snapshot_time", value=time.time() - start_time)
                 completed_snapshots = [s for s in snapshots if s.get("complete", False)]
-                latest_snapshot = max(completed_snapshots, key=lambda s: s["created"]["date"])
-                snapshot_timestamp = latest_snapshot["created"]["date"]
+                if completed_snapshots:
+                    latest_snapshot = max(completed_snapshots, key=lambda s: s["created"]["date"])
+                    snapshot_timestamp = latest_snapshot["created"]["date"]
+                    self.set_latest_backup_completion_time(
+                        time_to_millis(datetime.fromisoformat(snapshot_timestamp.replace("Z", "+00:00")))
+                    )
                 print(f"Current Backup Snapshots: {snapshots}")
-                self.set_latest_backup_completion_time(
-                    time_to_millis(datetime.fromisoformat(snapshot_timestamp.replace("Z", "")))
-                )
                 return
             time.sleep(3)
             timeout -= 3
@@ -218,10 +267,16 @@ class OMTester(object):
             f"project {self.context.group_name} "
         )
 
-    def get_backup_cluster_id(self, expected_config_count: int = 1, is_sharded_cluster: bool = False) -> str:
-        configs = self.api_read_backup_configs()
-        assert len(configs) == expected_config_count
+    def get_backup_cluster_id(
+        self,
+        expected_config_count: int = 1,
+        is_sharded_cluster: bool = False,
+        configs: Optional[List] = None,
+    ) -> str:
+        if configs is None:
+            configs = self.api_read_backup_configs()
 
+        assert len(configs) == expected_config_count
         if not is_sharded_cluster:
             # we can use the first config as there's only one MongoDB in deployment
             return configs[0]["clusterId"]
@@ -230,6 +285,18 @@ class OMTester(object):
         for cluster in clusters:
             if cluster["typeName"] == "SHARDED_REPLICA_SET":
                 return cluster["id"]
+        raise AssertionError("No SHARDED_REPLICA_SET cluster found")
+
+    def get_cluster_availability(self, name: str) -> Optional[str]:
+        clusters = self.api_read_clusters()
+        for cluster in clusters:
+            if cluster["name"] == name:
+                return cluster["availability"]
+        return None
+
+    def assert_cluster_available(self, name: str):
+        availability = self.get_cluster_availability(name)
+        assert availability == "available", f"Cluster {name} is not available, current availability: {availability}"
 
     def assert_healthiness(self):
         self.do_assert_healthiness(self.context.base_url)
@@ -282,6 +349,34 @@ class OMTester(object):
         assert daemon_config["assignmentEnabled"]
         assert daemon_config["configured"]
 
+    @staticmethod
+    def _strip_uri_user_info(uri: str) -> str:
+        """Removes the user:password@ portion from a MongoDB URI.
+
+        Since https://jira.mongodb.org/browse/CLOUDP-417375 (OM 8.0.26+), the admin backup endpoints
+        redact credentials in the uri field (REDACTED:REDACTED@...), so tests must compare URIs
+        without the user info.
+        """
+        parsed = urllib.parse.urlsplit(uri)
+        # urlsplit only parses a single host; MongoDB URIs may list several, so strip user info
+        # from the netloc directly instead of rebuilding from hostname/port.
+        netloc = parsed.netloc
+        if "@" in netloc:
+            netloc = netloc.rsplit("@", 1)[1]
+            return urllib.parse.urlunsplit((parsed.scheme, netloc, parsed.path, parsed.query, parsed.fragment))
+        return uri
+
+    @staticmethod
+    def _is_masked_credential(value) -> bool:
+        """True when OM masked a credential field instead of returning it.
+
+        Since https://jira.mongodb.org/browse/CLOUDP-417375 (OM 8.0.26+), the admin backup
+        endpoints redact secret fields: uri user info becomes REDACTED:REDACTED@ and the
+        S3 keys come back masked (awsAccessKey keeps only the last chars, e.g.
+        'AKIA********XLHG'; awsSecretKey is fully masked).
+        """
+        return isinstance(value, str) and ("REDACTED" in value or "****" in value)
+
     def _assert_stores(self, expected_stores: List[Dict], endpoint: str, store_type: str):
         response = self.om_request("get", endpoint)
         assert response.status_code == requests.status_codes.codes.OK
@@ -295,7 +390,16 @@ class OMTester(object):
             assert store_id in existing_stores, f"existing {store_type} store with id {store_id} not found"
             existing = existing_stores[store_id]
             for key in expected:
-                assert expected[key] == existing[key]
+                expected_value = expected[key]
+                existing_value = existing[key]
+                if key == "uri":
+                    expected_value = self._strip_uri_user_info(expected_value)
+                    existing_value = self._strip_uri_user_info(existing_value)
+                elif self._is_masked_credential(existing_value):
+                    # OM redacts credential fields in API responses (CLOUDP-417375); the
+                    # expected value carries the real secret, so only presence is asserted.
+                    continue
+                assert expected_value == existing_value
 
     def assert_oplog_stores(self, expected_oplog_stores: List):
         """verifies that the list of oplog store configs in OM is equal to the expected one"""
@@ -325,6 +429,39 @@ class OMTester(object):
         assert response.status_code == requests.status_codes.codes.OK
         return response.json()
 
+    def assert_mongot_hosts_converged(self, expected_hostnames: set, timeout: int = 300) -> None:
+        """Assert Ops Manager has exactly the given set of MONGOT host names, each on the default gRPC port (27028).
+
+        Registering/deregistering MONGOT hosts in Ops Manager is asynchronous: it lags behind
+        the MongoDBSearch resource reporting Running. Poll until the registered MONGOT hosts
+        match expected_hostnames exactly rather than asserting once — a count-only check can pass
+        transiently while membership is still wrong (e.g. a not-yet-deregistered host masking a
+        missing new one during scale-down).
+
+        The default timeout (300 s) exceeds the controller's hostDeletionDeferralWindow
+        (30 s SD refresh + 2 × 60 s scrape intervals = 150 s) by a safe margin.
+        """
+        _MONGOT_GRPC_PORT = 27028
+        hosts: list = []
+
+        def mongot_hosts_converged():
+            nonlocal hosts
+            hosts = [h for h in self.api_get_hosts()["results"] if h.get("typeName") == "MONGOT"]
+            actual_hostnames = {h.get("hostname") for h in hosts}
+            return actual_hostnames == expected_hostnames, f"expected {expected_hostnames}, got {actual_hostnames}"
+
+        run_periodically(
+            mongot_hosts_converged,
+            timeout=timeout,
+            sleep_time=10,
+            msg="Ops Manager MONGOT hosts to converge to the expected set",
+        )
+
+        for host in hosts:
+            assert (
+                host.get("port") == _MONGOT_GRPC_PORT
+            ), f"Expected port {_MONGOT_GRPC_PORT}, got {host.get('port')} for host {host.get('hostname')}"
+
     def assert_hosts_empty(self):
         self.get_automation_config_tester().assert_empty()
         hosts = self.api_get_hosts()
@@ -347,11 +484,11 @@ class OMTester(object):
     def assert_om_version(self, expected_version: str):
         assert self.api_get_om_version() == expected_version
 
-    def check_healthiness(self) -> tuple[str, str]:
+    def check_healthiness(self) -> tuple[int, str]:
         return OMTester.request_health(self.context.base_url)
 
     @staticmethod
-    def request_health(base_url: str) -> tuple[str, str]:
+    def request_health(base_url: str) -> tuple[int, str]:
         endpoint = base_url + "/monitor/health"
         response = requests.request("get", endpoint, verify=False)
         return response.status_code, response.text
@@ -364,8 +501,11 @@ class OMTester(object):
         ), "Expected HTTP 200 from Ops Manager but got {} ({})".format(status_code, datetime.now())
 
     def om_request(self, method, path, json_object: Optional[Dict] = None, retries=3, agent_endpoint=False):
-        """performs the digest API request to Ops Manager. Note that the paths don't need to be prefixed with
-        '/api../v1.0' as the method does it internally."""
+        """Performs the digest API request to Ops Manager. Note that the paths don't need to be prefixed with
+        '/api../v1.0' as the method does it internally.
+
+        Only retries on 5xx server errors and read timeouts. Raises for any non-2xx status (3xx, 4xx, 5xx after
+        retries exhausted)."""
         span = trace.get_current_span()
 
         headers = {"Content-Type": "application/json"}
@@ -379,7 +519,9 @@ class OMTester(object):
         start_time = time.time()
 
         session = requests.Session()
-        retry = Retry(backoff_factor=5)
+        # Read timeouts are retried in the loop below rather than by urllib3: urllib3 replays the identical
+        # request, including the digest Authorization header (same nonce count), which surfaces as a 401.
+        retry = Retry(backoff_factor=5, read=False)
         adapter = HTTPAdapter(max_retries=retry)
         session.mount("http://", adapter)
         session.mount("https://", adapter)
@@ -388,7 +530,8 @@ class OMTester(object):
         sanitized_path = pattern.sub("/{id}", path)
         span.set_attribute(key=f"mck.om.request.resource", value=sanitized_path)
 
-        def om_request():
+        retry_count = retries
+        while True:
             try:
                 response = session.request(
                     url=endpoint,
@@ -399,39 +542,57 @@ class OMTester(object):
                     timeout=30,
                     verify=False,
                 )
-            except Exception as e:
-                print("failed connecting to om")
-                raise e
-
+            except requests.exceptions.ReadTimeout:
+                if retry_count == 0:
+                    raise
+                print(f"Ops Manager API read timed out, retrying ({retries - retry_count + 1}/{retries})")
+                span.set_attribute(key=f"mck.om.request.retries", value=retries - retry_count)
+                retry_count -= 1
+                time.sleep(1)
+                continue
             span.set_attribute(key=f"mck.om.request.duration", value=time.time() - start_time)
             span.set_attribute(key=f"mck.om.request.fullpath", value=path)
 
-            if response.status_code >= 300:
-                raise Exception(
-                    "Error sending request to Ops Manager API. {} ({}).\n Request details: {} {} (data: {})".format(
-                        response.status_code, response.text, method, endpoint, json_object
-                    )
+            # Only retry on 5xx server errors; for 3xx/4xx raise immediately, for 2xx return
+            if 500 <= response.status_code < 600 and retry_count > 0:
+                print(
+                    f"Ops Manager API returned {response.status_code}, retrying ({retries - retry_count + 1}/{retries})"
                 )
-            return response
-
-        retry_count = retries
-        last_exception = Exception("Failed unexpectedly while retrying OM request")
-        while retry_count >= 0:
-            try:
-                resp = om_request()
                 span.set_attribute(key=f"mck.om.request.retries", value=retries - retry_count)
-                return resp
-            except Exception as e:
-                print(f"Encountered exception: {e} on retry number {retries - retry_count}")
-                span.set_attribute(key=f"mck.om.request.exception", value=str(e))
-                last_exception = e
-                time.sleep(1)
                 retry_count -= 1
-
-        raise last_exception
+                time.sleep(1)
+                continue
+            span.set_attribute(key=f"mck.om.request.retries", value=retries - retry_count)
+            if response.status_code >= 300:
+                message = "Error sending request to Ops Manager API. {} ({}).\n Request details: {} {}".format(
+                    response.status_code,
+                    response.text,
+                    method,
+                    endpoint,
+                )
+                logger.error(message)
+                # Include the response body in the exception message so callers
+                # can inspect it (e.g. PIT restore helpers looking for 409/invalid restore point)
+                # and implement their own retry/timeout logic. HTTPError carries the
+                # response so callers can check e.response.status_code directly.
+                raise requests.HTTPError(message, response=response)
+            return response
 
     def get_feature_controls(self):
         return self.om_request("get", f"/groups/{self.context.project_id}/controlledFeature").json()
+
+    def clear_feature_controls(self) -> None:
+        """Reset controlledFeature to no policies so a direct automationConfig PUT is
+        accepted past the operator's EXTERNALLY_MANAGED_LOCK. The operator re-asserts
+        the lock on its next reconcile, so this only opens a window for the
+        immediately-following PUT.
+        """
+        self.om_request(
+            "put",
+            f"/groups/{self.context.project_id}/controlledFeature",
+            json_object={"externalManagementSystem": {"name": "mongodb-kubernetes-operator"}, "policies": []},
+        )
+        logger.info("cleared controlledFeature policies (EXTERNALLY_MANAGED_LOCK) before direct automationConfig PUT")
 
     def find_group_id(self):
         """
@@ -472,7 +633,11 @@ class OMTester(object):
 
     def api_get_group_in_organization(self, org_id: str, group_name: str) -> str:
         encoded_group_name = urllib.parse.quote_plus(group_name)
-        json = self.om_request("get", f"/orgs/{org_id}/groups?name={encoded_group_name}").json()
+        try:
+            json = self.om_request("get", f"/orgs/{org_id}/groups?name={encoded_group_name}").json()
+        except Exception as e:
+            print(f"Failed to get group in organization {org_id} with name {group_name}")
+            return ""
         if len(json["results"]) == 0:
             return ""
         if len(json["results"]) > 1:
@@ -486,7 +651,7 @@ class OMTester(object):
         return self.om_request("get", f"/groups/{self.context.project_id}/hosts").json()
 
     def get_automation_config_tester(self, **kwargs) -> AutomationConfigTester:
-        json = self.om_request("get", f"/groups/{self.context.project_id}/automationConfig").json()
+        json = self.api_get_automation_config()
         return AutomationConfigTester(json, **kwargs)
 
     def get_backup_config(self) -> List:
@@ -500,24 +665,31 @@ class OMTester(object):
     def api_read_backup_configs(self) -> List:
         return self.om_request("get", f"/groups/{self.context.project_id}/backupConfigs").json()["results"]
 
+    def api_read_clusters(self) -> List:
+        results = self.om_request("get", "/clusters").json()["results"]
+        for result in results:
+            if result["groupId"] == self.context.project_id:
+                return result["clusters"]
+        return []
+
     # Backup states are from here:
     # https://github.com/10gen/mms/blob/bcec76f60fc10fd6b7de40ee0f57951b54a4b4a0/server/src/main/com/xgen/cloud/common/brs/_public/model/BackupConfigState.java#L8
     def wait_until_backup_deactivated(self, timeout=30, is_sharded_cluster=False, expected_config_count=1):
         def wait_until_backup_deactivated():
-            found_backup = False
+            configs = self.api_read_backup_configs()
+            # Backup does not exist, which we correlate with backup is deactivated
+            if not configs:
+                return True
             cluster_id = self.get_backup_cluster_id(
                 is_sharded_cluster=is_sharded_cluster,
                 expected_config_count=expected_config_count,
+                configs=configs,
             )
-            for config in self.api_read_backup_configs():
+            for config in configs:
                 if config["clusterId"] == cluster_id:
-                    found_backup = True
                     # Backup has been deactivated
                     if config["statusName"] in ["INACTIVE", "TERMINATING", "STOPPED"]:
                         return True
-                # Backup does not exist, which we correlate with backup is deactivated
-                if not found_backup:
-                    return True
             return False
 
         run_periodically(fn=wait_until_backup_deactivated, timeout=timeout)
@@ -581,7 +753,35 @@ class OMTester(object):
             "results"
         ]
 
-    def api_get_clusters(self) -> List:
+    def api_get_restorable_time_ranges(self, cluster_id: str) -> List:
+        return self.om_request(
+            "post",
+            f"/groups/{self.context.project_id}/clusters/{cluster_id}/restoreJobs/restorableTimeRanges",
+        ).json()
+
+    def wait_until_pit_restorable(self, pit_milliseconds: int, timeout: int = 300) -> None:
+        """Wait until the given PIT timestamp falls within a restorable time range.
+
+        Polls the OM restorableTimeRanges API until the backup agent has captured
+        the oplog up to the given point, confirming the PIT is restorable.
+        """
+        from datetime import datetime, timezone
+
+        pit_dt = datetime.fromtimestamp(pit_milliseconds / 1000, tz=timezone.utc)
+        cluster_id = self.get_backup_cluster_id()
+
+        def pit_is_restorable() -> bool:
+            ranges = self.api_get_restorable_time_ranges(cluster_id)
+            for r in ranges:
+                start = datetime.fromisoformat(r["start"]["date"].replace("Z", "+00:00"))
+                end = datetime.fromisoformat(r["end"]["date"].replace("Z", "+00:00"))
+                if start <= pit_dt <= end:
+                    return True
+            return False
+
+        run_periodically(fn=pit_is_restorable, timeout=timeout)
+
+    def api_get_clusters(self) -> Dict:
         return self.om_request("get", f"/groups/{self.context.project_id}/clusters/").json()
 
     def api_create_restore_job_pit(self, cluster_id: str, pit_milliseconds: int):
@@ -667,7 +867,7 @@ class OMTester(object):
         clientPem.write(connParams.client_pem)
         clientPem.flush()
 
-        dbClient = pymongo.MongoClient(
+        dbClient: pymongo.database.Database = pymongo.MongoClient(
             host=connParams.host,
             tls=True,
             tlsCAFile=caPem.name,
@@ -686,8 +886,109 @@ class OMTester(object):
         body = requests.get(url=f"https://opsmanager.mongodb.com/static/version_manifest/{major_version}.json").json()
         self.om_request("put", "/versionManifest", json_object=body)
 
+    def api_put_version_manifest(self, manifest: Dict):
+        """PUTs an arbitrary version manifest body onto Ops Manager.
+
+        Unlike api_update_version_manifest, the caller controls the manifest contents, so RC builds
+        (e.g. 9.0.0-rc0) that the public manifest does not carry can be pushed deterministically.
+        """
+        self.om_request("put", "/versionManifest", json_object=manifest)
+
     def api_get_automation_status(self) -> dict[str, str]:
         return self.om_request("get", f"/groups/{self.context.project_id}/automationStatus").json()
+
+    def api_create_agent_api_key(self, description: str = "agent api key created by OMTester") -> str:
+        return self.om_request(
+            "post", f"/groups/{self.context.project_id}/agentapikeys", json_object={"desc": description}
+        ).json()["key"]
+
+    def api_create_group(self):
+        body = {
+            "name": self.context.group_name,
+            "orgId": self.context.org_id,
+        }
+        return self.om_request("post", "/groups", json_object=body).json()
+
+    def api_get_automation_config(self):
+        return self.om_request("get", f"/groups/{self.context.project_id}/automationConfig").json()
+
+    def api_put_automation_config(self, config: dict):
+        self.om_request("put", f"/groups/{self.context.project_id}/automationConfig", json_object=config)
+
+    def api_read_license_state(self) -> Dict:
+        return self.om_request("get", "/admin/licenses").json()
+
+    def api_install_license(self, artifact: Dict) -> Dict:
+        return self.om_request("put", "/admin/licenses", json_object=artifact).json()
+
+    def api_release_license(self, artifact_id: str) -> Dict:
+        return self.om_request("delete", f"/admin/licenses/{artifact_id}").json()
+
+    def api_recompute_license(self) -> Dict:
+        return self.om_request("post", "/admin/licenses/recompute").json()
+
+    def api_read_license_identity(self) -> Dict:
+        """The enrollment identity of this Ops Manager, the holder a minted license is bound to."""
+        return self.om_request("get", "/admin/artifacts/identity").json()
+
+    def ui_trigger_cron(self, username: str, password: str, cron_name: str) -> None:
+        """Triggers an Ops Manager cron from the Control Panel. This is a UI call, so it logs in as the global owner
+        first."""
+        session = requests.Session()
+        login = session.post(
+            f"{self.context.base_url}/user/v1/auth",
+            json={"username": username, "password": base64.b64encode(password.encode()).decode()},
+            timeout=30,
+            verify=False,
+        )
+        login.raise_for_status()
+        body = login.json()
+        if body.get("errorCode", "NONE") != "NONE":
+            raise Exception(f"Ops Manager UI login failed: {body}")
+        response = session.post(
+            f"{self.context.base_url}/admin/control_panel/cronJobs/trigger/{cron_name}",
+            headers={"X-CSRF-Token": body["csrfToken"], "X-CSRF-Time": str(body["csrfTime"])},
+            json={},
+            timeout=30,
+            verify=False,
+        )
+        response.raise_for_status()
+
+    def add_user(
+        self,
+        username: str,
+        database: str,
+        password: str,
+        mechanisms: List[str],
+        roles: List[Dict[str, str]],
+    ) -> None:
+        """Injects a user directly into OM's automation config with the given mechanisms.
+
+        This simulates an OM-originated user (i.e. one that exists in the AC before a
+        MongoDBUser CR is created), which is needed to test mechanism-preservation logic.
+        """
+        config = self.api_get_automation_config()
+
+        user_entry: Dict = {
+            "user": username,
+            "db": database,
+            "mechanisms": mechanisms,
+            "roles": roles,
+        }
+
+        if "SCRAM-SHA-256" in mechanisms:
+            user_entry["scramSha256Creds"] = build_sha256_creds(password)
+        if "MONGODB-CR" in mechanisms or "SCRAM-SHA-1" in mechanisms:
+            user_entry["scramSha1Creds"] = build_sha1_creds(username, password)
+
+        # Replace any existing entry for this user/db pair.
+        config["auth"]["usersWanted"] = [
+            u for u in config["auth"]["usersWanted"] if not (u["user"] == username and u["db"] == database)
+        ]
+        config["auth"]["usersWanted"].append(user_entry)
+
+        self.api_put_automation_config(config)
+        self.wait_agents_ready()
 
     def wait_agents_ready(self, timeout: Optional[int] = 600):
         """Waits until all the agents reached the goal automation config version."""
@@ -861,6 +1162,6 @@ def should_include_tag(version: Optional[Dict[str, str]]) -> bool:
 
 def time_to_millis(date_time) -> int:
     """https://stackoverflow.com/a/11111177/614239"""
-    epoch = datetime.utcfromtimestamp(0)
+    epoch = datetime.fromtimestamp(0, tz=timezone.utc)
     pit_millis = (date_time - epoch).total_seconds() * 1000
     return pit_millis

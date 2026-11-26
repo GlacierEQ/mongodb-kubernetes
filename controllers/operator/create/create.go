@@ -2,6 +2,7 @@ package create
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"regexp"
@@ -12,7 +13,6 @@ import (
 	"golang.org/x/xerrors"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
-	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -20,23 +20,26 @@ import (
 	apiErrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-	v1 "github.com/mongodb/mongodb-kubernetes/api/v1"
-	mdbv1 "github.com/mongodb/mongodb-kubernetes/api/v1/mdb"
-	omv1 "github.com/mongodb/mongodb-kubernetes/api/v1/om"
-	"github.com/mongodb/mongodb-kubernetes/api/v1/status"
-	"github.com/mongodb/mongodb-kubernetes/api/v1/status/pvc"
+	v1 "github.com/mongodb/mongodb-kubernetes/api/mongodb/v1"
+	mdbv1 "github.com/mongodb/mongodb-kubernetes/api/mongodb/v1/mdb"
+	omv1 "github.com/mongodb/mongodb-kubernetes/api/mongodb/v1/om"
+	"github.com/mongodb/mongodb-kubernetes/api/mongodb/v1/status"
+	"github.com/mongodb/mongodb-kubernetes/api/mongodb/v1/status/pvc"
 	"github.com/mongodb/mongodb-kubernetes/controllers/operator/construct"
+	"github.com/mongodb/mongodb-kubernetes/controllers/operator/secrets"
 	"github.com/mongodb/mongodb-kubernetes/controllers/operator/workflow"
-	kubernetesClient "github.com/mongodb/mongodb-kubernetes/mongodb-community-operator/pkg/kube/client"
-	"github.com/mongodb/mongodb-kubernetes/mongodb-community-operator/pkg/kube/service"
-	"github.com/mongodb/mongodb-kubernetes/mongodb-community-operator/pkg/util/merge"
 	"github.com/mongodb/mongodb-kubernetes/pkg/dns"
 	"github.com/mongodb/mongodb-kubernetes/pkg/kube"
-	mekoService "github.com/mongodb/mongodb-kubernetes/pkg/kube/service"
+	kubernetesClient "github.com/mongodb/mongodb-kubernetes/pkg/kube/client"
+	"github.com/mongodb/mongodb-kubernetes/pkg/kube/configmap"
+	"github.com/mongodb/mongodb-kubernetes/pkg/kube/secret"
+	"github.com/mongodb/mongodb-kubernetes/pkg/kube/service"
 	"github.com/mongodb/mongodb-kubernetes/pkg/multicluster"
 	"github.com/mongodb/mongodb-kubernetes/pkg/placeholders"
 	enterprisests "github.com/mongodb/mongodb-kubernetes/pkg/statefulset"
 	"github.com/mongodb/mongodb-kubernetes/pkg/util"
+	"github.com/mongodb/mongodb-kubernetes/pkg/util/merge"
+	"github.com/mongodb/mongodb-kubernetes/pkg/vault"
 )
 
 var (
@@ -46,22 +49,26 @@ var (
 	appLabelKey                  = "app"
 )
 
-// DatabaseInKubernetes creates (updates if it exists) the StatefulSet with its Service.
+// DatabaseInKubernetes creates (updates if it exists) the StatefulSet with its Services.
 // It returns any errors coming from Kubernetes API.
-func DatabaseInKubernetes(ctx context.Context, client kubernetesClient.Client, mdb mdbv1.MongoDB, sts appsv1.StatefulSet, config func(mdb mdbv1.MongoDB) construct.DatabaseStatefulSetOptions, log *zap.SugaredLogger) error {
-	opts := config(mdb)
+func DatabaseInKubernetes(ctx context.Context, client kubernetesClient.Client, secretClient secrets.SecretClient, mdb mdbv1.MongoDB, sts appsv1.StatefulSet, opts construct.DatabaseStatefulSetOptions, log *zap.SugaredLogger) (*appsv1.StatefulSet, error) {
+	if err := ReconcileDatabaseAgentSettings(ctx, client, secretClient, sts, opts); err != nil {
+		return nil, err
+	}
 	set, err := enterprisests.CreateOrUpdateStatefulset(ctx, client, mdb.Namespace, log, &sts)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
-	// For mc-sharded, we create external services in the ShardedClusterReconcileHelper.reconcileServices method.
+	// Everything below - the internal service and the per-pod external services - is the single-cluster path.
+	// A multi-cluster sharded cluster has its services created by ShardedClusterReconcileHelper.reconcileServices
 	if mdb.Spec.IsMultiCluster() && mdb.IsShardedCluster() {
-		return nil
+		return set, nil
 	}
 
 	namespacedName := kube.ObjectKey(mdb.Namespace, set.Spec.ServiceName)
 	internalService := BuildService(namespacedName, &mdb, &set.Spec.ServiceName, nil, opts.ServicePort, omv1.MongoDBOpsManagerServiceDefinition{Type: corev1.ServiceTypeClusterIP})
+	internalService.OwnerReferences = mdb.OwnerReferenceForMemberCluster()
 
 	// Adds Prometheus Port if Prometheus has been enabled.
 	prom := mdb.GetPrometheus()
@@ -70,24 +77,203 @@ func DatabaseInKubernetes(ctx context.Context, client kubernetesClient.Client, m
 		internalService.Spec.Ports = append(internalService.Spec.Ports, corev1.ServicePort{Port: int32(prom.GetPort()), Name: "prometheus"})
 	}
 
-	if err := mekoService.CreateOrUpdateService(ctx, client, internalService); err != nil {
-		return err
+	if err := service.CreateOrUpdateService(ctx, client, internalService); err != nil {
+		return set, err
 	}
 
-	for podNum := 0; podNum < mdb.GetSpec().Replicas(); podNum++ {
+	// opts.Replicas, not mdb.GetSpec().Replicas(): for a sharded cluster the latter returns
+	// MongosCount regardless of tier, which would give config servers and shards the wrong number of
+	// services. opts.Replicas is this tier's count for this reconciliation.
+	for podNum := 0; podNum < opts.Replicas; podNum++ {
 		namespacedName = kube.ObjectKey(mdb.Namespace, dns.GetExternalServiceName(set.Name, podNum))
-		if mdb.Spec.ExternalAccessConfiguration == nil {
-			if err := mekoService.DeleteServiceIfItExists(ctx, client, namespacedName); err != nil {
-				return err
+		if !needsExternalServices(mdb, opts) {
+			if err := service.DeleteServiceIfItExists(ctx, client, namespacedName); err != nil {
+				return set, err
 			}
 		} else {
 			if err := createExternalServices(ctx, client, mdb, opts, namespacedName, set, podNum, log); err != nil {
-				return err
+				return set, err
 			}
 		}
 	}
 
+	return set, nil
+}
+
+// AgentCredentialStatus turns an AgentCredentialHash error into a reconcile status. The key Secret is
+// often created earlier in the same reconcile and the cached client can lag, so NotFound requeues.
+func AgentCredentialStatus(err error, msg string) workflow.Status {
+	if apiErrors.IsNotFound(err) {
+		return workflow.Pending("Waiting for the agent API key Secret: %s", err)
+	}
+	return workflow.Failed(fmt.Errorf("%s: %w", msg, err))
+}
+
+// AgentCredentialHash returns the hash of the key the agent reads at startup, or "" when the agent
+// reads no key the operator can see. Callers compute it before building the options and pass it in
+// with the WithAgentCredentialHash option, so rotating the key rolls the pods.
+func AgentCredentialHash(ctx context.Context, secretClient secrets.SecretClient, namespace string, source construct.AgentSettingsSource, baseURL, projectID string) (string, error) {
+	if source.CustomerAPIKeyExec() != "" {
+		// The customer's command reads the key, so there is nothing to hash.
+		return "", nil
+	}
+	if override, ok := source.APIKeyOverride(); ok {
+		return hashCredential(override), nil
+	}
+	if source.ReadsCredential(baseURL) {
+		credential, err := databaseAgentCredential(ctx, secretClient, namespace, projectID, source.Override)
+		if err != nil {
+			return "", fmt.Errorf("cannot read agent startup credential: %w", err)
+		}
+		return hashCredential(credential), nil
+	}
+	if source.ReadsMountedAPIKey(baseURL) {
+		credential, err := databaseAgentCredentialIfPresent(ctx, secretClient, namespace, projectID, source.Override)
+		if err != nil {
+			return "", err
+		}
+		return hashCredential(credential), nil
+	}
+	return "", nil
+}
+
+// ReconcileDatabaseAgentSettings writes the agent settings ConfigMap, and the key Secret when the
+// customer sets a raw mmsApiKey. The StatefulSet is already final and is not changed here.
+func ReconcileDatabaseAgentSettings(ctx context.Context, client kubernetesClient.Client, secretClient secrets.SecretClient, sts appsv1.StatefulSet, opts construct.DatabaseStatefulSetOptions) error {
+	agent := construct.AgentContainer(sts)
+	if agent == nil {
+		return fmt.Errorf("agent container not found in StatefulSet %s", sts.Name)
+	}
+	cm, err := construct.DatabaseAgentSettingsConfigMap(sts, *agent, opts)
+	if err != nil {
+		return fmt.Errorf("cannot render agent settings: %w", err)
+	}
+	if override, ok := opts.AgentSettingsSource().APIKeyOverride(); ok {
+		if err := writeAgentAPIKeyOverride(ctx, secretClient, sts, override); err != nil {
+			return err
+		}
+	}
+	if err := configmap.CreateOrUpdate(ctx, client, cm); err != nil {
+		return fmt.Errorf("cannot reconcile agent settings ConfigMap: %w", err)
+	}
 	return nil
+}
+
+// writeAgentAPIKeyOverride stores the customer's raw mmsApiKey in a generated Secret, so the key
+// never goes into the settings file.
+func writeAgentAPIKeyOverride(ctx context.Context, secretClient secrets.SecretClient, sts appsv1.StatefulSet, override string) error {
+	keySecret := secret.Builder().SetName(construct.AgentAPIKeyOverrideSecretName(sts.Name)).SetNamespace(sts.Namespace).
+		SetOwnerReferences(sts.OwnerReferences).SetLabels(sts.Labels).SetField(util.OmAgentApiKey, override).Build()
+	if err := secretClient.PutSecretIfChanged(ctx, keySecret, vaultDatabaseSecretPath(secretClient)); err != nil {
+		return fmt.Errorf("cannot reconcile agent credential override: %w", err)
+	}
+	return nil
+}
+
+func vaultDatabaseSecretPath(secretClient secrets.SecretClient) string {
+	if secretClient.VaultClient == nil {
+		return ""
+	}
+	return secretClient.VaultClient.DatabaseSecretPath()
+}
+
+func hashCredential(credential string) string {
+	if credential == "" {
+		return ""
+	}
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(credential)))
+}
+
+// databaseAgentCredentialIfPresent reads the credential only to cover it in the rollout digest. A
+// missing Secret must not fail reconciliation, because the agent reports that itself. A transient
+// read error must fail it, because a credential-free digest would change the template and roll
+// the pods a second time on recovery.
+func databaseAgentCredentialIfPresent(ctx context.Context, secretClient secrets.SecretClient, namespace, projectID string, override *appsv1.StatefulSetSpec) (string, error) {
+	credential, err := databaseAgentCredential(ctx, secretClient, namespace, projectID, override)
+	if apiErrors.IsNotFound(err) {
+		return "", nil
+	}
+	return credential, err
+}
+
+func databaseAgentCredential(ctx context.Context, secretClient secrets.SecretClient, namespace, projectID string, override *appsv1.StatefulSetSpec) (string, error) {
+	if projectID == "" {
+		return "", fmt.Errorf("agent credential needs a project ID")
+	}
+	// Member cluster secret clients carry no Vault client because Vault is not supported for
+	// multi-cluster databases. Fall through to the Kubernetes Secret mounted in the member cluster.
+	if vault.IsVaultSecretBackend() && secretClient.VaultClient != nil {
+		data, err := secretClient.VaultClient.ReadSecretString(fmt.Sprintf("%s/%s/%s", secretClient.VaultClient.DatabaseSecretPath(), namespace, mdbv1.AgentAPIKeySecretName(projectID)))
+		if err != nil {
+			return "", err
+		}
+		credential, ok := data[util.OmAgentApiKey]
+		if !ok {
+			return "", fmt.Errorf("agent credential secret does not contain key %s", util.OmAgentApiKey)
+		}
+		return credential, nil
+	}
+	name, key, err := agentAPIKeySecret(projectID, override)
+	if err != nil {
+		return "", err
+	}
+	data, err := secret.ReadStringData(ctx, secretClient.KubeClient, kube.ObjectKey(namespace, name))
+	if err != nil {
+		return "", err
+	}
+	value, ok := data[key]
+	if !ok {
+		return "", fmt.Errorf("agent credential secret %s does not contain key %s", name, key)
+	}
+	return strings.TrimSuffix(value, "\n"), nil
+}
+
+// agentAPIKeySecret returns the Secret and key the agent reads the API key from. A customer pod
+// template can point the key volume at its own Secret, and that is the one the agent reads.
+func agentAPIKeySecret(projectID string, override *appsv1.StatefulSetSpec) (string, string, error) {
+	name, key := mdbv1.AgentAPIKeySecretName(projectID), util.OmAgentApiKey
+	if override == nil {
+		return name, key, nil
+	}
+	for _, volume := range override.Template.Spec.Volumes {
+		if volume.Name != construct.AgentAPIKeyVolumeName || volume.Secret == nil {
+			continue
+		}
+		if volume.Secret.SecretName != "" {
+			name = volume.Secret.SecretName
+		}
+		if len(volume.Secret.Items) > 0 {
+			key = ""
+			for _, item := range volume.Secret.Items {
+				if item.Path == util.OmAgentApiKey {
+					key = item.Key
+				}
+			}
+			if key == "" {
+				return "", "", fmt.Errorf("agent credential volume does not project %s", util.OmAgentApiKey)
+			}
+		}
+	}
+	return name, key, nil
+}
+
+// needsExternalServices reports whether this tier wants per-pod external services in a single-cluster
+// deployment.
+//
+// Config servers and shards only need external services when an external domain is configured, because
+// that is the only thing that puts their external names into the automation config - this mirrors the
+// rule reconcileConfigServerServices and reconcileShardServices apply in multi-cluster. Mongos and the
+// non-sharded resource types always get an external service regardless of externalDomain.
+func needsExternalServices(mdb mdbv1.MongoDB, opts construct.DatabaseStatefulSetOptions) bool {
+	if opts.ExternalAccessConfiguration == nil {
+		return false
+	}
+
+	if mdb.IsShardedCluster() && !opts.IsMongos() {
+		return opts.ExternalAccessConfiguration.ExternalDomain != nil
+	}
+
+	return true
 }
 
 // HandlePVCResize handles the state machine of a PVC resize.
@@ -123,12 +309,12 @@ func HandlePVCResize(ctx context.Context, memberClient kubernetesClient.Client, 
 	// and we are not in the middle of a resize (that means pvcPhase is pvc.PhaseNoAction) for this statefulset.
 	// This means we want to start one
 	if increaseStorageOfAtLeastOnePVC {
-		err := enterprisests.AddPVCAnnotation(desiredSts)
-		if err != nil {
+		if err := enterprisests.AddPVCAnnotation(desiredSts); err != nil {
 			return workflow.Failed(xerrors.Errorf("can't add pvc annotation, err: %s", err))
 		}
+
 		log.Infof("Detected PVC size expansion; patching all pvcs and increasing the size for sts: %s", desiredSts.Name)
-		if err := resizePVCsStorage(memberClient, desiredSts); err != nil {
+		if err := resizePVCsStorage(ctx, memberClient, desiredSts, log); err != nil {
 			return workflow.Failed(xerrors.Errorf("can't resize pvc, err: %s", err))
 		}
 
@@ -136,12 +322,13 @@ func HandlePVCResize(ctx context.Context, memberClient kubernetesClient.Client, 
 		if err != nil {
 			return workflow.Failed(err)
 		}
+
 		if finishedResizing {
 			log.Info("PVCs finished resizing")
 			log.Info("Deleting StatefulSet and orphan pods")
 			// Cascade delete the StatefulSet
 			deletePolicy := metav1.DeletePropagationOrphan
-			if err := memberClient.Delete(context.TODO(), desiredSts, client.PropagationPolicy(deletePolicy)); err != nil && !apiErrors.IsNotFound(err) {
+			if err := memberClient.Delete(ctx, desiredSts, client.PropagationPolicy(deletePolicy)); err != nil && !apiErrors.IsNotFound(err) {
 				return workflow.Failed(xerrors.Errorf("error deleting sts, err: %s", err))
 			}
 
@@ -163,11 +350,75 @@ func HandlePVCResize(ctx context.Context, memberClient kubernetesClient.Client, 
 	return workflow.OK()
 }
 
+// preserveExistingVolumeClaimTemplateMetadata copies metadata.labels and metadata.annotations
+// from the live StatefulSet's volumeClaimTemplates onto the desired ones, matching by claim name.
+
+// spec.volumeClaimTemplates is immutable in Kubernetes, so any divergence - adding, changing or
+// removing a label - makes the whole StatefulSet update fail (CLOUDP-208587).
+//
+// Divergences are dropped rather than failing the reconcile, and reported when a statefulSet
+// override explicitly asks for metadata which cannot be applied.
+func preserveExistingVolumeClaimTemplateMetadata(ctx context.Context, memberClient kubernetesClient.Client, desiredSts *appsv1.StatefulSet, log *zap.SugaredLogger) error {
+	existingStatefulSet, err := memberClient.GetStatefulSet(ctx, kube.ObjectKey(desiredSts.Namespace, desiredSts.Name))
+	if err != nil {
+		// First reconciliation, the desired volume claim templates are used as they are.
+		if apiErrors.IsNotFound(err) {
+			return nil
+		}
+		return err
+	}
+
+	for _, existingClaim := range existingStatefulSet.Spec.VolumeClaimTemplates {
+		for i := range desiredSts.Spec.VolumeClaimTemplates {
+			desiredClaim := &desiredSts.Spec.VolumeClaimTemplates[i]
+			if desiredClaim.Name != existingClaim.Name {
+				continue
+			}
+
+			warnAboutIgnoredVolumeClaimTemplateMetadata(desiredSts.Name, *desiredClaim, existingClaim, log)
+
+			desiredClaim.Labels = existingClaim.Labels
+			desiredClaim.Annotations = existingClaim.Annotations
+		}
+	}
+
+	return nil
+}
+
+// warnAboutIgnoredVolumeClaimTemplateMetadata reports the labels and annotations which a statefulSet
+// override asks for but which cannot be applied to an already existing volume claim template.
+func warnAboutIgnoredVolumeClaimTemplateMetadata(stsName string, desiredClaim, existingClaim corev1.PersistentVolumeClaim, log *zap.SugaredLogger) {
+	if droppedLabels := droppedMetadataEntries(desiredClaim.Labels, existingClaim.Labels); len(droppedLabels) > 0 {
+		log.Warnf("Not applying the labels %v to the volume claim template %s of statefulset %s: spec.volumeClaimTemplates "+
+			"is immutable, so the existing labels %v are kept instead", droppedLabels, existingClaim.Name, stsName, existingClaim.Labels)
+	}
+
+	if droppedAnnotations := droppedMetadataEntries(desiredClaim.Annotations, existingClaim.Annotations); len(droppedAnnotations) > 0 {
+		log.Warnf("Not applying the annotations %v to the volume claim template %s of statefulset %s: spec.volumeClaimTemplates "+
+			"is immutable, so the existing annotations %v are kept instead", droppedAnnotations, existingClaim.Name, stsName, existingClaim.Annotations)
+	}
+}
+
+// droppedMetadataEntries returns the desired metadata entries which an update would have to change.
+//
+// Entries only present in the existing map are deliberately left out in order to not trigger a warning
+// on every single reconciliation.
+func droppedMetadataEntries(desired, existing map[string]string) map[string]string {
+	dropped := map[string]string{}
+	for key, desiredValue := range desired {
+		if existingValue, ok := existing[key]; !ok || existingValue != desiredValue {
+			dropped[key] = desiredValue
+		}
+	}
+
+	return dropped
+}
+
 func checkStatefulsetIsDeleted(ctx context.Context, memberClient kubernetesClient.Client, desiredSts *appsv1.StatefulSet, sleepDuration time.Duration, log *zap.SugaredLogger) bool {
 	// After deleting the statefulset it can take seconds to be reflected in kubernetes.
 	// In case it is still not reflected
 	deletedIsStatefulset := false
-	for i := 0; i < 3; i++ {
+	for range 3 {
 		time.Sleep(sleepDuration)
 		_, stsErr := memberClient.GetStatefulSet(ctx, kube.ObjectKey(desiredSts.Namespace, desiredSts.Name))
 		if apiErrors.IsNotFound(stsErr) {
@@ -182,7 +433,7 @@ func checkStatefulsetIsDeleted(ctx context.Context, memberClient kubernetesClien
 
 func hasFinishedResizing(ctx context.Context, memberClient kubernetesClient.Client, desiredSts *appsv1.StatefulSet) (bool, error) {
 	pvcList := corev1.PersistentVolumeClaimList{}
-	if err := memberClient.List(ctx, &pvcList); err != nil {
+	if err := memberClient.List(ctx, &pvcList, client.InNamespace(desiredSts.Namespace)); err != nil {
 		return false, err
 	}
 
@@ -198,20 +449,23 @@ func hasFinishedResizing(ctx context.Context, memberClient kubernetesClient.Clie
 }
 
 // resizePVCsStorage takes the sts we want to create and update all matching pvc with the new storage
-func resizePVCsStorage(client kubernetesClient.Client, statefulSetToCreate *appsv1.StatefulSet) error {
-	pvcList := corev1.PersistentVolumeClaimList{}
-
+func resizePVCsStorage(ctx context.Context, kubeClient kubernetesClient.Client, statefulSetToCreate *appsv1.StatefulSet, log *zap.SugaredLogger) error {
 	// this is to ensure that requests to a potentially not allowed resource is not blocking the operator until the end
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 
-	if err := client.List(ctx, &pvcList); err != nil {
+	pvcList := corev1.PersistentVolumeClaimList{}
+	if err := kubeClient.List(ctx, &pvcList, client.InNamespace(statefulSetToCreate.Namespace)); err != nil {
 		return err
 	}
+
 	for _, existingPVC := range pvcList.Items {
 		if template, _ := getMatchingPVCTemplateFromSTS(statefulSetToCreate, &existingPVC); template != nil {
-			existingPVC.Spec.Resources.Requests[corev1.ResourceStorage] = *template.Spec.Resources.Requests.Storage()
-			if err := client.Update(ctx, &existingPVC); err != nil {
+			currentSize := existingPVC.Spec.Resources.Requests[corev1.ResourceStorage]
+			targetSize := *template.Spec.Resources.Requests.Storage()
+			log.Infof("Resizing PVC %s/%s from %s to %s", existingPVC.GetNamespace(), existingPVC.GetName(), currentSize.String(), targetSize.String())
+			existingPVC.Spec.Resources.Requests[corev1.ResourceStorage] = targetSize
+			if err := kubeClient.Update(ctx, &existingPVC); err != nil {
 				return err
 			}
 		}
@@ -232,16 +486,17 @@ func getMatchingPVCTemplateFromSTS(statefulSet *appsv1.StatefulSet, pvc *corev1.
 	return nil, -1
 }
 
-// createExternalServices creates the external services.
-// For sharded clusters: services are only created for mongos.
+// createExternalServices creates the per-pod external LoadBalancer services for one StatefulSet.
+// The tier's effective external access configuration arrives on opts.ExternalAccessConfiguration; the
+// caller guarantees it is non-nil.
 func createExternalServices(ctx context.Context, client kubernetesClient.Client, mdb mdbv1.MongoDB, opts construct.DatabaseStatefulSetOptions, namespacedName client.ObjectKey, set *appsv1.StatefulSet, podNum int, log *zap.SugaredLogger) error {
-	if mdb.IsShardedCluster() && !opts.IsMongos() {
-		return nil
-	}
-	// TODO: we should not use OpsManager specific type `omv1.MongoDBOpsManagerServiceDefinition`
-	externalService := BuildService(namespacedName, &mdb, &set.Spec.ServiceName, ptr.To(dns.GetPodName(set.Name, podNum)), opts.ServicePort, omv1.MongoDBOpsManagerServiceDefinition{Type: corev1.ServiceTypeLoadBalancer})
+	externalAccess := opts.ExternalAccessConfiguration
 
-	if mdb.Spec.DbCommonSpec.GetExternalDomain() != nil {
+	// TODO: we should not use OpsManager specific type `omv1.MongoDBOpsManagerServiceDefinition`
+	externalService := BuildService(namespacedName, &mdb, &set.Spec.ServiceName, new(dns.GetPodName(set.Name, podNum)), opts.ServicePort, omv1.MongoDBOpsManagerServiceDefinition{Type: corev1.ServiceTypeLoadBalancer})
+	externalService.OwnerReferences = mdb.OwnerReferenceForMemberCluster()
+
+	if externalAccess.ExternalDomain != nil {
 		// When an external domain is defined, we put it into process.hostname in automation config. Because of that we need to define additional well-defined port for backups.
 		// This backup port is not needed when we use headless service, because then agent is resolving DNS directly to pod's IP and that allows to connect
 		// to any port in a pod, even ephemeral one.
@@ -252,12 +507,12 @@ func createExternalServices(ctx context.Context, client kubernetesClient.Client,
 		externalService.Spec.Ports = append(externalService.Spec.Ports, corev1.ServicePort{Port: backupPort, TargetPort: intstr.FromInt32(backupPort), Name: "backup"})
 	}
 
-	if mdb.Spec.ExternalAccessConfiguration.ExternalService.SpecWrapper != nil {
-		externalService.Spec = merge.ServiceSpec(externalService.Spec, mdb.Spec.ExternalAccessConfiguration.ExternalService.SpecWrapper.Spec)
+	if externalAccess.ExternalService.SpecWrapper != nil {
+		externalService.Spec = merge.ServiceSpec(externalService.Spec, externalAccess.ExternalService.SpecWrapper.Spec)
 	}
-	externalService.Annotations = merge.StringToStringMap(externalService.Annotations, mdb.Spec.ExternalAccessConfiguration.ExternalService.Annotations)
+	externalService.Annotations = merge.StringToStringMap(externalService.Annotations, externalAccess.ExternalService.Annotations)
 
-	placeholderReplacer := GetSingleClusterMongoDBPlaceholderReplacer(mdb.Name, set.Name, mdb.Namespace, mdb.ServiceName(), mdb.Spec.GetExternalDomain(), mdb.Spec.GetClusterDomain(), podNum, mdb.GetResourceType())
+	placeholderReplacer := GetSingleClusterMongoDBPlaceholderReplacer(mdb.Name, set.Name, mdb.Namespace, mdb.ServiceName(), externalAccess.ExternalDomain, mdb.Spec.GetClusterDomain(), podNum, mdb.GetResourceType())
 	if processedAnnotations, replacedFlag, err := placeholderReplacer.ProcessMap(externalService.Annotations); err != nil {
 		return xerrors.Errorf("failed to process annotations in service %s: %w", externalService.Name, err)
 	} else if replacedFlag {
@@ -265,7 +520,7 @@ func createExternalServices(ctx context.Context, client kubernetesClient.Client,
 		externalService.Annotations = processedAnnotations
 	}
 
-	err := mekoService.CreateOrUpdateService(ctx, client, externalService)
+	err := service.CreateOrUpdateService(ctx, client, externalService)
 	if err != nil && !apiErrors.IsAlreadyExists(err) {
 		return xerrors.Errorf("failed to created external service: %s, err: %w", externalService.Name, err)
 	}
@@ -349,14 +604,19 @@ func GetMultiClusterMongoDBPlaceholderReplacer(name string, stsName string, name
 }
 
 // AppDBInKubernetes creates or updates the StatefulSet and Service required for the AppDB.
-func AppDBInKubernetes(ctx context.Context, client kubernetesClient.Client, opsManager *omv1.MongoDBOpsManager, sts appsv1.StatefulSet, serviceSelectorLabel string, log *zap.SugaredLogger) error {
+func AppDBInKubernetes(ctx context.Context, client kubernetesClient.Client, opsManager *omv1.MongoDBOpsManager, sts appsv1.StatefulSet, serviceSelectorLabel string, log *zap.SugaredLogger) (*appsv1.StatefulSet, error) {
+	if err := preserveExistingVolumeClaimTemplateMetadata(ctx, client, &sts, log); err != nil {
+		return nil, err
+	}
+
 	set, err := enterprisests.CreateOrUpdateStatefulset(ctx, client, opsManager.Namespace, log, &sts)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	namespacedName := kube.ObjectKey(opsManager.Namespace, set.Spec.ServiceName)
-	internalService := BuildService(namespacedName, opsManager, ptr.To(serviceSelectorLabel), nil, opsManager.Spec.AppDB.AdditionalMongodConfig.GetPortOrDefault(), omv1.MongoDBOpsManagerServiceDefinition{Type: corev1.ServiceTypeClusterIP})
+	internalService := BuildService(namespacedName, opsManager, new(serviceSelectorLabel), nil, opsManager.Spec.AppDB.AdditionalMongodConfig.GetPortOrDefault(), omv1.MongoDBOpsManagerServiceDefinition{Type: corev1.ServiceTypeClusterIP})
+	internalService.OwnerReferences = opsManager.AppDBOwnerReferenceForMemberCluster()
 
 	// Adds Prometheus Port if Prometheus has been enabled.
 	prom := opsManager.Spec.AppDB.Prometheus
@@ -365,79 +625,95 @@ func AppDBInKubernetes(ctx context.Context, client kubernetesClient.Client, opsM
 		internalService.Spec.Ports = append(internalService.Spec.Ports, corev1.ServicePort{Port: int32(prom.GetPort()), Name: "prometheus"})
 	}
 
-	return mekoService.CreateOrUpdateService(ctx, client, internalService)
+	return set, service.CreateOrUpdateService(ctx, client, internalService)
+}
+
+type StatefulSetIsRecreating struct {
+	msg string
+}
+
+func (s StatefulSetIsRecreating) Error() string {
+	return s.msg
 }
 
 // BackupDaemonInKubernetes creates or updates the StatefulSet and Services required.
-func BackupDaemonInKubernetes(ctx context.Context, client kubernetesClient.Client, opsManager *omv1.MongoDBOpsManager, sts appsv1.StatefulSet, log *zap.SugaredLogger) (bool, error) {
+func BackupDaemonInKubernetes(ctx context.Context, client kubernetesClient.Client, opsManager *omv1.MongoDBOpsManager, sts appsv1.StatefulSet, log *zap.SugaredLogger) (*appsv1.StatefulSet, error) {
+	if err := preserveExistingVolumeClaimTemplateMetadata(ctx, client, &sts, log); err != nil {
+		return nil, err
+	}
+
 	set, err := enterprisests.CreateOrUpdateStatefulset(ctx, client, opsManager.Namespace, log, &sts)
 	if err != nil {
 		// Check if it is a k8s error or a custom one
-		var statefulSetCantBeUpdatedError enterprisests.StatefulSetCantBeUpdatedError
-		if !errors.As(err, &statefulSetCantBeUpdatedError) {
-			return false, err
+		if _, ok := errors.AsType[enterprisests.StatefulSetCantBeUpdatedError](err); !ok {
+			return nil, xerrors.Errorf("failed to create or update backup daemon statefulset: %w", err)
 		}
 
 		// In this case, we delete the old Statefulset
-		log.Debug("Deleting the old backup stateful set and creating a new one")
 		stsNamespacedName := kube.ObjectKey(sts.Namespace, sts.Name)
-		err = client.DeleteStatefulSet(ctx, stsNamespacedName)
-		if err != nil {
-			return false, xerrors.Errorf("failed while trying to delete previous backup daemon statefulset: %w", err)
+		if deleteErr := client.DeleteStatefulSet(ctx, stsNamespacedName); deleteErr != nil {
+			return nil, xerrors.Errorf("failed while trying to delete previous backup daemon statefulset: %w", deleteErr)
 		}
-		return true, nil
+
+		return nil, StatefulSetIsRecreating{"deleted the old backup stateful set and creating a new one in next reconciliation"}
 	}
 	namespacedName := kube.ObjectKey(opsManager.Namespace, set.Spec.ServiceName)
 	internalService := BuildService(namespacedName, opsManager, &set.Spec.ServiceName, nil, construct.BackupDaemonServicePort, omv1.MongoDBOpsManagerServiceDefinition{Type: corev1.ServiceTypeClusterIP})
-	err = mekoService.CreateOrUpdateService(ctx, client, internalService)
-	return false, err
+	internalService.OwnerReferences = opsManager.OwnerReferenceForMemberCluster()
+	internalService.Spec.PublishNotReadyAddresses = false
+
+	return set, service.CreateOrUpdateService(ctx, client, internalService)
 }
 
-// OpsManagerInKubernetes creates all of the required Kubernetes resources for Ops Manager.
+// OpsManagerInKubernetes creates all the required Kubernetes resources for Ops Manager.
 // It creates the StatefulSet and all required services.
-func OpsManagerInKubernetes(ctx context.Context, memberCluster multicluster.MemberCluster, opsManager *omv1.MongoDBOpsManager, sts appsv1.StatefulSet, log *zap.SugaredLogger) error {
+func OpsManagerInKubernetes(ctx context.Context, memberCluster multicluster.MemberCluster, opsManager *omv1.MongoDBOpsManager, sts appsv1.StatefulSet, log *zap.SugaredLogger) (*appsv1.StatefulSet, error) {
 	set, err := enterprisests.CreateOrUpdateStatefulset(ctx, memberCluster.Client, opsManager.Namespace, log, &sts)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	_, port := opsManager.GetSchemePort()
 
 	namespacedName := kube.ObjectKey(opsManager.Namespace, set.Spec.ServiceName)
 	internalService := BuildService(namespacedName, opsManager, &set.Spec.ServiceName, nil, port, getInternalServiceDefinition(opsManager))
+	internalService.OwnerReferences = opsManager.OwnerReferenceForMemberCluster()
+	internalService.Spec.PublishNotReadyAddresses = false
 
 	// add queryable backup port to service
 	if opsManager.Spec.Backup.Enabled {
 		if err := addQueryableBackupPortToService(opsManager, &internalService, internalConnectivityPortName); err != nil {
-			return err
+			return nil, err
 		}
 	}
 
-	if err := mekoService.CreateOrUpdateService(ctx, memberCluster.Client, internalService); err != nil {
-		return err
+	if err := service.CreateOrUpdateService(ctx, memberCluster.Client, internalService); err != nil {
+		return nil, err
 	}
 
 	namespacedName = kube.ObjectKey(opsManager.Namespace, opsManager.ExternalSvcName())
 	if externalConnectivity := opsManager.GetExternalConnectivityConfigurationForMemberCluster(memberCluster.Name); externalConnectivity != nil {
 		svc := BuildService(namespacedName, opsManager, &set.Spec.ServiceName, nil, port, *externalConnectivity)
+		svc.OwnerReferences = opsManager.OwnerReferenceForMemberCluster()
+		svc.Spec.PublishNotReadyAddresses = false
 
 		// Need to create queryable backup service
 		if opsManager.Spec.Backup.Enabled {
 			if err := addQueryableBackupPortToService(opsManager, &svc, externalConnectivityPortName); err != nil {
-				return err
+				return nil, err
 			}
 		}
 
-		if err := mekoService.CreateOrUpdateService(ctx, memberCluster.Client, svc); err != nil {
-			return err
+		if err := service.CreateOrUpdateService(ctx, memberCluster.Client, svc); err != nil {
+			return nil, err
 		}
 	} else {
-		if err := mekoService.DeleteServiceIfItExists(ctx, memberCluster.Client, namespacedName); err != nil {
-			return err
+		if err := service.DeleteServiceIfItExists(ctx, memberCluster.Client, namespacedName); err != nil {
+			return nil, err
 		}
 	}
 
-	return nil
+	return set, nil
 }
 
 func getInternalServiceDefinition(opsManager *omv1.MongoDBOpsManager) omv1.MongoDBOpsManagerServiceDefinition {
@@ -452,7 +728,7 @@ func getInternalServiceDefinition(opsManager *omv1.MongoDBOpsManager) omv1.Mongo
 	// The Spec.InternalConnectivity field allows for explicitly configuring headless services
 	// and adding additional annotations to the service used for internal connectivity.
 	if opsManager.Spec.IsMultiCluster() {
-		serviceDefinition.ClusterIP = ptr.To("")
+		serviceDefinition.ClusterIP = new("")
 	}
 	return serviceDefinition
 }
@@ -501,7 +777,6 @@ func BuildService(namespacedName types.NamespacedName, owner v1.ObjectOwner, app
 	svcBuilder := service.Builder().
 		SetNamespace(namespacedName.Namespace).
 		SetName(namespacedName.Name).
-		SetOwnerReferences(kube.BaseOwnerReference(owner)).
 		SetLabels(svcLabels).
 		SetSelector(selectorLabels).
 		SetServiceType(mongoServiceDefinition.Type).
@@ -511,7 +786,7 @@ func BuildService(namespacedName types.NamespacedName, owner v1.ObjectOwner, app
 	switch serviceType {
 	case corev1.ServiceTypeNodePort:
 		// Service will have a NodePort
-		svcPort := corev1.ServicePort{TargetPort: intstr.FromInt(int(port)), Name: "mongodb"}
+		svcPort := corev1.ServicePort{TargetPort: intstr.FromInt32(port), Name: "mongodb"}
 		svcPort.NodePort = mongoServiceDefinition.Port
 		if mongoServiceDefinition.Port != 0 {
 			svcPort.Port = mongoServiceDefinition.Port
@@ -520,7 +795,7 @@ func BuildService(namespacedName types.NamespacedName, owner v1.ObjectOwner, app
 		}
 		svcBuilder.AddPort(&svcPort).SetClusterIP("")
 	case corev1.ServiceTypeLoadBalancer:
-		svcPort := corev1.ServicePort{TargetPort: intstr.FromInt(int(port)), Name: "mongodb"}
+		svcPort := corev1.ServicePort{TargetPort: intstr.FromInt32(port), Name: "mongodb"}
 		if mongoServiceDefinition.Port != 0 {
 			svcPort.Port = mongoServiceDefinition.Port
 		} else {

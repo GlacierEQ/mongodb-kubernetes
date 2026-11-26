@@ -1,7 +1,8 @@
-from typing import Optional
+from datetime import datetime, timezone
+from typing import Iterator, Optional
 
 import pymongo
-from kubetester import create_or_update_secret, read_secret
+from kubetester import create_or_update_secret, read_secret, run_periodically, try_load
 from kubetester.awss3client import AwsS3Client
 from kubetester.certs import create_tls_certs
 from kubetester.kmip import KMIPDeployment
@@ -15,11 +16,7 @@ from kubetester.phase import Phase
 from pymongo import ReadPreference
 from pytest import fixture, mark
 from tests.conftest import is_multi_cluster
-from tests.opsmanager.om_ops_manager_backup import (
-    S3_SECRET_NAME,
-    create_aws_secret,
-    create_s3_bucket,
-)
+from tests.opsmanager.om_ops_manager_backup import S3_SECRET_NAME, create_aws_secret, create_s3_bucket
 from tests.opsmanager.withMonitoredAppDB.conftest import enable_multi_cluster_deployment
 
 TEST_DATA = {"_id": "unique_id", "name": "John", "address": "Highway 37", "age": 30}
@@ -35,13 +32,13 @@ def kmip(issuer, issuer_ca_configmap, namespace: str) -> KMIPDeployment:
 
 
 @fixture(scope="module")
-def s3_bucket(aws_s3_client: AwsS3Client, namespace: str) -> str:
+def s3_bucket(aws_s3_client: AwsS3Client, namespace: str) -> Iterator[str]:
     create_aws_secret(aws_s3_client, S3_SECRET_NAME, namespace)
     yield from create_s3_bucket(aws_s3_client, bucket_prefix="test-s3-bucket")
 
 
 @fixture(scope="module")
-def oplog_s3_bucket(aws_s3_client: AwsS3Client, namespace: str) -> str:
+def oplog_s3_bucket(aws_s3_client: AwsS3Client, namespace: str) -> Iterator[str]:
     create_aws_secret(aws_s3_client, OPLOG_SECRET_NAME, namespace)
     yield from create_s3_bucket(aws_s3_client, bucket_prefix="test-s3-bucket-oplog")
 
@@ -79,7 +76,7 @@ def ops_manager(
     if is_multi_cluster():
         enable_multi_cluster_deployment(resource)
 
-    resource.update()
+    try_load(resource)
     return resource
 
 
@@ -102,7 +99,8 @@ def mdb_latest(
     resource.set_version(ensure_ent_version(custom_mdb_version))
     resource.configure_backup(mode="enabled")
 
-    return resource.update()
+    try_load(resource)
+    return resource
 
 
 @fixture(scope="module")
@@ -146,6 +144,7 @@ class TestOpsManagerCreation:
         kmip.status().assert_is_running()
 
     def test_create_om(self, ops_manager: MongoDBOpsManager):
+        ops_manager.update()
         ops_manager.om_status().assert_reaches_phase(Phase.Running, timeout=900)
         ops_manager.appdb_status().assert_reaches_phase(Phase.Running, timeout=600)
         ops_manager.backup_status().assert_reaches_phase(Phase.Pending)
@@ -156,6 +155,7 @@ class TestOpsManagerCreation:
     def test_mdbs_created(self, mdb_latest: MongoDB, ops_manager: MongoDBOpsManager):
         # Once MDB is created, the OpsManager will be redeployed which may cause HTTP errors.
         # This is required to mount new secrets for KMIP. Having said that, we also need longer timeout.
+        mdb_latest.update()
         mdb_latest.assert_reaches_phase(Phase.Running, timeout=1800, ignore_errors=True)
         ops_manager.om_status().assert_reaches_phase(Phase.Running)
 
@@ -177,3 +177,50 @@ class TestBackupForMongodb:
         cluster_id = mdb_latest_project.get_backup_cluster_id(expected_config_count=1)
         snapshots = mdb_latest_project.api_get_snapshots(cluster_id)
         assert snapshots[0]["parts"][0]["encryptionEnabled"]
+
+    def test_rotate_kmip_master_key(
+        self, mdb_latest: MongoDB, mdb_latest_project: OMTester, mdb_latest_test_collection
+    ):
+        mdb_latest_project.wait_agents_ready()
+        config = mdb_latest_project.api_get_automation_config()
+        mongods = [process for process in config["processes"] if process["processType"] == "mongod"]
+        assert len(mongods) == mdb_latest["spec"]["members"]
+        names = {process["name"] for process in mongods}
+        rotation_request = datetime.now(timezone.utc).replace(microsecond=0)
+        for process in mongods:
+            process["lastKmipMasterKeyRotation"] = rotation_request.isoformat().replace("+00:00", "Z")
+        mdb_latest_project.api_put_automation_config(config)
+
+        # The status API can still report the goal from before the PUT.
+        def rotation_goal_reached():
+            status: dict = mdb_latest_project.api_get_automation_status()
+            goal = status.get("goalVersion")
+            if goal is None or goal <= config["version"]:
+                return False
+            pending = names - {
+                process["name"]
+                for process in status.get("processes", [])
+                if process.get("lastGoalVersionAchieved") == goal
+            }
+            return not pending, f"members still rotating: {pending}"
+
+        run_periodically(rotation_goal_reached, timeout=1800, sleep_time=10, msg="KMIP master key rotation")
+
+        mdb_latest.assert_reaches_phase(Phase.Running, timeout=900)
+        status = mdb_latest.tester().client.admin.command("replSetGetStatus", read_preference=ReadPreference.PRIMARY)
+        members = status["members"]
+        assert len(members) == len(mongods)
+        assert any(member["stateStr"] == "PRIMARY" for member in members)
+        for member in members:
+            assert member["health"] == 1, f"{member['name']} is not healthy"
+            # ponytail: The Agent writes this unreplicated note only after restarting the member.
+            # The recorded value is the requested timestamp, or the later instant at which the Agent rotated the key.
+            with pymongo.MongoClient(
+                member["name"], directConnection=True, serverSelectionTimeoutMS=120000, tz_aware=True
+            ) as client:
+                note = client.local.clustermanager.find_one()
+            assert note, member["name"]
+            recorded = note.get("lastKmipMasterKeyRotation")
+            assert recorded is not None and recorded >= rotation_request, f"{member['name']}: {recorded}"
+
+        assert mdb_latest_test_collection.find_one({"_id": TEST_DATA["_id"]}) == TEST_DATA

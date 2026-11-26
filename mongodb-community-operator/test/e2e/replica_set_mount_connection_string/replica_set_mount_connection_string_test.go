@@ -1,3 +1,5 @@
+//go:build community_e2e
+
 package replica_set_mount_connection_string
 
 import (
@@ -37,12 +39,25 @@ func createPythonTestPod(idx int, namespace, secretName, secretKey string) corev
 		},
 		Spec: corev1.PodSpec{
 			RestartPolicy: corev1.RestartPolicyNever,
+			SecurityContext: &corev1.PodSecurityContext{
+				RunAsNonRoot: new(true),
+				RunAsUser:    new(int64(2000)),
+				SeccompProfile: &corev1.SeccompProfile{
+					Type: corev1.SeccompProfileTypeRuntimeDefault,
+				},
+			},
 			Containers: []corev1.Container{
 				{
 					Name:       "python-app",
 					Image:      "quay.io/mongodb/mongodb-kubernetes-operator-test-app:1.0.0",
 					Command:    []string{"python", "main.py"},
 					WorkingDir: "/app",
+					SecurityContext: &corev1.SecurityContext{
+						AllowPrivilegeEscalation: new(false),
+						Capabilities: &corev1.Capabilities{
+							Drop: []corev1.Capability{"ALL"},
+						},
+					},
 					Env: []corev1.EnvVar{
 						{
 							Name: "CONNECTION_STRING",

@@ -15,26 +15,26 @@ import (
 	apiErrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-	v1 "github.com/mongodb/mongodb-kubernetes/api/v1"
-	mdbv1 "github.com/mongodb/mongodb-kubernetes/api/v1/mdb"
-	omv1 "github.com/mongodb/mongodb-kubernetes/api/v1/om"
+	v1 "github.com/mongodb/mongodb-kubernetes/api/mongodb/v1"
+	mdbv1 "github.com/mongodb/mongodb-kubernetes/api/mongodb/v1/mdb"
+	omv1 "github.com/mongodb/mongodb-kubernetes/api/mongodb/v1/om"
 	"github.com/mongodb/mongodb-kubernetes/controllers/operator/certs"
 	enterprisepem "github.com/mongodb/mongodb-kubernetes/controllers/operator/pem"
 	"github.com/mongodb/mongodb-kubernetes/controllers/operator/secrets"
-	"github.com/mongodb/mongodb-kubernetes/mongodb-community-operator/api/v1/common"
-	kubernetesClient "github.com/mongodb/mongodb-kubernetes/mongodb-community-operator/pkg/kube/client"
-	"github.com/mongodb/mongodb-kubernetes/mongodb-community-operator/pkg/kube/container"
-	"github.com/mongodb/mongodb-kubernetes/mongodb-community-operator/pkg/kube/lifecycle"
-	"github.com/mongodb/mongodb-kubernetes/mongodb-community-operator/pkg/kube/podtemplatespec"
-	"github.com/mongodb/mongodb-kubernetes/mongodb-community-operator/pkg/kube/probes"
-	"github.com/mongodb/mongodb-kubernetes/mongodb-community-operator/pkg/kube/secret"
-	"github.com/mongodb/mongodb-kubernetes/mongodb-community-operator/pkg/util/merge"
+	"github.com/mongodb/mongodb-kubernetes/pkg/handler"
 	"github.com/mongodb/mongodb-kubernetes/pkg/kube"
+	kubernetesClient "github.com/mongodb/mongodb-kubernetes/pkg/kube/client"
+	"github.com/mongodb/mongodb-kubernetes/pkg/kube/container"
+	"github.com/mongodb/mongodb-kubernetes/pkg/kube/lifecycle"
+	"github.com/mongodb/mongodb-kubernetes/pkg/kube/podtemplatespec"
+	"github.com/mongodb/mongodb-kubernetes/pkg/kube/probes"
+	"github.com/mongodb/mongodb-kubernetes/pkg/kube/secret"
 	"github.com/mongodb/mongodb-kubernetes/pkg/multicluster"
 	"github.com/mongodb/mongodb-kubernetes/pkg/statefulset"
 	"github.com/mongodb/mongodb-kubernetes/pkg/util"
 	"github.com/mongodb/mongodb-kubernetes/pkg/util/architectures"
 	"github.com/mongodb/mongodb-kubernetes/pkg/util/env"
+	"github.com/mongodb/mongodb-kubernetes/pkg/util/merge"
 	"github.com/mongodb/mongodb-kubernetes/pkg/vault"
 )
 
@@ -62,6 +62,7 @@ type OpsManagerStatefulSetOptions struct {
 	Namespace                    string
 	OwnerName                    string
 	ServicePort                  int
+	Scheme                       corev1.URIScheme
 	QueryableBackupPemSecretName string
 	StatefulSetSpecOverride      *appsv1.StatefulSetSpec
 	VaultConfig                  vault.VaultConfiguration
@@ -70,9 +71,10 @@ type OpsManagerStatefulSetOptions struct {
 	kmip                         *KmipConfiguration
 	DebugPort                    int32
 	// backup daemon only
-	HeadDbPersistenceConfig *common.PersistenceConfig
+	HeadDbPersistenceConfig *v1.PersistenceConfig
 	Annotations             map[string]string
 	LoggingConfiguration    *omv1.Logging
+	DefaultArchitecture     architectures.DefaultArchitecture
 }
 
 type KmipClientConfiguration struct {
@@ -176,6 +178,18 @@ func WithDebugPort(port int32) func(opts *OpsManagerStatefulSetOptions) {
 	}
 }
 
+func WithOMDefaultArchitecture(defaultArchitecture architectures.DefaultArchitecture) func(opts *OpsManagerStatefulSetOptions) {
+	return func(opts *OpsManagerStatefulSetOptions) {
+		opts.DefaultArchitecture = defaultArchitecture
+	}
+}
+
+func WithAppDBTLSCAConfigMapName(name string) func(opts *OpsManagerStatefulSetOptions) {
+	return func(opts *OpsManagerStatefulSetOptions) {
+		opts.AppDBTlsCAConfigMapName = name
+	}
+}
+
 // updateHTTPSCertSecret updates the fields for the OpsManager HTTPS certificate in case the provided secret is of type kubernetes.io/tls.
 func (opts *OpsManagerStatefulSetOptions) updateHTTPSCertSecret(ctx context.Context, centralClusterSecretClient secrets.SecretClient, memberCluster multicluster.MemberCluster, ownerReferences []metav1.OwnerReference, log *zap.SugaredLogger) error {
 	// Return immediately if no Certificate is provided
@@ -235,7 +249,8 @@ func OpsManagerStatefulSet(ctx context.Context, centralClusterSecretClient secre
 	opts := opsManagerOptions(memberCluster, additionalOpts...)(opsManager)
 
 	opts.Annotations = opsManager.Annotations
-	if err := opts.updateHTTPSCertSecret(ctx, centralClusterSecretClient, memberCluster, opsManager.OwnerReferences, log); err != nil {
+
+	if err := opts.updateHTTPSCertSecret(ctx, centralClusterSecretClient, memberCluster, opsManager.OwnerReferenceForMemberCluster(), log); err != nil {
 		return appsv1.StatefulSet{}, err
 	}
 
@@ -252,6 +267,9 @@ func OpsManagerStatefulSet(ctx context.Context, centralClusterSecretClient secre
 	opts.LoggingConfiguration = opsManager.Spec.Logging
 
 	omSts := statefulset.New(opsManagerStatefulSetFunc(opts))
+	if opsManager.Spec.IsMultiCluster() {
+		omSts.Annotations = merge.StringToStringMap(omSts.Annotations, handler.MultiClusterStatefulSetAnnotations(opsManager.Name))
+	}
 	var err error
 	if opts.StatefulSetSpecOverride != nil {
 		omSts.Spec = merge.StatefulSetSpecs(omSts.Spec, *opts.StatefulSetSpecOverride)
@@ -268,15 +286,19 @@ func OpsManagerStatefulSet(ctx context.Context, centralClusterSecretClient secre
 // getSharedOpsManagerOptions returns the options that are shared between both the OpsManager
 // and BackupDaemon StatefulSets
 func getSharedOpsManagerOptions(opsManager *omv1.MongoDBOpsManager) OpsManagerStatefulSetOptions {
+	// The scheme is shared, but the port is not: opsManagerOptions takes it from GetSchemePort
+	// while backupOptions overrides it with BackupDaemonServicePort.
+	scheme, _ := opsManager.GetSchemePort()
+
 	return OpsManagerStatefulSetOptions{
-		OwnerReference:          kube.BaseOwnerReference(opsManager),
-		OwnerName:               opsManager.Name,
-		HTTPSCertSecretName:     opsManager.TLSCertificateSecretName(),
-		AppDBTlsCAConfigMapName: opsManager.Spec.AppDB.GetCAConfigMapName(),
-		EnvVars:                 opsManagerConfigurationToEnvVars(opsManager),
-		Namespace:               opsManager.Namespace,
-		Labels:                  opsManager.Labels,
-		StsLabels:               opsManager.GetOwnerLabels(),
+		OwnerReference:      opsManager.OwnerReferenceForMemberCluster(),
+		OwnerName:           opsManager.Name,
+		HTTPSCertSecretName: opsManager.TLSCertificateSecretName(),
+		EnvVars:             opsManagerConfigurationToEnvVars(opsManager),
+		Namespace:           opsManager.Namespace,
+		Labels:              opsManager.Labels,
+		StsLabels:           opsManager.GetOwnerLabels(),
+		Scheme:              scheme,
 	}
 }
 
@@ -324,9 +346,9 @@ func opsManagerStatefulSetFunc(opts OpsManagerStatefulSetOptions) statefulset.Mo
 						configureContainerSecurityContext,
 						container.WithCommand([]string{"/opt/scripts/docker-entry-point.sh"}),
 						container.WithName(util.OpsManagerContainerName),
-						container.WithLivenessProbe(opsManagerLivenessProbe()),
-						container.WithStartupProbe(opsManagerStartupProbe()),
-						container.WithReadinessProbe(opsManagerReadinessProbe()),
+						container.WithLivenessProbe(opsManagerLivenessProbe(opts.Scheme, opts.ServicePort)),
+						container.WithStartupProbe(opsManagerStartupProbe(opts.Scheme, opts.ServicePort)),
+						container.WithReadinessProbe(opsManagerReadinessProbe(opts.Scheme, opts.ServicePort)),
 						container.WithLifecycle(buildOpsManagerLifecycle()),
 						container.WithEnvs(corev1.EnvVar{Name: "ENABLE_IRP", Value: "true"}),
 					),
@@ -348,7 +370,7 @@ func backupAndOpsManagerSharedConfiguration(opts OpsManagerStatefulSetOptions) s
 
 	var omVolumes []corev1.Volume
 
-	if !architectures.IsRunningStaticArchitecture(opts.Annotations) {
+	if !architectures.IsRunningStaticArchitecture(opts.Annotations, opts.DefaultArchitecture) {
 		omScriptsVolume := statefulset.CreateVolumeFromEmptyDir("ops-manager-scripts")
 		omVolumes = append(omVolumes, omScriptsVolume)
 		omScriptsVolumeMount := buildOmScriptsVolumeMount(true)
@@ -443,7 +465,7 @@ func backupAndOpsManagerSharedConfiguration(opts OpsManagerStatefulSetOptions) s
 
 	initContainerMod := podtemplatespec.NOOP()
 
-	if !architectures.IsRunningStaticArchitecture(opts.Annotations) {
+	if !architectures.IsRunningStaticArchitecture(opts.Annotations, opts.DefaultArchitecture) {
 		initContainerMod = podtemplatespec.WithInitContainerByIndex(0,
 			buildOpsManagerAndBackupInitContainer(opts.InitOpsManagerImage),
 		)
@@ -527,7 +549,7 @@ func kmipEnvVars(opts OpsManagerStatefulSetOptions) []corev1.EnvVar {
 
 // opsManagerReadinessProbe creates the readiness probe.
 // Note on 'PeriodSeconds': /monitor/health is a super lightweight method not doing any IO so we can make it more often.
-func opsManagerReadinessProbe() probes.Modification {
+func opsManagerReadinessProbe(scheme corev1.URIScheme, port int) probes.Modification {
 	return probes.Apply(
 		probes.WithInitialDelaySeconds(5),
 		probes.WithTimeoutSeconds(5),
@@ -535,13 +557,13 @@ func opsManagerReadinessProbe() probes.Modification {
 		probes.WithSuccessThreshold(1),
 		probes.WithFailureThreshold(12),
 		probes.WithHandler(corev1.ProbeHandler{
-			HTTPGet: &corev1.HTTPGetAction{Scheme: corev1.URISchemeHTTP, Port: intstr.FromInt(8080), Path: "/monitor/health"},
+			HTTPGet: &corev1.HTTPGetAction{Scheme: scheme, Port: intstr.FromInt(port), Path: "/monitor/health"},
 		}),
 	)
 }
 
 // opsManagerLivenessProbe creates the liveness probe.
-func opsManagerLivenessProbe() probes.Modification {
+func opsManagerLivenessProbe(scheme corev1.URIScheme, port int) probes.Modification {
 	return probes.Apply(
 		probes.WithInitialDelaySeconds(10),
 		probes.WithTimeoutSeconds(10),
@@ -549,13 +571,13 @@ func opsManagerLivenessProbe() probes.Modification {
 		probes.WithSuccessThreshold(1),
 		probes.WithFailureThreshold(24),
 		probes.WithHandler(corev1.ProbeHandler{
-			HTTPGet: &corev1.HTTPGetAction{Scheme: corev1.URISchemeHTTP, Port: intstr.FromInt(8080), Path: "/monitor/health"},
+			HTTPGet: &corev1.HTTPGetAction{Scheme: scheme, Port: intstr.FromInt(port), Path: "/monitor/health"},
 		}),
 	)
 }
 
 // opsManagerStartupProbe creates the startup probe.
-func opsManagerStartupProbe() probes.Modification {
+func opsManagerStartupProbe(scheme corev1.URIScheme, port int) probes.Modification {
 	return probes.Apply(
 		probes.WithInitialDelaySeconds(1),
 		probes.WithTimeoutSeconds(10),
@@ -563,7 +585,7 @@ func opsManagerStartupProbe() probes.Modification {
 		probes.WithSuccessThreshold(1),
 		probes.WithFailureThreshold(30),
 		probes.WithHandler(corev1.ProbeHandler{
-			HTTPGet: &corev1.HTTPGetAction{Scheme: corev1.URISchemeHTTP, Port: intstr.FromInt(8080), Path: "/monitor/health"},
+			HTTPGet: &corev1.HTTPGetAction{Scheme: scheme, Port: intstr.FromInt(port), Path: "/monitor/health"},
 		}),
 	)
 }
@@ -660,11 +682,13 @@ func opsManagerConfigurationToEnvVars(m *omv1.MongoDBOpsManager) []corev1.EnvVar
 	return envVars
 }
 
-func hasReleasesVolumeMount(opts OpsManagerStatefulSetOptions) bool {
+// hasVolumeMount checks if the user has provided a custom volume mount for the given path.
+// This allows users to override default emptyDir mounts with their own PVCs.
+func hasVolumeMount(opts OpsManagerStatefulSetOptions, mountPath string) bool {
 	if opts.StatefulSetSpecOverride != nil {
 		for _, c := range opts.StatefulSetSpecOverride.Template.Spec.Containers {
 			for _, vm := range c.VolumeMounts {
-				if vm.MountPath == util.OpsManagerPvcMountDownloads {
+				if vm.MountPath == mountPath {
 					return true
 				}
 			}
@@ -676,10 +700,20 @@ func hasReleasesVolumeMount(opts OpsManagerStatefulSetOptions) bool {
 func getNonPersistentOpsManagerVolumeMounts(volumes []corev1.Volume, volumeMounts []corev1.VolumeMount, opts OpsManagerStatefulSetOptions) ([]corev1.Volume, []corev1.VolumeMount) {
 	volumes = append(volumes, statefulset.CreateVolumeFromEmptyDir(util.OpsManagerPvcNameData))
 
-	volumeMounts = append(volumeMounts, statefulset.CreateVolumeMount(util.OpsManagerPvcNameData, util.PvcMountPathTmp, statefulset.WithSubPath(util.PvcNameTmp)))
-	volumeMounts = append(volumeMounts, statefulset.CreateVolumeMount(util.OpsManagerPvcNameData, util.OpsManagerPvcMountPathTmp, statefulset.WithSubPath(util.OpsManagerPvcNameTmp)))
-	volumeMounts = append(volumeMounts, statefulset.CreateVolumeMount(util.OpsManagerPvcNameData, util.OpsManagerPvcMountPathLogs, statefulset.WithSubPath(util.OpsManagerPvcNameLogs)))
-	volumeMounts = append(volumeMounts, statefulset.CreateVolumeMount(util.OpsManagerPvcNameData, util.OpsManagerPvcMountPathEtc, statefulset.WithSubPath(util.OpsManagerPvcNameEtc)))
+	// Mount default emptyDir paths only if user hasn't provided custom overrides.
+	// This allows users to use their own PVCs for any of these paths.
+	if !hasVolumeMount(opts, util.PvcMountPathTmp) {
+		volumeMounts = append(volumeMounts, statefulset.CreateVolumeMount(util.OpsManagerPvcNameData, util.PvcMountPathTmp, statefulset.WithSubPath(util.PvcNameTmp)))
+	}
+	if !hasVolumeMount(opts, util.OpsManagerPvcMountPathTmp) {
+		volumeMounts = append(volumeMounts, statefulset.CreateVolumeMount(util.OpsManagerPvcNameData, util.OpsManagerPvcMountPathTmp, statefulset.WithSubPath(util.OpsManagerPvcNameTmp)))
+	}
+	if !hasVolumeMount(opts, util.OpsManagerPvcMountPathLogs) {
+		volumeMounts = append(volumeMounts, statefulset.CreateVolumeMount(util.OpsManagerPvcNameData, util.OpsManagerPvcMountPathLogs, statefulset.WithSubPath(util.OpsManagerPvcNameLogs)))
+	}
+	if !hasVolumeMount(opts, util.OpsManagerPvcMountPathEtc) {
+		volumeMounts = append(volumeMounts, statefulset.CreateVolumeMount(util.OpsManagerPvcNameData, util.OpsManagerPvcMountPathEtc, statefulset.WithSubPath(util.OpsManagerPvcNameEtc)))
+	}
 
 	if opts.LoggingConfiguration != nil && opts.LoggingConfiguration.LogBackRef != nil {
 		volumes = append(volumes, statefulset.CreateVolumeFromConfigMap(util.OpsManagerPvcLogBackNameVolume, opts.LoggingConfiguration.LogBackRef.Name))
@@ -691,13 +725,13 @@ func getNonPersistentOpsManagerVolumeMounts(volumes []corev1.Volume, volumeMount
 		volumeMounts = append(volumeMounts, statefulset.CreateVolumeMount(util.OpsManagerPvcLogBackAccessNameVolume, util.OpsManagerPvcLogbackAccessMountPath, statefulset.WithSubPath(util.OpsManagerPvcLogbackAccessSubPath)))
 	}
 
-	// This content is used by the Ops Manager to download mongodbs. Mount it only if there's no downloads override (like in om_localmode-multiple-pv.yaml for example)
-	if !hasReleasesVolumeMount(opts) {
+	if !hasVolumeMount(opts, util.OpsManagerPvcMountDownloads) {
 		volumeMounts = append(volumeMounts, statefulset.CreateVolumeMount(util.OpsManagerPvcNameData, util.OpsManagerPvcMountDownloads, statefulset.WithSubPath(util.OpsManagerPvcNameDownloads)))
 	}
 
-	// This content is populated by the docker-entry-point.sh. It's being copied from conf-template
-	volumeMounts = append(volumeMounts, statefulset.CreateVolumeMount(util.OpsManagerPvcNameData, util.OpsManagerPvcMountPathConf, statefulset.WithSubPath(util.OpsManagerPvcNameConf)))
+	if !hasVolumeMount(opts, util.OpsManagerPvcMountPathConf) {
+		volumeMounts = append(volumeMounts, statefulset.CreateVolumeMount(util.OpsManagerPvcNameData, util.OpsManagerPvcMountPathConf, statefulset.WithSubPath(util.OpsManagerPvcNameConf)))
+	}
 
 	return volumes, volumeMounts
 }

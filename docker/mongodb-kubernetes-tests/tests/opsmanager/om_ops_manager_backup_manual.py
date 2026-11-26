@@ -8,8 +8,8 @@ This is a companion test for docs/investigation/pod-is-killed-while-agent-restor
 
 from typing import Dict, Optional
 
-from kubetester import create_or_update_secret, get_default_storage_class
-from kubetester.awss3client import AwsS3Client, s3_endpoint
+from kubetester import create_or_update_secret, get_default_storage_class, try_load
+from kubetester.awss3client import AwsS3Client, e2e_bucket_name, s3_endpoint
 from kubetester.kubetester import KubernetesTester, ensure_ent_version
 from kubetester.kubetester import fixture as yaml_fixture
 from kubetester.mongodb import MongoDB
@@ -33,7 +33,6 @@ def new_om_s3_store(
     mdb: MongoDB,
     s3_id: str,
     s3_bucket_name: str,
-    aws_s3_client: AwsS3Client,
     assignment_enabled: bool = True,
     path_style_access_enabled: bool = True,
     user_name: Optional[str] = None,
@@ -45,8 +44,6 @@ def new_om_s3_store(
         "pathStyleAccessEnabled": path_style_access_enabled,
         "s3BucketEndpoint": s3_endpoint(AWS_REGION),
         "s3BucketName": s3_bucket_name,
-        "awsAccessKey": aws_s3_client.aws_access_key,
-        "awsSecretKey": aws_s3_client.aws_secret_access_key,
         "assignmentEnabled": assignment_enabled,
     }
 
@@ -86,7 +83,7 @@ def create_aws_secret(aws_s3_client, secret_name: str, namespace: str):
 
 def create_s3_bucket(aws_s3_client, bucket_prefix: str = "test-bucket-"):
     """creates a s3 bucket and a s3 config"""
-    bucket_prefix = KubernetesTester.random_k8s_name(bucket_prefix)
+    bucket_prefix = e2e_bucket_name(bucket_prefix)
     aws_s3_client.create_s3_bucket(bucket_prefix)
     print("Created S3 bucket", bucket_prefix)
 
@@ -114,7 +111,7 @@ def ops_manager(
     if is_multi_cluster():
         enable_multi_cluster_deployment(resource)
 
-    resource.update()
+    try_load(resource)
     return resource
 
 
@@ -129,7 +126,8 @@ def oplog_replica_set(ops_manager, namespace, custom_mdb_version: str) -> MongoD
 
     resource["spec"]["security"] = {"authentication": {"enabled": True, "modes": ["SCRAM"]}}
 
-    return resource.create()
+    try_load(resource)
+    return resource
 
 
 @fixture(scope="module")
@@ -140,7 +138,8 @@ def s3_replica_set(ops_manager, namespace) -> MongoDB:
         name=S3_RS_NAME,
     ).configure(ops_manager, "s3metadata")
 
-    return resource.create()
+    try_load(resource)
+    return resource
 
 
 @fixture(scope="module")
@@ -151,7 +150,8 @@ def blockstore_replica_set(ops_manager, namespace, custom_mdb_version: str) -> M
         name=BLOCKSTORE_RS_NAME,
     ).configure(ops_manager, "blockstore")
     resource.set_version(custom_mdb_version)
-    return resource.create()
+    try_load(resource)
+    return resource
 
 
 @fixture(scope="module")
@@ -169,7 +169,8 @@ def blockstore_user(namespace, blockstore_replica_set: MongoDB) -> MongoDBUser:
         },
     )
 
-    yield resource.create()
+    try_load(resource)
+    return resource
 
 
 @fixture(scope="module")
@@ -193,7 +194,8 @@ def oplog_user(namespace, oplog_replica_set: MongoDB) -> MongoDBUser:
         },
     )
 
-    yield resource.create()
+    try_load(resource)
+    return resource
 
 
 @mark.e2e_om_ops_manager_backup_manual
@@ -207,6 +209,7 @@ class TestOpsManagerCreation:
 
     def test_create_om(self, ops_manager: MongoDBOpsManager):
         """creates a s3 bucket, s3 config and an OM resource (waits until Backup gets to Pending state)"""
+        ops_manager.update()
         ops_manager.backup_status().assert_reaches_phase(
             Phase.Pending,
             msg_regexp="The MongoDB object .+ doesn't exist",
@@ -323,7 +326,8 @@ class TestBackupForMongodb:
         ]
 
         resource.configure_backup(mode="disabled")
-        return resource.create()
+        try_load(resource)
+        return resource
 
     @fixture(scope="class")
     def mdb_non_fixed(self, ops_manager: MongoDBOpsManager, namespace, custom_mdb_version: str):
@@ -355,10 +359,13 @@ class TestBackupForMongodb:
         ]
 
         resource.configure_backup(mode="disabled")
-        return resource.create()
+        try_load(resource)
+        return resource
 
     def test_mdbs_created(self, mdb_latest: MongoDB, mdb_non_fixed: MongoDB):
+        mdb_latest.update()
         mdb_latest.assert_reaches_phase(Phase.Running)
+        mdb_non_fixed.update()
         mdb_non_fixed.assert_reaches_phase(Phase.Running)
 
     def test_mdbs_enable_backup(self, mdb_latest: MongoDB, mdb_non_fixed: MongoDB):

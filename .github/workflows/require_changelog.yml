@@ -3,7 +3,7 @@ on:
   pull_request:
     branches:
       - master
-      - release-*
+      - release-v*
     types:
       - opened
       - synchronize
@@ -19,7 +19,7 @@ jobs:
       contents: read
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: '0'
       - name: Switch to root context
@@ -30,7 +30,7 @@ jobs:
       - name: Setup host
         uses: ./.github/actions/setup-ubuntu-host
         with:
-          python-version: ${{ env.PYTHON_VERSION }}
+          python-version: '${{ vars.PYTHON_VERSION }}'
       - name: Check if changelog entry file was added in this PR
         run: |
           set -o pipefail

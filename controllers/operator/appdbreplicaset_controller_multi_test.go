@@ -12,15 +12,18 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apiErrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-	mdbv1 "github.com/mongodb/mongodb-kubernetes/api/v1/mdb"
-	omv1 "github.com/mongodb/mongodb-kubernetes/api/v1/om"
+	v1 "github.com/mongodb/mongodb-kubernetes/api/mongodb/v1"
+	mdbv1 "github.com/mongodb/mongodb-kubernetes/api/mongodb/v1/mdb"
+	omv1 "github.com/mongodb/mongodb-kubernetes/api/mongodb/v1/om"
+	"github.com/mongodb/mongodb-kubernetes/api/mongodb/v1/status"
 	"github.com/mongodb/mongodb-kubernetes/controllers/om"
 	"github.com/mongodb/mongodb-kubernetes/controllers/om/host"
 	"github.com/mongodb/mongodb-kubernetes/controllers/operator/create"
@@ -28,15 +31,16 @@ import (
 	enterprisepem "github.com/mongodb/mongodb-kubernetes/controllers/operator/pem"
 	"github.com/mongodb/mongodb-kubernetes/controllers/operator/secrets"
 	"github.com/mongodb/mongodb-kubernetes/controllers/operator/workflow"
-	"github.com/mongodb/mongodb-kubernetes/mongodb-community-operator/api/v1/common"
-	"github.com/mongodb/mongodb-kubernetes/mongodb-community-operator/pkg/automationconfig"
-	"github.com/mongodb/mongodb-kubernetes/mongodb-community-operator/pkg/kube/annotations"
-	"github.com/mongodb/mongodb-kubernetes/mongodb-community-operator/pkg/kube/configmap"
-	"github.com/mongodb/mongodb-kubernetes/mongodb-community-operator/pkg/kube/secret"
+	"github.com/mongodb/mongodb-kubernetes/pkg/automationconfig"
 	"github.com/mongodb/mongodb-kubernetes/pkg/dns"
 	"github.com/mongodb/mongodb-kubernetes/pkg/kube"
+	"github.com/mongodb/mongodb-kubernetes/pkg/kube/annotations"
+	kubernetesClient "github.com/mongodb/mongodb-kubernetes/pkg/kube/client"
+	"github.com/mongodb/mongodb-kubernetes/pkg/kube/configmap"
+	"github.com/mongodb/mongodb-kubernetes/pkg/kube/secret"
 	"github.com/mongodb/mongodb-kubernetes/pkg/multicluster"
 	"github.com/mongodb/mongodb-kubernetes/pkg/util"
+	"github.com/mongodb/mongodb-kubernetes/pkg/util/architectures"
 )
 
 const opsManagerUserPassword = "MBPYfkAj5ZM0l9uw6C7ggw" //nolint
@@ -70,7 +74,7 @@ func TestAppDB_MultiCluster(t *testing.T) {
 		})
 
 	opsManager := builder.Build()
-	appdb := opsManager.Spec.AppDB
+	appdb := *opsManager.Spec.AppDB
 	kubeClient, omConnectionFactory := mock.NewDefaultFakeClient(opsManager)
 	memberClusterMap := getFakeMultiClusterMapWithClusters(clusters[1:], omConnectionFactory)
 
@@ -87,14 +91,14 @@ func TestAppDB_MultiCluster(t *testing.T) {
 	reconcileResult, err := reconciler.ReconcileAppDB(ctx, opsManager)
 	require.NoError(t, err)
 	// requeue is true to add monitoring
-	assert.True(t, reconcileResult.Requeue)
+	assert.True(t, reconcileResult.RequeueAfter > 0)
 
 	centralClusterChecks := newClusterChecks(t, centralClusterName, -1, opsManager.Namespace, kubeClient)
 	// secrets and config maps created by the operator shouldn't be created in central cluster
 	centralClusterChecks.checkSecretNotFound(ctx, appdb.AutomationConfigSecretName())
 	centralClusterChecks.checkConfigMapNotFound(ctx, appdb.AutomationConfigConfigMapName())
-	centralClusterChecks.checkSecretNotFound(ctx, appdb.MonitoringAutomationConfigSecretName())
-	centralClusterChecks.checkConfigMapNotFound(ctx, appdb.MonitoringAutomationConfigConfigMapName())
+	centralClusterChecks.checkSecretNotFound(ctx, monitoringAutomationConfigSecretName(&appdb))
+	centralClusterChecks.checkConfigMapNotFound(ctx, monitoringAutomationConfigConfigMapName(&appdb))
 	centralClusterChecks.checkSecretNotFound(ctx, pemSecretName)
 	centralClusterChecks.checkTLSCAConfigMap(ctx, caConfigMapName)
 	centralClusterChecks.checkConfigMapNotFound(ctx, appdb.ProjectIDConfigMapName())
@@ -103,15 +107,15 @@ func TestAppDB_MultiCluster(t *testing.T) {
 		memberClusterChecks := newClusterChecks(t, clusterSpecItem.ClusterName, clusterIdx, opsManager.Namespace, memberClusterMap[clusterSpecItem.ClusterName])
 		memberClusterChecks.checkAutomationConfigSecret(ctx, appdb.AutomationConfigSecretName())
 		memberClusterChecks.checkAutomationConfigConfigMap(ctx, appdb.AutomationConfigConfigMapName())
-		memberClusterChecks.checkAutomationConfigSecret(ctx, appdb.MonitoringAutomationConfigSecretName())
-		memberClusterChecks.checkAutomationConfigConfigMap(ctx, appdb.MonitoringAutomationConfigConfigMapName())
+		memberClusterChecks.checkSecretNotFound(ctx, monitoringAutomationConfigSecretName(&appdb))
+		memberClusterChecks.checkConfigMapNotFound(ctx, monitoringAutomationConfigConfigMapName(&appdb))
 		memberClusterChecks.checkTLSCAConfigMap(ctx, caConfigMapName)
 		// TLS secret should not be replicated, only PEM secret
 		memberClusterChecks.checkSecretNotFound(ctx, tlsCertSecretName)
 		memberClusterChecks.checkPEMSecret(ctx, pemSecretName, tlsSecretPemHash)
 
-		memberClusterChecks.checkStatefulSet(ctx, opsManager.Spec.AppDB.NameForCluster(reconciler.getMemberClusterIndex(clusterSpecItem.ClusterName)), clusterSpecItem.Members)
-		memberClusterChecks.checkPerPodServices(ctx, opsManager.Spec.AppDB.NameForCluster(reconciler.getMemberClusterIndex(clusterSpecItem.ClusterName)), clusterSpecItem.Members)
+		memberClusterChecks.checkStatefulSet(ctx, opsManager.Spec.AppDB.NameForCluster(reconciler.helper.getMemberClusterIndex(clusterSpecItem.ClusterName)), clusterSpecItem.Members)
+		memberClusterChecks.checkPerPodServices(ctx, opsManager.Spec.AppDB.NameForCluster(reconciler.helper.getMemberClusterIndex(clusterSpecItem.ClusterName)), clusterSpecItem.Members)
 	}
 
 	// OM API Key secret is required for enabling monitoring to OM
@@ -120,7 +124,6 @@ func TestAppDB_MultiCluster(t *testing.T) {
 	// reconcile to add monitoring
 	reconcileResult, err = reconciler.ReconcileAppDB(ctx, opsManager)
 	require.NoError(t, err)
-	require.False(t, reconcileResult.Requeue)
 
 	// monitoring here is configured, everything should be replicated
 
@@ -179,7 +182,7 @@ func TestAppDB_MultiCluster_AutomationConfig(t *testing.T) {
 	reconcileResult, err := reconciler.ReconcileAppDB(ctx, opsManager)
 	require.NoError(t, err)
 	// requeue is true to add monitoring
-	assert.True(t, reconcileResult.Requeue)
+	assert.True(t, reconcileResult.RequeueAfter > 0)
 
 	// OM API Key secret is required for enabling monitoring to OM
 	createOMAPIKeySecret(ctx, t, reconciler.SecretClient, opsManager)
@@ -189,7 +192,6 @@ func TestAppDB_MultiCluster_AutomationConfig(t *testing.T) {
 	require.NoError(t, err)
 	reconcileResult, err = reconciler.ReconcileAppDB(ctx, opsManager)
 	require.NoError(t, err)
-	require.False(t, reconcileResult.Requeue)
 
 	t.Run("check expected hostnames", func(t *testing.T) {
 		clusterSpecItems := mdbv1.ClusterSpecList{
@@ -213,6 +215,30 @@ func TestAppDB_MultiCluster_AutomationConfig(t *testing.T) {
 			"om-db-0-0",
 			"om-db-0-1",
 			"om-db-1-0",
+		}
+		reconcileAppDBForExpectedNumberOfTimesAndCheckExpectedProcesses(ctx, t, kubeClient, omConnectionFactory.GetConnectionFunc, opsManager, globalClusterMap, memberClusterName, clusterSpecItems, expectedHostnames, expectedProcessNames, 1, log)
+	})
+
+	t.Run("scale down second cluster to zero before removal", func(t *testing.T) {
+		clusterSpecItems := mdbv1.ClusterSpecList{
+			{
+				ClusterName: memberClusterName,
+				Members:     2,
+			},
+			{
+				ClusterName: memberClusterName2,
+				Members:     0,
+			},
+		}
+
+		expectedHostnames := []string{
+			"om-db-0-0-svc.ns.svc.cluster.local",
+			"om-db-0-1-svc.ns.svc.cluster.local",
+		}
+
+		expectedProcessNames := []string{
+			"om-db-0-0",
+			"om-db-0-1",
 		}
 		reconcileAppDBForExpectedNumberOfTimesAndCheckExpectedProcesses(ctx, t, kubeClient, omConnectionFactory.GetConnectionFunc, opsManager, globalClusterMap, memberClusterName, clusterSpecItems, expectedHostnames, expectedProcessNames, 1, log)
 	})
@@ -318,7 +344,7 @@ func TestAppDB_MultiCluster_AutomationConfig(t *testing.T) {
 		// nothing to be scaled
 		reconcileAppDBOnceAndCheckExpectedProcesses(ctx, t, kubeClient, omConnectionFactory.GetConnectionFunc, opsManager, globalMemberClusterMapWithoutCluster2, memberClusterName, clusterSpecItems, false, expectedHostnames, expectedProcessNames, log)
 
-		// memberClusterName2 is removed
+		// Scale "failed" second cluster down to zero before removal
 		clusterSpecItems = mdbv1.ClusterSpecList{
 			{
 				ClusterName: memberClusterName,
@@ -327,6 +353,10 @@ func TestAppDB_MultiCluster_AutomationConfig(t *testing.T) {
 			{
 				ClusterName: memberClusterName3,
 				Members:     1,
+			},
+			{
+				ClusterName: memberClusterName2,
+				Members:     0,
 			},
 		}
 
@@ -361,6 +391,33 @@ func TestAppDB_MultiCluster_AutomationConfig(t *testing.T) {
 
 		// the last process from memberClusterName2 should be removed
 		// this should be final reconcile
+		reconcileAppDBOnceAndCheckExpectedProcesses(ctx, t, kubeClient, omConnectionFactory.GetConnectionFunc, opsManager, globalMemberClusterMapWithoutCluster2, memberClusterName, clusterSpecItems, false, expectedHostnames, expectedProcessNames, log)
+
+		// memberClusterName2 is removed
+		clusterSpecItems = mdbv1.ClusterSpecList{
+			{
+				ClusterName: memberClusterName,
+				Members:     2,
+			},
+			{
+				ClusterName: memberClusterName3,
+				Members:     1,
+			},
+		}
+
+		expectedHostnames = []string{
+			"om-db-0-0-svc.ns.svc.cluster.local",
+			"om-db-0-1-svc.ns.svc.cluster.local",
+			"om-db-2-0-svc.ns.svc.cluster.local",
+		}
+
+		expectedProcessNames = []string{
+			"om-db-0-0",
+			"om-db-0-1",
+			"om-db-2-0",
+		}
+
+		// nothing to be scaled
 		reconcileAppDBOnceAndCheckExpectedProcesses(ctx, t, kubeClient, omConnectionFactory.GetConnectionFunc, opsManager, globalMemberClusterMapWithoutCluster2, memberClusterName, clusterSpecItems, false, expectedHostnames, expectedProcessNames, log)
 	})
 	t.Run("add second cluster back to check indexes are preserved with different clusterSpecItem order", func(t *testing.T) {
@@ -401,19 +458,20 @@ func TestAppDB_MultiCluster_AutomationConfig(t *testing.T) {
 }
 
 func assertExpectedHostnamesAndPreferred(t *testing.T, omConnection *om.MockedOmConnection, expectedHostnames []string) {
-	hosts, _ := omConnection.GetHosts()
+	ctx := t.Context()
+	hosts, _ := omConnection.GetHosts(ctx)
 	assert.Equal(t, expectedHostnames, util.Transform(hosts.Results, func(obj host.Host) string {
 		return obj.Hostname
 	}), "the AppDB hosts should have been added")
 
-	preferredHostnames, _ := omConnection.GetPreferredHostnames(omConnection.AgentAPIKey)
+	preferredHostnames, _ := omConnection.GetPreferredHostnames(ctx, omConnection.AgentAPIKey)
 	assert.Equal(t, expectedHostnames, util.Transform(preferredHostnames, func(obj om.PreferredHostname) string {
 		return obj.Value
 	}), "the AppDB preferred hostnames should have been added")
 }
 
 func assertExpectedProcesses(ctx context.Context, t *testing.T, memberClusterName string, reconciler *ReconcileAppDbReplicaSet, opsManager *omv1.MongoDBOpsManager, expectedHostnames []string, expectedProcessNames []string) {
-	ac, err := automationconfig.ReadFromSecret(ctx, reconciler.getMemberCluster(memberClusterName).SecretClient, types.NamespacedName{
+	ac, err := automationconfig.ReadFromSecret(ctx, reconciler.helper.getMemberCluster(memberClusterName).SecretClient, types.NamespacedName{
 		Namespace: opsManager.GetNamespace(),
 		Name:      opsManager.Spec.AppDB.AutomationConfigSecretName(),
 	})
@@ -452,7 +510,7 @@ func reconcileAppDBForExpectedNumberOfTimes(ctx context.Context, t *testing.T, k
 
 	var reconciler *ReconcileAppDbReplicaSet
 	var err error
-	for i := 0; i < expectedReconciles; i++ {
+	for i := range expectedReconciles {
 		reconciler, err = newAppDbMultiReconciler(ctx, kubeClient, opsManager, memberClusterMap, log, *omConnectionFactoryFunc)
 		require.NoError(t, err)
 		reconcileResult, err := reconciler.ReconcileAppDB(ctx, opsManager)
@@ -490,6 +548,104 @@ func makeClusterSpecList(clusters ...string) mdbv1.ClusterSpecList {
 	return clusterSpecItems
 }
 
+func TestNewAppDBReconcilerHelper(t *testing.T) {
+	ctx := context.Background()
+	log := zap.S()
+	memberClusterName1 := "member-cluster-1"
+	memberClusterName2 := "member-cluster-2"
+	memberClusterName3 := "member-cluster-3"
+
+	memberClusterNames := func(helper *AppDBReconcilerHelper) []string {
+		return util.Transform(helper.GetHealthyMemberClusters(), func(m multicluster.MemberCluster) string {
+			return m.Name
+		})
+	}
+
+	t.Run("multi-cluster: topology is read from the deployment state, including removed clusters", func(t *testing.T) {
+		opsManager := DefaultOpsManagerBuilder().
+			SetAppDBClusterSpecList(makeClusterSpecList(memberClusterName1, memberClusterName2, memberClusterName3)).
+			SetAppDbMembers(0).
+			SetAppDBTopology(mdbv1.ClusterTopologyMultiCluster).
+			Build()
+		kubeClient, omConnectionFactory := mock.NewDefaultFakeClient(opsManager)
+		memberClusterMap := getFakeMultiClusterMapWithClusters([]string{memberClusterName1, memberClusterName2, memberClusterName3}, omConnectionFactory)
+
+		// deploy with all three clusters to persist the deployment state
+		reconciler, err := newAppDbMultiReconciler(ctx, kubeClient, opsManager, memberClusterMap, log, omConnectionFactory.GetConnectionFunc)
+		require.NoError(t, err)
+		// simulate that member-cluster-3 had been deployed with one member before being removed from the spec
+		reconciler.helper.deploymentState.LastAppliedMemberSpec = map[string]int{memberClusterName3: 1}
+		require.NoError(t, reconciler.helper.stateStore.WriteState(ctx, reconciler.helper.deploymentState, log))
+
+		// member-cluster-3 is removed from the spec
+		opsManager.Spec.AppDB.ClusterSpecList = makeClusterSpecList(memberClusterName1, memberClusterName2)
+
+		helper, err := NewReadOnlyAppDBReconcilerHelper(ctx, opsManager, NewReconcileCommonController(ctx, kubeClient, nil), memberClusterMap, log)
+		require.NoError(t, err)
+
+		assert.Equal(t, []string{memberClusterName1, memberClusterName2, memberClusterName3}, memberClusterNames(helper))
+	})
+
+	t.Run("multi-cluster: legacy config maps are used when the deployment state does not exist, without persisting it", func(t *testing.T) {
+		opsManager := DefaultOpsManagerBuilder().
+			SetAppDBClusterSpecList(makeClusterSpecList(memberClusterName1)).
+			SetAppDbMembers(0).
+			SetAppDBTopology(mdbv1.ClusterTopologyMultiCluster).
+			Build()
+		appdb := *opsManager.Spec.AppDB
+		kubeClient, omConnectionFactory := mock.NewDefaultFakeClient(opsManager)
+		memberClusterMap := getFakeMultiClusterMapWithClusters([]string{memberClusterName1, memberClusterName2}, omConnectionFactory)
+
+		// legacy state: member-cluster-2 was deployed with one member, but there is no deployment state config map
+		err := kubeClient.Create(ctx, &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Name: appdb.ClusterMappingConfigMapName(), Namespace: appdb.Namespace},
+			Data:       map[string]string{memberClusterName1: "0", memberClusterName2: "1"},
+		})
+		require.NoError(t, err)
+		err = kubeClient.Create(ctx, &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Name: appdb.LastAppliedMemberSpecConfigMapName(), Namespace: appdb.Namespace},
+			Data:       map[string]string{memberClusterName2: "1"},
+		})
+		require.NoError(t, err)
+
+		helper, err := NewReadOnlyAppDBReconcilerHelper(ctx, opsManager, NewReconcileCommonController(ctx, kubeClient, nil), memberClusterMap, log)
+		require.NoError(t, err)
+
+		assert.Equal(t, []string{memberClusterName1, memberClusterName2}, memberClusterNames(helper))
+
+		// the helper is read-only: the deployment state config map must not have been created
+		err = kubeClient.Get(ctx, kube.ObjectKey(appdb.Namespace, appdb.Name()+"-state"), &corev1.ConfigMap{})
+		assert.True(t, apiErrors.IsNotFound(err))
+	})
+
+	t.Run("multi-cluster: the persisting constructor writes the deployment state", func(t *testing.T) {
+		opsManager := DefaultOpsManagerBuilder().
+			SetAppDBClusterSpecList(makeClusterSpecList(memberClusterName1, memberClusterName2)).
+			SetAppDbMembers(0).
+			SetAppDBTopology(mdbv1.ClusterTopologyMultiCluster).
+			Build()
+		appdb := *opsManager.Spec.AppDB
+		kubeClient, omConnectionFactory := mock.NewDefaultFakeClient(opsManager)
+		memberClusterMap := getFakeMultiClusterMapWithClusters([]string{memberClusterName1, memberClusterName2}, omConnectionFactory)
+
+		helper, err := NewAppDBReconcilerHelper(ctx, opsManager, NewReconcileCommonController(ctx, kubeClient, nil), memberClusterMap, log)
+		require.NoError(t, err)
+
+		assert.Equal(t, []string{memberClusterName1, memberClusterName2}, memberClusterNames(helper))
+		checkClusterMapping(ctx, t, kubeClient, appdb.Namespace, appdb.Name(), map[string]int{memberClusterName1: 0, memberClusterName2: 1})
+	})
+
+	t.Run("single-cluster: the topology is the central cluster", func(t *testing.T) {
+		opsManager := DefaultOpsManagerBuilder().Build()
+		kubeClient, _ := mock.NewDefaultFakeClient(opsManager)
+
+		helper, err := NewReadOnlyAppDBReconcilerHelper(ctx, opsManager, NewReconcileCommonController(ctx, kubeClient, nil), nil, log)
+		require.NoError(t, err)
+
+		assert.Equal(t, []string{multicluster.LegacyCentralClusterName}, memberClusterNames(helper))
+	})
+}
+
 func TestAppDB_MultiCluster_ClusterMapping(t *testing.T) {
 	ctx := context.Background()
 	log := zap.S()
@@ -507,7 +663,7 @@ func TestAppDB_MultiCluster_ClusterMapping(t *testing.T) {
 		SetAppDBTopology(mdbv1.ClusterTopologyMultiCluster)
 
 	opsManager := builder.Build()
-	appdb := opsManager.Spec.AppDB
+	appdb := *opsManager.Spec.AppDB
 	kubeClient, omConnectionFactory := mock.NewDefaultFakeClient(opsManager)
 	memberClusterMap := getFakeMultiClusterMapWithClusters(clusters[1:], omConnectionFactory)
 
@@ -516,9 +672,9 @@ func TestAppDB_MultiCluster_ClusterMapping(t *testing.T) {
 	require.NoError(t, err)
 
 	t.Run("check mapping cm has been created", func(t *testing.T) {
-		reconciler.updateMemberClusterMapping(appdb)
-		require.NoError(t, reconciler.stateStore.WriteState(ctx, reconciler.deploymentState, log))
-		checkClusterMapping(ctx, t, reconciler.centralClient, appdb.Namespace, appdb.Name(), map[string]int{
+		reconciler.helper.updateMemberClusterMapping(appdb)
+		require.NoError(t, reconciler.helper.stateStore.WriteState(ctx, reconciler.helper.deploymentState, log))
+		checkClusterMapping(ctx, t, reconciler.helper.centralClient, appdb.Namespace, appdb.Name(), map[string]int{
 			memberClusterName1: 0,
 			memberClusterName2: 1,
 		})
@@ -526,9 +682,9 @@ func TestAppDB_MultiCluster_ClusterMapping(t *testing.T) {
 
 	t.Run("deployment state config map should be recreated after deletion", func(t *testing.T) {
 		deleteDeploymentStateConfigMap(ctx, t, kubeClient, appdb)
-		reconciler.updateMemberClusterMapping(appdb)
-		require.NoError(t, reconciler.stateStore.WriteState(ctx, reconciler.deploymentState, log))
-		checkClusterMapping(ctx, t, reconciler.centralClient, appdb.Namespace, appdb.Name(), map[string]int{
+		reconciler.helper.updateMemberClusterMapping(appdb)
+		require.NoError(t, reconciler.helper.stateStore.WriteState(ctx, reconciler.helper.deploymentState, log))
+		checkClusterMapping(ctx, t, reconciler.helper.centralClient, appdb.Namespace, appdb.Name(), map[string]int{
 			memberClusterName1: 0,
 			memberClusterName2: 1,
 		})
@@ -536,9 +692,9 @@ func TestAppDB_MultiCluster_ClusterMapping(t *testing.T) {
 
 	t.Run("config map is updated after adding new cluster", func(t *testing.T) {
 		appdb.ClusterSpecList = makeClusterSpecList(memberClusterName1, memberClusterName2, memberClusterName3)
-		reconciler.updateMemberClusterMapping(appdb)
-		require.NoError(t, reconciler.stateStore.WriteState(ctx, reconciler.deploymentState, log))
-		checkClusterMapping(ctx, t, reconciler.centralClient, appdb.Namespace, appdb.Name(), map[string]int{
+		reconciler.helper.updateMemberClusterMapping(appdb)
+		require.NoError(t, reconciler.helper.stateStore.WriteState(ctx, reconciler.helper.deploymentState, log))
+		checkClusterMapping(ctx, t, reconciler.helper.centralClient, appdb.Namespace, appdb.Name(), map[string]int{
 			memberClusterName1: 0,
 			memberClusterName2: 1,
 			memberClusterName3: 2,
@@ -548,9 +704,9 @@ func TestAppDB_MultiCluster_ClusterMapping(t *testing.T) {
 	t.Run("mapping is preserved if cluster is removed", func(t *testing.T) {
 		appdb.ClusterSpecList = makeClusterSpecList(memberClusterName1, memberClusterName3)
 
-		reconciler.updateMemberClusterMapping(appdb)
-		require.NoError(t, reconciler.stateStore.WriteState(ctx, reconciler.deploymentState, log))
-		checkClusterMapping(ctx, t, reconciler.centralClient, appdb.Namespace, appdb.Name(), map[string]int{
+		reconciler.helper.updateMemberClusterMapping(appdb)
+		require.NoError(t, reconciler.helper.stateStore.WriteState(ctx, reconciler.helper.deploymentState, log))
+		checkClusterMapping(ctx, t, reconciler.helper.centralClient, appdb.Namespace, appdb.Name(), map[string]int{
 			memberClusterName1: 0,
 			memberClusterName2: 1,
 			memberClusterName3: 2,
@@ -559,9 +715,9 @@ func TestAppDB_MultiCluster_ClusterMapping(t *testing.T) {
 
 	t.Run("new cluster is assigned new index instead of the next one", func(t *testing.T) {
 		appdb.ClusterSpecList = makeClusterSpecList(memberClusterName1, memberClusterName3, memberClusterName4)
-		reconciler.updateMemberClusterMapping(appdb)
-		require.NoError(t, reconciler.stateStore.WriteState(ctx, reconciler.deploymentState, log))
-		checkClusterMapping(ctx, t, reconciler.centralClient, appdb.Namespace, appdb.Name(), map[string]int{
+		reconciler.helper.updateMemberClusterMapping(appdb)
+		require.NoError(t, reconciler.helper.stateStore.WriteState(ctx, reconciler.helper.deploymentState, log))
+		checkClusterMapping(ctx, t, reconciler.helper.centralClient, appdb.Namespace, appdb.Name(), map[string]int{
 			memberClusterName1: 0,
 			memberClusterName2: 1,
 			memberClusterName3: 2,
@@ -572,9 +728,9 @@ func TestAppDB_MultiCluster_ClusterMapping(t *testing.T) {
 	t.Run("empty cluster spec list does not change mapping", func(t *testing.T) {
 		appdb.ClusterSpecList = mdbv1.ClusterSpecList{}
 
-		reconciler.updateMemberClusterMapping(appdb)
-		require.NoError(t, reconciler.stateStore.WriteState(ctx, reconciler.deploymentState, log))
-		checkClusterMapping(ctx, t, reconciler.centralClient, appdb.Namespace, appdb.Name(), map[string]int{
+		reconciler.helper.updateMemberClusterMapping(appdb)
+		require.NoError(t, reconciler.helper.stateStore.WriteState(ctx, reconciler.helper.deploymentState, log))
+		checkClusterMapping(ctx, t, reconciler.helper.centralClient, appdb.Namespace, appdb.Name(), map[string]int{
 			memberClusterName1: 0,
 			memberClusterName2: 1,
 			memberClusterName3: 2,
@@ -585,9 +741,9 @@ func TestAppDB_MultiCluster_ClusterMapping(t *testing.T) {
 	t.Run("new cluster alone will get new index", func(t *testing.T) {
 		appdb.ClusterSpecList = makeClusterSpecList(memberClusterName5)
 
-		reconciler.updateMemberClusterMapping(appdb)
-		require.NoError(t, reconciler.stateStore.WriteState(ctx, reconciler.deploymentState, log))
-		checkClusterMapping(ctx, t, reconciler.centralClient, appdb.Namespace, appdb.Name(), map[string]int{
+		reconciler.helper.updateMemberClusterMapping(appdb)
+		require.NoError(t, reconciler.helper.stateStore.WriteState(ctx, reconciler.helper.deploymentState, log))
+		checkClusterMapping(ctx, t, reconciler.helper.centralClient, appdb.Namespace, appdb.Name(), map[string]int{
 			memberClusterName1: 0,
 			memberClusterName2: 1,
 			memberClusterName3: 2,
@@ -599,9 +755,9 @@ func TestAppDB_MultiCluster_ClusterMapping(t *testing.T) {
 	t.Run("defining clusters again will get their old indexes, order doesn't matter", func(t *testing.T) {
 		appdb.ClusterSpecList = makeClusterSpecList(memberClusterName4, memberClusterName2, memberClusterName3, memberClusterName1)
 
-		reconciler.updateMemberClusterMapping(appdb)
-		require.NoError(t, reconciler.stateStore.WriteState(ctx, reconciler.deploymentState, log))
-		checkClusterMapping(ctx, t, reconciler.centralClient, appdb.Namespace, appdb.Name(), map[string]int{
+		reconciler.helper.updateMemberClusterMapping(appdb)
+		require.NoError(t, reconciler.helper.stateStore.WriteState(ctx, reconciler.helper.deploymentState, log))
+		checkClusterMapping(ctx, t, reconciler.helper.centralClient, appdb.Namespace, appdb.Name(), map[string]int{
 			memberClusterName1: 0,
 			memberClusterName2: 1,
 			memberClusterName3: 2,
@@ -628,7 +784,7 @@ func TestAppDB_MultiCluster_ClusterMappingMigrationToDeploymentState(t *testing.
 	opsManager := builder.Build()
 	lastAppliedMongoDBVersion := "5.0"
 	opsManager.Annotations = map[string]string{annotations.LastAppliedMongoDBVersion: lastAppliedMongoDBVersion}
-	appdb := opsManager.Spec.AppDB
+	appdb := *opsManager.Spec.AppDB
 	kubeClient, omConnectionFactory := mock.NewDefaultFakeClient(opsManager)
 	memberClusterMap := getFakeMultiClusterMapWithClusters(clusters[1:], omConnectionFactory)
 
@@ -656,17 +812,17 @@ func TestAppDB_MultiCluster_ClusterMappingMigrationToDeploymentState(t *testing.
 	require.NoError(t, err)
 
 	t.Run("check legacy cm should be migrated to the new deployment state", func(t *testing.T) {
-		checkClusterMapping(ctx, t, reconciler.centralClient, appdb.Namespace, appdb.Name(), map[string]int{
+		checkClusterMapping(ctx, t, reconciler.helper.centralClient, appdb.Namespace, appdb.Name(), map[string]int{
 			memberClusterName1: 1,
 			memberClusterName2: 0,
 			memberClusterName3: 2,
 		})
-		checkLastAppliedMemberSpec(ctx, t, reconciler.centralClient, appdb.Namespace, appdb.Name(), map[string]int{
+		checkLastAppliedMemberSpec(ctx, t, reconciler.helper.centralClient, appdb.Namespace, appdb.Name(), map[string]int{
 			memberClusterName1: 1,
 			memberClusterName3: 3,
 			memberClusterName2: 2,
 		})
-		checkLastAppliedMongoDBVersion(ctx, t, reconciler.centralClient, appdb.Namespace, appdb.Name(), lastAppliedMongoDBVersion)
+		checkLastAppliedMongoDBVersion(ctx, t, reconciler.helper.centralClient, appdb.Namespace, appdb.Name(), lastAppliedMongoDBVersion)
 	})
 }
 
@@ -688,7 +844,7 @@ func TestAppDB_MultiCluster_KeepUpdatingLegacyState(t *testing.T) {
 		SetAppDbVersion(expectedLastAppliedMongoDBVersion)
 
 	opsManager := builder.Build()
-	appdb := opsManager.Spec.AppDB
+	appdb := *opsManager.Spec.AppDB
 	kubeClient, omConnectionFactory := mock.NewDefaultFakeClient(opsManager)
 	memberClusterMap := getFakeMultiClusterMapWithClusters(clusters[1:], omConnectionFactory)
 
@@ -703,42 +859,79 @@ func TestAppDB_MultiCluster_KeepUpdatingLegacyState(t *testing.T) {
 			memberClusterName1: 0,
 			memberClusterName2: 1,
 		}
-		checkLegacyClusterMapping(ctx, t, reconciler.centralClient, appdb.Namespace, appdb.Name(), expectedClusterMapping)
+		checkLegacyClusterMapping(ctx, t, reconciler.helper.centralClient, appdb.Namespace, appdb.Name(), expectedClusterMapping)
 
 		expectedLastAppliedMemberSpec := map[string]int{
 			memberClusterName1: 1,
 			memberClusterName2: 1,
 		}
-		checkLegacyLastAppliedMemberSpec(ctx, t, reconciler.centralClient, appdb.Namespace, appdb.Name(), expectedLastAppliedMemberSpec)
-		checkLegacyLastAppliedMongoDBVersion(ctx, t, reconciler.centralClient, opsManager.Namespace, opsManager.GetName(), expectedLastAppliedMongoDBVersion)
+		checkLegacyLastAppliedMemberSpec(ctx, t, reconciler.helper.centralClient, appdb.Namespace, appdb.Name(), expectedLastAppliedMemberSpec)
+		checkLegacyLastAppliedMongoDBVersion(ctx, t, reconciler.helper.centralClient, opsManager.Namespace, opsManager.GetName(), expectedLastAppliedMongoDBVersion)
 	})
 
-	// Update the cluster spec lists and perform new reconcile
-	opsManager.Spec.AppDB.ClusterSpecList = makeClusterSpecList(memberClusterName1, memberClusterName3)
-	reconciler, err = newAppDbMultiReconciler(ctx, kubeClient, opsManager, memberClusterMap, log, omConnectionFactory.GetConnectionFunc)
-	require.NoError(t, err)
-	_, err = reconciler.ReconcileAppDB(ctx, opsManager)
-	require.NoError(t, err)
+	t.Run("check that legacy config maps are updated on reconcile when scaling", func(t *testing.T) {
+		// Update the cluster spec lists and perform new reconcile
+		opsManager.Spec.AppDB.ClusterSpecList = []mdbv1.ClusterSpecItem{
+			{
+				ClusterName: memberClusterName1,
+				Members:     1,
+			},
+			{
+				ClusterName: memberClusterName2,
+				Members:     0,
+			},
+		}
+		reconciler, err = newAppDbMultiReconciler(ctx, kubeClient, opsManager, memberClusterMap, log, omConnectionFactory.GetConnectionFunc)
+		require.NoError(t, err)
+		_, err = reconciler.ReconcileAppDB(ctx, opsManager)
+		require.NoError(t, err)
 
-	t.Run("check that legacy config maps are updated on reconcile", func(t *testing.T) {
+		expectedClusterMapping := map[string]int{
+			memberClusterName1: 0,
+			memberClusterName2: 1,
+		}
+		checkLegacyClusterMapping(ctx, t, reconciler.helper.centralClient, appdb.Namespace, appdb.Name(), expectedClusterMapping)
+
+		expectedLastAppliedMemberSpec := map[string]int{
+			memberClusterName1: 1,
+			memberClusterName2: 0,
+		}
+		checkLegacyLastAppliedMemberSpec(ctx, t, reconciler.helper.centralClient, appdb.Namespace, appdb.Name(), expectedLastAppliedMemberSpec)
+		checkLegacyLastAppliedMongoDBVersion(ctx, t, reconciler.helper.centralClient, opsManager.Namespace, opsManager.GetName(), expectedLastAppliedMongoDBVersion)
+	})
+
+	t.Run("check that legacy config maps are updated on reconcile when removing a cluster", func(t *testing.T) {
+		// Remove a cluster from the cluster spec list and add a new one
+		opsManager.Spec.AppDB.ClusterSpecList = []mdbv1.ClusterSpecItem{
+			{
+				ClusterName: memberClusterName1,
+				Members:     1,
+			},
+			{
+				ClusterName: memberClusterName3,
+				Members:     1,
+			},
+		}
+		reconciler, err = newAppDbMultiReconciler(ctx, kubeClient, opsManager, memberClusterMap, log, omConnectionFactory.GetConnectionFunc)
+		require.NoError(t, err)
+		_, err = reconciler.ReconcileAppDB(ctx, opsManager)
+		require.NoError(t, err)
+
 		// Cluster 2 is not in cluster spec list anymore, but the reconciler should keep it in the index map
 		expectedClusterMapping := map[string]int{
 			memberClusterName1: 0,
 			memberClusterName2: 1,
 			memberClusterName3: 2,
 		}
-		checkLegacyClusterMapping(ctx, t, reconciler.centralClient, appdb.Namespace, appdb.Name(), expectedClusterMapping)
+		checkLegacyClusterMapping(ctx, t, reconciler.helper.centralClient, appdb.Namespace, appdb.Name(), expectedClusterMapping)
 
 		expectedLastAppliedMemberSpec := map[string]int{
-			// After a full reconciliation, the final state would be [memberClusterName1: 1, memberClusterName3: 1],
-			// but we only run one loop here, and we can only modify one member at a time, so we only scaled down
-			// the replica on cluster 2, and end up with 1-0-0
 			memberClusterName1: 1,
 			memberClusterName2: 0,
-			memberClusterName3: 0,
+			memberClusterName3: 1,
 		}
-		checkLegacyLastAppliedMemberSpec(ctx, t, reconciler.centralClient, appdb.Namespace, appdb.Name(), expectedLastAppliedMemberSpec)
-		checkLegacyLastAppliedMongoDBVersion(ctx, t, reconciler.centralClient, opsManager.Namespace, opsManager.GetName(), expectedLastAppliedMongoDBVersion)
+		checkLegacyLastAppliedMemberSpec(ctx, t, reconciler.helper.centralClient, appdb.Namespace, appdb.Name(), expectedLastAppliedMemberSpec)
+		checkLegacyLastAppliedMongoDBVersion(ctx, t, reconciler.helper.centralClient, opsManager.Namespace, opsManager.GetName(), expectedLastAppliedMongoDBVersion)
 	})
 }
 
@@ -895,7 +1088,7 @@ func TestAppDBMultiClusterRemoveResources(t *testing.T) {
 	kubeClient, omConnectionFactory := mock.NewDefaultFakeClient(opsManager)
 	clusters = []string{"a", "b", "c"}
 	memberClusterMap := getFakeMultiClusterMapWithClusters(clusters, omConnectionFactory)
-	reconciler, _, _ := defaultTestOmReconciler(ctx, t, nil, "", "", opsManager, memberClusterMap, omConnectionFactory)
+	reconciler, _, _ := defaultTestOmReconciler(ctx, t, nil, "", "", opsManager, memberClusterMap, omConnectionFactory, architectures.NonStatic)
 
 	// create opsmanager reconciler
 	appDBReconciler, _ := newAppDbMultiReconciler(ctx, kubeClient, opsManager, memberClusterMap, zap.S(), omConnectionFactory.GetConnectionFunc)
@@ -908,7 +1101,7 @@ func TestAppDBMultiClusterRemoveResources(t *testing.T) {
 	for clusterIdx, clusterSpecItem := range opsManager.Spec.AppDB.ClusterSpecList {
 		memberClusterChecks := newClusterChecks(t, clusterSpecItem.ClusterName, clusterIdx, opsManager.Namespace, memberClusterMap[clusterSpecItem.ClusterName])
 
-		memberClusterChecks.checkStatefulSet(ctx, opsManager.Spec.AppDB.NameForCluster(appDBReconciler.getMemberClusterIndex(clusterSpecItem.ClusterName)), clusterSpecItem.Members)
+		memberClusterChecks.checkStatefulSet(ctx, opsManager.Spec.AppDB.NameForCluster(appDBReconciler.helper.getMemberClusterIndex(clusterSpecItem.ClusterName)), clusterSpecItem.Members)
 	}
 
 	// delete the OM resource
@@ -919,7 +1112,7 @@ func TestAppDBMultiClusterRemoveResources(t *testing.T) {
 	for clusterIdx, clusterSpecItem := range opsManager.Spec.AppDB.ClusterSpecList {
 		memberClusterChecks := newClusterChecks(t, clusterSpecItem.ClusterName, clusterIdx, opsManager.Namespace, memberClusterMap[clusterSpecItem.ClusterName])
 
-		memberClusterChecks.checkStatefulSetDoesNotExist(ctx, opsManager.Spec.AppDB.NameForCluster(appDBReconciler.getMemberClusterIndex(clusterSpecItem.ClusterName)))
+		memberClusterChecks.checkStatefulSetDoesNotExist(ctx, opsManager.Spec.AppDB.NameForCluster(appDBReconciler.helper.getMemberClusterIndex(clusterSpecItem.ClusterName)))
 	}
 }
 
@@ -977,7 +1170,7 @@ func TestAppDBMultiClusterMonitoringHostnames(t *testing.T) {
 	/* Default external domain */
 
 	opsManager.Spec.AppDB.ExternalAccessConfiguration = &mdbv1.ExternalAccessConfiguration{
-		ExternalDomain: ptr.To("custom.domain"),
+		ExternalDomain: new("custom.domain"),
 	}
 
 	hostnames = reconciler.generateProcessHostnames(opsManager)
@@ -997,10 +1190,10 @@ func TestAppDBMultiClusterMonitoringHostnames(t *testing.T) {
 	/* Per cluster external domain mixed with default domain */
 
 	opsManager.Spec.AppDB.ClusterSpecList[0].ExternalAccessConfiguration = &mdbv1.ExternalAccessConfiguration{
-		ExternalDomain: ptr.To("cluster0.domain"),
+		ExternalDomain: new("cluster0.domain"),
 	}
 	opsManager.Spec.AppDB.ClusterSpecList[2].ExternalAccessConfiguration = &mdbv1.ExternalAccessConfiguration{
-		ExternalDomain: ptr.To("cluster2.domain"),
+		ExternalDomain: new("cluster2.domain"),
 	}
 
 	hostnames = reconciler.generateProcessHostnames(opsManager)
@@ -1053,7 +1246,7 @@ func TestAppDBMultiClusterTryConfigureMonitoring(t *testing.T) {
 	reconcileResult, err := reconciler.ReconcileAppDB(ctx, opsManager)
 	require.NoError(t, err)
 	// requeue is true to add monitoring
-	assert.True(t, reconcileResult.Requeue)
+	assert.True(t, reconcileResult.RequeueAfter > 0)
 
 	// OM API Key secret is required for enabling monitoring to OM
 	createOMAPIKeySecret(ctx, t, reconciler.SecretClient, opsManager)
@@ -1113,7 +1306,7 @@ func TestAppDBMultiClusterTryConfigureMonitoring(t *testing.T) {
 			},
 		}
 
-		opsManager.Spec.AppDB.ExternalAccessConfiguration = &mdbv1.ExternalAccessConfiguration{ExternalDomain: ptr.To("custom.domain")}
+		opsManager.Spec.AppDB.ExternalAccessConfiguration = &mdbv1.ExternalAccessConfiguration{ExternalDomain: new("custom.domain")}
 
 		expectedHostnames := []string{
 			"om-db-0-0.custom.domain",
@@ -1140,7 +1333,7 @@ func TestAppDBMultiClusterTryConfigureMonitoring(t *testing.T) {
 			{
 				ClusterName:                 memberClusterName2,
 				Members:                     3,
-				ExternalAccessConfiguration: &mdbv1.ExternalAccessConfiguration{ExternalDomain: ptr.To("cluster-1.domain")},
+				ExternalAccessConfiguration: &mdbv1.ExternalAccessConfiguration{ExternalDomain: new("cluster-1.domain")},
 			},
 		}
 
@@ -1167,11 +1360,11 @@ func TestAppDBMultiClusterTryConfigureMonitoring(t *testing.T) {
 			{
 				ClusterName:                 memberClusterName2,
 				Members:                     3,
-				ExternalAccessConfiguration: &mdbv1.ExternalAccessConfiguration{ExternalDomain: ptr.To("cluster-1.domain")},
+				ExternalAccessConfiguration: &mdbv1.ExternalAccessConfiguration{ExternalDomain: new("cluster-1.domain")},
 			},
 		}
 
-		opsManager.Spec.AppDB.ExternalAccessConfiguration = &mdbv1.ExternalAccessConfiguration{ExternalDomain: ptr.To("custom.domain")}
+		opsManager.Spec.AppDB.ExternalAccessConfiguration = &mdbv1.ExternalAccessConfiguration{ExternalDomain: new("custom.domain")}
 
 		expectedHostnames := []string{
 			"om-db-0-0.custom.domain",
@@ -1255,7 +1448,7 @@ func TestAppDBMultiClusterServiceCreation_WithExternalName(t *testing.T) {
 					ClusterName: memberClusterName1,
 					ExternalAccessConfiguration: &mdbv1.ExternalAccessConfiguration{
 						ExternalService: mdbv1.ExternalServiceConfiguration{
-							SpecWrapper: &common.ServiceSpecWrapper{
+							SpecWrapper: &v1.ServiceSpecWrapper{
 								Spec: corev1.ServiceSpec{
 									Type: "LoadBalancer",
 									Ports: []corev1.ServicePort{
@@ -1357,7 +1550,7 @@ func TestAppDBMultiClusterServiceCreation_WithExternalName(t *testing.T) {
 				{
 					ClusterName: memberClusterName1,
 					ExternalAccessConfiguration: &mdbv1.ExternalAccessConfiguration{
-						ExternalDomain: ptr.To("custom.domain"),
+						ExternalDomain: new("custom.domain"),
 					},
 					Members: 1,
 				},
@@ -1439,7 +1632,7 @@ func TestAppDBMultiClusterServiceCreation_WithExternalName(t *testing.T) {
 					ClusterName: memberClusterName1,
 					ExternalAccessConfiguration: &mdbv1.ExternalAccessConfiguration{
 						ExternalService: mdbv1.ExternalServiceConfiguration{
-							SpecWrapper: &common.ServiceSpecWrapper{
+							SpecWrapper: &v1.ServiceSpecWrapper{
 								Spec: corev1.ServiceSpec{
 									Type: "NodePort",
 									Ports: []corev1.ServicePort{
@@ -1506,7 +1699,7 @@ func TestAppDBMultiClusterServiceCreation_WithExternalName(t *testing.T) {
 								create.PlaceholderClusterName:         "{clusterName}",
 								create.PlaceholderClusterIndex:        "{clusterIndex}",
 							},
-							SpecWrapper: &common.ServiceSpecWrapper{
+							SpecWrapper: &v1.ServiceSpecWrapper{
 								Spec: corev1.ServiceSpec{
 									Type: "LoadBalancer",
 									Ports: []corev1.ServicePort{
@@ -1537,7 +1730,7 @@ func TestAppDBMultiClusterServiceCreation_WithExternalName(t *testing.T) {
 								create.PlaceholderClusterName:         "{clusterName}",
 								create.PlaceholderClusterIndex:        "{clusterIndex}",
 							},
-							SpecWrapper: &common.ServiceSpecWrapper{
+							SpecWrapper: &v1.ServiceSpecWrapper{
 								Spec: corev1.ServiceSpec{
 									Type: "LoadBalancer",
 									Ports: []corev1.ServicePort{
@@ -1549,7 +1742,7 @@ func TestAppDBMultiClusterServiceCreation_WithExternalName(t *testing.T) {
 								},
 							},
 						},
-						ExternalDomain: ptr.To("custom.domain"),
+						ExternalDomain: new("custom.domain"),
 					},
 					Members: 2,
 				},
@@ -1754,7 +1947,7 @@ func TestAppDBMultiClusterServiceCreation_WithExternalName(t *testing.T) {
 			reconcileResult, err := reconciler.ReconcileAppDB(ctx, opsManager)
 			require.NoError(t, err)
 			// requeue is true to add monitoring
-			assert.True(t, reconcileResult.Requeue)
+			assert.True(t, reconcileResult.RequeueAfter > 0)
 
 			clusterSpecList := opsManager.Spec.AppDB.GetClusterSpecList()
 			for clusterIdx, item := range clusterSpecList {
@@ -1777,6 +1970,269 @@ func TestAppDBMultiClusterServiceCreation_WithExternalName(t *testing.T) {
 					assert.Equal(t, expectedSvc, actualSvc)
 				}
 			}
+		})
+	}
+}
+
+// TestAppDBMultiCluster_ScaleDown_HostsRemovedFromMonitoring verifies that hosts are removed from monitoring
+// when scaling down
+func TestAppDBMultiCluster_ScaleDown_HostsRemovedFromMonitoring(t *testing.T) {
+	ctx := context.Background()
+	log := zap.S()
+	centralClusterName := multicluster.LegacyCentralClusterName
+	memberClusterName1 := "member-cluster-1"
+	memberClusterName2 := "member-cluster-2"
+	clusters := []string{centralClusterName, memberClusterName1, memberClusterName2}
+
+	builder := DefaultOpsManagerBuilder().
+		SetName("om").
+		SetNamespace("ns").
+		SetAppDBClusterSpecList(mdbv1.ClusterSpecList{
+			{
+				ClusterName: memberClusterName1,
+				Members:     3,
+			},
+			{
+				ClusterName: memberClusterName2,
+				Members:     2,
+			},
+		}).
+		SetAppDbMembers(0).
+		SetAppDBTopology(mdbv1.ClusterTopologyMultiCluster)
+
+	opsManager := builder.Build()
+	// Use addOMHosts=false to prevent the interceptor from re-adding hosts when
+	// StatefulSets are fetched during scale-down. This allows testing host removal.
+	omConnectionFactory := om.NewDefaultCachedOMConnectionFactory()
+	fakeClient := mock.NewEmptyFakeClientBuilder().
+		WithObjects(opsManager).
+		WithObjects(mock.GetDefaultResources()...).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Get: mock.GetFakeClientInterceptorGetFunc(omConnectionFactory, true, false),
+		}).Build()
+	kubeClient := kubernetesClient.NewClient(fakeClient)
+	globalClusterMap := getAppDBFakeMultiClusterMapWithClusters(clusters[1:], omConnectionFactory)
+
+	err := createOpsManagerUserPasswordSecret(ctx, kubeClient, opsManager, opsManagerUserPassword)
+	assert.NoError(t, err)
+
+	reconciler, err := newAppDbMultiReconciler(ctx, kubeClient, opsManager, globalClusterMap, log, omConnectionFactory.GetConnectionFunc)
+	require.NoError(t, err)
+
+	reconcileResult, err := reconciler.ReconcileAppDB(ctx, opsManager)
+	require.NoError(t, err)
+	assert.True(t, reconcileResult.RequeueAfter > 0)
+
+	createOMAPIKeySecret(ctx, t, reconciler.SecretClient, opsManager)
+
+	reconciler, err = newAppDbMultiReconciler(ctx, kubeClient, opsManager, globalClusterMap, log, omConnectionFactory.GetConnectionFunc)
+	require.NoError(t, err)
+	reconcileResult, err = reconciler.ReconcileAppDB(ctx, opsManager)
+	require.NoError(t, err)
+
+	initialHostnames := []string{
+		"om-db-0-0-svc.ns.svc.cluster.local",
+		"om-db-0-1-svc.ns.svc.cluster.local",
+		"om-db-0-2-svc.ns.svc.cluster.local",
+		"om-db-1-0-svc.ns.svc.cluster.local",
+		"om-db-1-1-svc.ns.svc.cluster.local",
+	}
+
+	assertExpectedHostnamesAndPreferred(t, omConnectionFactory.GetConnection().(*om.MockedOmConnection), initialHostnames)
+
+	opsManager.Spec.AppDB.ClusterSpecList = mdbv1.ClusterSpecList{
+		{
+			ClusterName: memberClusterName1,
+			Members:     2,
+		},
+		{
+			ClusterName: memberClusterName2,
+			Members:     1,
+		},
+	}
+
+	// The scaler processes clusters in order (cluster1 first, then cluster2).
+	// So cluster1 scales down first (3→2), then cluster2 scales down (2→1).
+	expectedHostnamesAfterReconcileStep := [][]string{
+		{
+			// After first reconcile: cluster1 scaled from 3 to 2 (removed om-db-0-2)
+			"om-db-0-0-svc.ns.svc.cluster.local",
+			"om-db-0-1-svc.ns.svc.cluster.local",
+			"om-db-1-0-svc.ns.svc.cluster.local",
+			"om-db-1-1-svc.ns.svc.cluster.local",
+		},
+		{
+			// After second reconcile: cluster2 scaled from 2 to 1 (removed om-db-1-1)
+			"om-db-0-0-svc.ns.svc.cluster.local",
+			"om-db-0-1-svc.ns.svc.cluster.local",
+			"om-db-1-0-svc.ns.svc.cluster.local",
+		},
+	}
+
+	for i := range 2 {
+		reconciler, err = newAppDbMultiReconciler(ctx, kubeClient, opsManager, globalClusterMap, log, omConnectionFactory.GetConnectionFunc)
+		require.NoError(t, err)
+		_, err = reconciler.ReconcileAppDB(ctx, opsManager)
+		require.NoError(t, err)
+
+		// Ensure the hosts are removed in the right reconcile step.
+		omConnection := omConnectionFactory.GetConnection().(*om.MockedOmConnection)
+		hosts, _ := omConnection.GetHosts(ctx)
+		assert.Equal(t, expectedHostnamesAfterReconcileStep[i], util.Transform(hosts.Results, func(obj host.Host) string {
+			return obj.Hostname
+		}), "the AppDB hosts should have been removed after scale-down")
+	}
+}
+
+func TestAppDBBlockNonEmptyClusterSpecItemRemoval(t *testing.T) {
+	tests := []struct {
+		name            string
+		memberClusters  []multicluster.MemberCluster
+		clusterSpecList mdbv1.ClusterSpecList
+		wantErr         string
+	}{
+		{
+			name: "error when removing non-zero cluster-a",
+			memberClusters: []multicluster.MemberCluster{
+				{Name: "cluster-a", Replicas: 2},
+				{Name: "cluster-b", Replicas: 3},
+			},
+			clusterSpecList: mdbv1.ClusterSpecList{{ClusterName: "cluster-b", Members: 3}},
+			wantErr:         "Cannot remove member cluster cluster-a with non-zero members count. Please scale down members to zero first",
+		},
+		{
+			name: "no error when removing after scaling cluster-a to zero",
+			memberClusters: []multicluster.MemberCluster{
+				{Name: "cluster-a", Replicas: 0},
+				{Name: "cluster-b", Replicas: 3},
+			},
+			clusterSpecList: mdbv1.ClusterSpecList{{ClusterName: "cluster-b", Members: 3}},
+			wantErr:         "",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			reconciler := &ReconcileAppDbReplicaSet{helper: &AppDBReconcilerHelper{memberClusters: tc.memberClusters}}
+
+			err := reconciler.blockNonEmptyClusterSpecItemRemoval(
+				omv1.AppDBSpec{
+					Topology:        mdbv1.ClusterTopologyMultiCluster,
+					ClusterSpecList: tc.clusterSpecList,
+				},
+			)
+			if tc.wantErr != "" {
+				require.Error(t, err)
+				require.Equal(t, tc.wantErr, err.Error())
+				return
+			}
+
+			require.NoError(t, err)
+		})
+	}
+}
+
+func TestReconcileAppDBBlockNonEmptyClusterSpecItemRemovalIntegration(t *testing.T) {
+	ctx := context.Background()
+	clusterA := "cluster-a"
+	clusterB := "cluster-b"
+
+	tests := []struct {
+		name               string
+		clusterSpecList    mdbv1.ClusterSpecList
+		lastAppliedMembers map[string]int
+		wantPhase          status.Phase
+		wantMessage        string
+	}{
+		{
+			name:            "error when removing non-zero cluster-a",
+			clusterSpecList: mdbv1.ClusterSpecList{{ClusterName: clusterB, Members: 1}},
+			lastAppliedMembers: map[string]int{
+				clusterB: 1,
+				clusterA: 2,
+			},
+			wantPhase:   status.PhaseFailed,
+			wantMessage: "Cannot remove member cluster cluster-a with non-zero members count. Please scale down members to zero first",
+		},
+		{
+			name:            "no error when removing after scaling cluster-a to zero",
+			clusterSpecList: mdbv1.ClusterSpecList{{ClusterName: clusterB, Members: 1}},
+			lastAppliedMembers: map[string]int{
+				clusterB: 1,
+				clusterA: 0,
+			},
+			wantPhase: status.PhaseRunning,
+		},
+		{
+			name:            "no error when there is no change in the spec",
+			clusterSpecList: mdbv1.ClusterSpecList{{ClusterName: clusterB, Members: 1}, {ClusterName: clusterA, Members: 2}},
+			lastAppliedMembers: map[string]int{
+				clusterB: 1,
+				clusterA: 2,
+			},
+			wantPhase: status.PhaseRunning,
+		},
+		{
+			name:            "no error when scaling up",
+			clusterSpecList: mdbv1.ClusterSpecList{{ClusterName: clusterB, Members: 1}, {ClusterName: clusterA, Members: 3}},
+			lastAppliedMembers: map[string]int{
+				clusterB: 1,
+				clusterA: 2,
+			},
+			wantPhase: status.PhaseRunning,
+		},
+		{
+			name:            "no error when scaling down",
+			clusterSpecList: mdbv1.ClusterSpecList{{ClusterName: clusterB, Members: 1}, {ClusterName: clusterA, Members: 1}},
+			lastAppliedMembers: map[string]int{
+				clusterB: 1,
+				clusterA: 2,
+			},
+			wantPhase: status.PhaseRunning,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			opsManager := DefaultOpsManagerBuilder().
+				SetName("om").
+				SetNamespace("ns").
+				SetAppDBTopology(mdbv1.ClusterTopologyMultiCluster).
+				SetAppDBClusterSpecList(tc.clusterSpecList).
+				Build()
+
+			kubeClient, omConnectionFactory := mock.NewDefaultFakeClient(opsManager)
+			memberClusterMap := getFakeMultiClusterMapWithClusters([]string{clusterA, clusterB}, omConnectionFactory)
+
+			state := AppDBDeploymentState{
+				CommonDeploymentState: CommonDeploymentState{ClusterMapping: map[string]int{
+					clusterB: 0,
+					clusterA: 1,
+				}},
+				LastAppliedMemberSpec: tc.lastAppliedMembers,
+			}
+			stateBytes, err := json.Marshal(state)
+			require.NoError(t, err)
+
+			stateCM := corev1.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      fmt.Sprintf("%s-state", opsManager.Spec.AppDB.Name()),
+					Namespace: opsManager.Spec.AppDB.Namespace,
+				},
+				Data: map[string]string{stateKey: string(stateBytes)},
+			}
+			require.NoError(t, kubeClient.Create(ctx, &stateCM))
+
+			reconciler, err := newAppDbMultiReconciler(ctx, kubeClient, opsManager, memberClusterMap, zap.S(), omConnectionFactory.GetConnectionFunc)
+			require.NoError(t, err)
+
+			createOMAPIKeySecret(ctx, t, reconciler.SecretClient, opsManager)
+
+			_, err = reconciler.ReconcileAppDB(ctx, opsManager)
+			require.NoError(t, err)
+
+			require.Equal(t, tc.wantPhase, opsManager.Status.AppDbStatus.Phase)
+			require.Equal(t, tc.wantMessage, opsManager.Status.AppDbStatus.Message)
 		})
 	}
 }

@@ -5,23 +5,25 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 	"k8s.io/apimachinery/pkg/api/resource"
-	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-	omv1 "github.com/mongodb/mongodb-kubernetes/api/v1/om"
+	omv1 "github.com/mongodb/mongodb-kubernetes/api/mongodb/v1/om"
 	"github.com/mongodb/mongodb-kubernetes/controllers/operator/mock"
 	"github.com/mongodb/mongodb-kubernetes/controllers/operator/secrets"
-	"github.com/mongodb/mongodb-kubernetes/mongodb-community-operator/pkg/kube/container"
-	"github.com/mongodb/mongodb-kubernetes/mongodb-community-operator/pkg/kube/podtemplatespec"
-	"github.com/mongodb/mongodb-kubernetes/mongodb-community-operator/pkg/util/merge"
+	"github.com/mongodb/mongodb-kubernetes/pkg/handler"
+	"github.com/mongodb/mongodb-kubernetes/pkg/kube/container"
+	"github.com/mongodb/mongodb-kubernetes/pkg/kube/podtemplatespec"
 	"github.com/mongodb/mongodb-kubernetes/pkg/multicluster"
 	"github.com/mongodb/mongodb-kubernetes/pkg/statefulset"
 	"github.com/mongodb/mongodb-kubernetes/pkg/util"
+	"github.com/mongodb/mongodb-kubernetes/pkg/util/merge"
 	"github.com/mongodb/mongodb-kubernetes/pkg/vault"
 )
 
@@ -44,8 +46,11 @@ func Test_buildOpsManagerAndBackupInitContainer(t *testing.T) {
 		Image:        "test-registry:latest",
 		VolumeMounts: expectedVolumeMounts,
 		SecurityContext: &corev1.SecurityContext{
-			ReadOnlyRootFilesystem:   ptr.To(true),
-			AllowPrivilegeEscalation: ptr.To(false),
+			ReadOnlyRootFilesystem:   new(true),
+			AllowPrivilegeEscalation: new(false),
+			Capabilities: &corev1.Capabilities{
+				Drop: []corev1.Capability{"ALL"},
+			},
 		},
 	}
 	assert.Equal(t, expectedContainer, containerObj)
@@ -93,14 +98,59 @@ func TestBuildJvmParamsEnvVars_FromCustomContainerResource(t *testing.T) {
 }
 
 func createOpsManagerStatefulset(ctx context.Context, om *omv1.MongoDBOpsManager, additionalOpts ...func(*OpsManagerStatefulSetOptions)) (appsv1.StatefulSet, error) {
-	client, _ := mock.NewDefaultFakeClient()
+	return createOpsManagerStatefulsetWithObjects(ctx, om, nil, additionalOpts...)
+}
+
+// createOpsManagerStatefulsetWithObjects is createOpsManagerStatefulset with additional objects
+// seeded into the fake client, for cases where construction reads existing resources.
+func createOpsManagerStatefulsetWithObjects(ctx context.Context, om *omv1.MongoDBOpsManager, objects []client.Object, additionalOpts ...func(*OpsManagerStatefulSetOptions)) (appsv1.StatefulSet, error) {
+	kubeClient, _ := mock.NewDefaultFakeClient(objects...)
 	secretsClient := secrets.SecretClient{
 		VaultClient: &vault.VaultClient{},
-		KubeClient:  client,
+		KubeClient:  kubeClient,
 	}
 
-	omSts, err := OpsManagerStatefulSet(ctx, secretsClient, om, multicluster.GetLegacyCentralMemberCluster(om.Spec.Replicas, 0, client, secretsClient), zap.S(), additionalOpts...)
+	omSts, err := OpsManagerStatefulSet(ctx, secretsClient, om, multicluster.GetLegacyCentralMemberCluster(om.Spec.Replicas, 0, kubeClient, secretsClient), zap.S(), additionalOpts...)
 	return omSts, err
+}
+
+// TestOpsManagerStatefulSet_MultiClusterIdentity verifies that in multi-cluster mode the
+// OpsManager StatefulSet carries no ownerReference and does carry MongoDBMultiResourceAnnotation.
+// The CR lives only in the central cluster; a cross-cluster ownerReference causes the Kubernetes
+// garbage collector to delete the StatefulSet in each member cluster as an orphan. The annotation
+// lets member-cluster watches map the StatefulSet back to its parent MongoDBOpsManager CR.
+// In single-cluster mode the ownerReference must be present so GC can clean up after deletion.
+func TestOpsManagerStatefulSet_MultiClusterIdentity(t *testing.T) {
+	ctx := context.Background()
+	clusterSpecList := []omv1.ClusterSpecOMItem{
+		{ClusterName: "cluster-a", Members: 1},
+		{ClusterName: "cluster-b", Members: 1},
+	}
+
+	t.Run("multi-cluster mode: no ownerReferences on StatefulSet", func(t *testing.T) {
+		om := omv1.NewOpsManagerBuilderDefault().
+			SetOpsManagerTopology(omv1.ClusterTopologyMultiCluster).
+			SetOpsManagerClusterSpecList(clusterSpecList).
+			Build()
+
+		sts, err := createOpsManagerStatefulset(ctx, om)
+		assert.NoError(t, err)
+		assert.Empty(t, sts.OwnerReferences,
+			"OpsManager StatefulSet in a remote member cluster must not carry an ownerReference pointing to the central-cluster CR")
+		assert.Equal(t, om.Name, sts.Annotations[handler.MongoDBMultiResourceAnnotation],
+			"OpsManager StatefulSet must carry MongoDBMultiResourceAnnotation so watch predicates can map it back to its parent CR")
+	})
+
+	t.Run("single-cluster mode: ownerReference set on StatefulSet", func(t *testing.T) {
+		om := omv1.NewOpsManagerBuilderDefault().Build()
+
+		sts, err := createOpsManagerStatefulset(ctx, om)
+		assert.NoError(t, err)
+		assert.Len(t, sts.OwnerReferences, 1,
+			"OpsManager StatefulSet in single-cluster mode must carry an ownerReference so Kubernetes GC can clean it up")
+		assert.Empty(t, sts.Annotations[handler.MongoDBMultiResourceAnnotation],
+			"OpsManager StatefulSet in single-cluster mode must not carry MongoDBMultiResourceAnnotation")
+	})
 }
 
 func TestBuildJvmParamsEnvVars_FromDefaultPodSpec(t *testing.T) {
@@ -266,7 +316,7 @@ func TestOpsManagerPodTemplate_MergePodTemplate(t *testing.T) {
 	// Some validation that the Operator-made config hasn't suffered
 	assert.Equal(t, originalLabels, template.Labels)
 	assert.NotNil(t, template.Spec.SecurityContext)
-	assert.Equal(t, util.Int64Ref(util.FsGroup), template.Spec.SecurityContext.FSGroup)
+	assert.Equal(t, new(int64(util.FsGroup)), template.Spec.SecurityContext.FSGroup)
 	assert.Equal(t, util.OpsManagerContainerName, template.Spec.Containers[0].Name)
 }
 
@@ -339,7 +389,7 @@ func TestOpsManagerPodTemplate_SecurityContext(t *testing.T) {
 	assert.Len(t, spec.InitContainers, 1)
 	assert.Equal(t, spec.InitContainers[0].Name, "mongodb-kubernetes-init-ops-manager")
 	assert.NotNil(t, spec.SecurityContext)
-	assert.Equal(t, util.Int64Ref(util.FsGroup), spec.SecurityContext.FSGroup)
+	assert.Equal(t, new(int64(util.FsGroup)), spec.SecurityContext.FSGroup)
 
 	t.Setenv(util.ManagedSecurityContextEnv, "true")
 
@@ -409,6 +459,67 @@ func TestOpsManagerPodTemplate_Container(t *testing.T) {
 		containerObj.Lifecycle.PreStop.Exec.Command)
 }
 
+func TestOpsManagerPodTemplate_ProbeSchemeAndPort(t *testing.T) {
+	tests := []struct {
+		name           string
+		tlsSecretName  string
+		expectedScheme corev1.URIScheme
+		expectedPort   int32
+	}{
+		{
+			name:           "no TLS uses http on the plain port",
+			tlsSecretName:  "",
+			expectedScheme: corev1.URISchemeHTTP,
+			expectedPort:   int32(util.OpsManagerDefaultPortHTTP),
+		},
+		{
+			name:           "TLS uses https on the TLS port",
+			tlsSecretName:  "om-tls-cert",
+			expectedScheme: corev1.URISchemeHTTPS,
+			expectedPort:   int32(util.OpsManagerDefaultPortHTTPS),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			builder := omv1.NewOpsManagerBuilderDefault().
+				SetName("test-om").
+				SetNamespace(mock.TestNamespace)
+
+			var seeded []client.Object
+			if tt.tlsSecretName != "" {
+				builder = builder.SetTLSConfig(omv1.MongoDBOpsManagerTLS{
+					SecretRef: omv1.TLSSecretRef{Name: tt.tlsSecretName},
+				})
+				// An Opaque secret is enough here: updateHTTPSCertSecret only rewrites the
+				// options for kubernetes.io/tls secrets, which is orthogonal to the probes.
+				seeded = append(seeded, &corev1.Secret{
+					ObjectMeta: metav1.ObjectMeta{Name: tt.tlsSecretName, Namespace: mock.TestNamespace},
+					Type:       corev1.SecretTypeOpaque,
+				})
+			}
+
+			sts, err := createOpsManagerStatefulsetWithObjects(ctx, builder.Build(), seeded)
+			require.NoError(t, err)
+			require.Len(t, sts.Spec.Template.Spec.Containers, 1)
+			containerObj := sts.Spec.Template.Spec.Containers[0]
+
+			for probeName, probe := range map[string]*corev1.Probe{
+				"readiness": containerObj.ReadinessProbe,
+				"liveness":  containerObj.LivenessProbe,
+				"startup":   containerObj.StartupProbe,
+			} {
+				require.NotNil(t, probe, "%s probe must be set", probeName)
+				require.NotNil(t, probe.HTTPGet, "%s probe must use an HTTPGet handler", probeName)
+				assert.Equal(t, tt.expectedScheme, probe.HTTPGet.Scheme, "%s probe scheme", probeName)
+				assert.Equal(t, tt.expectedPort, probe.HTTPGet.Port.IntVal, "%s probe port", probeName)
+				assert.Equal(t, "/monitor/health", probe.HTTPGet.Path, "%s probe path", probeName)
+			}
+		})
+	}
+}
+
 func defaultNodeAffinity() corev1.NodeAffinity {
 	return corev1.NodeAffinity{
 		RequiredDuringSchedulingIgnoredDuringExecution: &corev1.NodeSelector{
@@ -461,4 +572,110 @@ func buildSafeResourceList(cpu, memory string) corev1.ResourceList {
 		res[corev1.ResourceMemory] = q
 	}
 	return res
+}
+
+func TestHasVolumeMount(t *testing.T) {
+	tests := []struct {
+		name      string
+		opts      OpsManagerStatefulSetOptions
+		mountPath string
+		expected  bool
+	}{
+		{
+			name:      "nil StatefulSetSpecOverride returns false",
+			opts:      OpsManagerStatefulSetOptions{},
+			mountPath: "/tmp",
+			expected:  false,
+		},
+		{
+			name: "no matching mount path returns false",
+			opts: OpsManagerStatefulSetOptions{
+				StatefulSetSpecOverride: &appsv1.StatefulSetSpec{
+					Template: corev1.PodTemplateSpec{
+						Spec: corev1.PodSpec{
+							Containers: []corev1.Container{
+								{
+									Name: util.OpsManagerContainerName,
+									VolumeMounts: []corev1.VolumeMount{
+										{Name: "other-volume", MountPath: "/other"},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+			mountPath: "/tmp",
+			expected:  false,
+		},
+		{
+			name: "matching /tmp mount path returns true",
+			opts: OpsManagerStatefulSetOptions{
+				StatefulSetSpecOverride: &appsv1.StatefulSetSpec{
+					Template: corev1.PodTemplateSpec{
+						Spec: corev1.PodSpec{
+							Containers: []corev1.Container{
+								{
+									Name: util.OpsManagerContainerName,
+									VolumeMounts: []corev1.VolumeMount{
+										{Name: "custom-tmp", MountPath: "/tmp"},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+			mountPath: "/tmp",
+			expected:  true,
+		},
+		{
+			name: "multiple containers with matching mount in second container returns true",
+			opts: OpsManagerStatefulSetOptions{
+				StatefulSetSpecOverride: &appsv1.StatefulSetSpec{
+					Template: corev1.PodTemplateSpec{
+						Spec: corev1.PodSpec{
+							Containers: []corev1.Container{
+								{
+									Name: "sidecar",
+									VolumeMounts: []corev1.VolumeMount{
+										{Name: "other", MountPath: "/other"},
+									},
+								},
+								{
+									Name: util.OpsManagerContainerName,
+									VolumeMounts: []corev1.VolumeMount{
+										{Name: "custom-tmp", MountPath: "/tmp"},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+			mountPath: "/tmp",
+			expected:  true,
+		},
+		{
+			name: "empty containers list returns false",
+			opts: OpsManagerStatefulSetOptions{
+				StatefulSetSpecOverride: &appsv1.StatefulSetSpec{
+					Template: corev1.PodTemplateSpec{
+						Spec: corev1.PodSpec{
+							Containers: []corev1.Container{},
+						},
+					},
+				},
+			},
+			mountPath: "/tmp",
+			expected:  false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := hasVolumeMount(tt.opts, tt.mountPath)
+			assert.Equal(t, tt.expected, result)
+		})
+	}
 }

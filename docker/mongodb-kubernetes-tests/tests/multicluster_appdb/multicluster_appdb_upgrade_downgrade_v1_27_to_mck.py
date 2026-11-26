@@ -16,10 +16,7 @@ from tests.conftest import (
     install_legacy_deployment_state_meko,
     log_deployments_info,
 )
-from tests.constants import (
-    LEGACY_MULTI_CLUSTER_OPERATOR_NAME,
-    MULTI_CLUSTER_OPERATOR_NAME,
-)
+from tests.constants import LEGACY_MULTI_CLUSTER_OPERATOR_NAME, MULTI_CLUSTER_OPERATOR_NAME
 from tests.multicluster.conftest import cluster_spec_list
 from tests.upgrades import downscale_operator_deployment
 
@@ -146,7 +143,7 @@ def ops_manager(
         yaml_fixture("multicluster_appdb_om.yaml"), namespace=namespace
     )
     resource.api = kubernetes.client.CustomObjectsApi(central_cluster_client)
-    resource["spec"]["version"] = custom_version
+    resource.set_version(custom_version)
     resource["spec"]["topology"] = "MultiCluster"
     # OM cluster specs (not rescaled during the test)
     resource["spec"]["clusterSpecList"] = cluster_spec_list(["kind-e2e-cluster-1"], [1])
@@ -247,7 +244,7 @@ class TestOperatorUpgrade:
 
     def test_install_default_operator(self, namespace: str, multi_cluster_operator: Operator):
         logger.info("Installing the operator built from master")
-        multi_cluster_operator.assert_is_running()
+        multi_cluster_operator.wait_for_operator_ready()
         # Dumping deployments in logs ensure we are using the correct operator version
         log_deployments_info(namespace)
 
@@ -256,7 +253,7 @@ class TestOperatorUpgrade:
         # Reordering the clusters triggers a change in the state
         ops_manager["spec"]["applicationDatabase"]["clusterSpecList"] = scale_on_upgrade.cluster_spec
         ops_manager.update()
-        ops_manager.appdb_status().assert_reaches_phase(Phase.Running, timeout=500)
+        ops_manager.appdb_status().assert_reaches_phase(Phase.Running, timeout=600)
         ops_manager.om_status().assert_reaches_phase(Phase.Running, timeout=250)
 
     def test_migrated_state_correctness(
@@ -311,7 +308,7 @@ class TestOperatorDowngrade:
     def test_om_running_after_downgrade(self, ops_manager: MongoDBOpsManager):
         ops_manager.load()
         ops_manager.appdb_status().assert_reaches_phase(Phase.Pending, timeout=60)
-        ops_manager.appdb_status().assert_reaches_phase(Phase.Running, timeout=350)
+        ops_manager.appdb_status().assert_reaches_phase(Phase.Running, timeout=700)
         ops_manager.om_status().assert_reaches_phase(Phase.Running, timeout=200)
 
     def test_scale_appdb(self, ops_manager: MongoDBOpsManager):

@@ -1,10 +1,9 @@
 from __future__ import annotations
 
 import os
-import re
 import time
 import urllib.parse
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Self, cast
 
 import semver
 from kubeobject import CustomObject
@@ -23,17 +22,44 @@ from tests import test_logger
 
 from .mongodb_common import MongoDBCommon
 from .mongodb_utils_state import in_desired_state
-from .mongotester import (
-    MongoTester,
-    ReplicaSetTester,
-    ShardedClusterTester,
-    StandaloneTester,
-)
+from .mongotester import MongoTester, ReplicaSetTester, ShardedClusterTester, StandaloneTester
 from .opsmanager import MongoDBOpsManager
 from .phase import Phase
 
 logger = test_logger.get_test_logger(__name__)
 TRACER = trace.get_tracer("evergreen-agent")
+
+# Status messages of transient Failed phases the operator recovers from on a later reconcile.
+INTERMEDIATE_EVENTS = (
+    "haven't reached READY",
+    "Some agents failed to register",
+    # Sometimes Cloud-QA timeouts so we anticipate to this
+    "Error sending GET request to",
+    # "Get https://cloud-qa.mongodb.com/api/public/v1.0/groups/5f186b406c835e37e6160aef/automationConfig:
+    # read tcp 10.244.0.6:33672->75.2.105.99:443: read: connection reset by peer"
+    "read: connection reset by peer",
+    # Ops Manager must be recovering from an Upgrade, and it is
+    # currently DOWN.
+    "connect: connection refused",
+    # Ops Manager can close the connection during a write; a later reconcile can recover.
+    "write: broken pipe",
+    # tests that restart OM might cause the operator to hit "no such host" due to NXDOMAIN from headless fqdn
+    "no such host",
+    "MongoDB version information is not yet available",
+    # Enabling authentication is a lengthy process where the agents might not reach READY in time.
+    # That can cause a failure and a restart of the reconcile.
+    "Failed to enable Authentication",
+    # Sometimes agents need longer to register with OM.
+    "some agents failed to register or the Operator",
+    # Kubernetes API server may timeout during high load, but the request may still complete.
+    # This is particularly common when deploying many resources simultaneously.
+    "but may still be processing the request",
+    "Client.Timeout exceeded while awaiting headers",
+    "context deadline exceeded",
+    # The Operator aborts in-flight Ops Manager requests when the reconcile context
+    # is cancelled (e.g. during an operator restart), so this may appear transiently.
+    "context canceled",
+)
 
 
 class MongoDB(CustomObject, MongoDBCommon):
@@ -48,8 +74,8 @@ class MongoDB(CustomObject, MongoDBCommon):
         super(MongoDB, self).__init__(*args, **with_defaults)
 
     @classmethod
-    def from_yaml(cls, yaml_file, name=None, namespace=None, with_mdb_version_from_env=True) -> MongoDB:
-        resource = super().from_yaml(yaml_file=yaml_file, name=name, namespace=namespace)
+    def from_yaml(cls, yaml_file, name=None, namespace=None, with_mdb_version_from_env=True) -> Self:
+        resource = cast(Self, super().from_yaml(yaml_file=yaml_file, name=name, namespace=namespace))
         # `with_mdb_version_from_env` flag enables to skip the custom version setting for class inheriting from MongoDB
         # for example, community must not have an enterprise version set, but we can inherit the from_yaml (itself
         # inherited from CustomObject class
@@ -65,37 +91,15 @@ class MongoDB(CustomObject, MongoDBCommon):
                 resource.set_version(ensure_ent_version(custom_mdb_version))
         return resource
 
+    @TRACER.start_as_current_span("assert_state_transition_happens")
     def assert_state_transition_happens(self, last_transition, timeout=None):
         def transition_changed(mdb: MongoDB):
             return mdb.get_status_last_transition_time() != last_transition
 
-        self.wait_for(transition_changed, timeout, should_raise=True)
+        self.wait_for(transition_changed, timeout, should_raise=True, name="assert_state_transition_happens")
 
+    @TRACER.start_as_current_span("assert_reaches_phase")
     def assert_reaches_phase(self, phase: Phase, msg_regexp=None, timeout=None, ignore_errors=False):
-        intermediate_events = (
-            "haven't reached READY",
-            "Some agents failed to register",
-            # Sometimes Cloud-QA timeouts so we anticipate to this
-            "Error sending GET request to",
-            # "Get https://cloud-qa.mongodb.com/api/public/v1.0/groups/5f186b406c835e37e6160aef/automationConfig:
-            # read tcp 10.244.0.6:33672->75.2.105.99:443: read: connection reset by peer"
-            "read: connection reset by peer",
-            # Ops Manager must be recovering from an Upgrade, and it is
-            # currently DOWN.
-            "connect: connection refused",
-            "MongoDB version information is not yet available",
-            # Enabling authentication is a lengthy process where the agents might not reach READY in time.
-            # That can cause a failure and a restart of the reconcile.
-            "Failed to enable Authentication",
-            # Sometimes agents need longer to register with OM.
-            "some agents failed to register or the Operator",
-            # Kubernetes API server may timeout during high load, but the request may still complete.
-            # This is particularly common when deploying many resources simultaneously.
-            "but may still be processing the request",
-            "Client.Timeout exceeded while awaiting headers",
-            "context deadline exceeded",
-        )
-
         start_time = time.time()
 
         self.wait_for(
@@ -107,10 +111,11 @@ class MongoDB(CustomObject, MongoDBCommon):
                 current_message=self.get_status_message(),
                 msg_regexp=msg_regexp,
                 ignore_errors=ignore_errors,
-                intermediate_events=intermediate_events,
+                intermediate_events=INTERMEDIATE_EVENTS,
             ),
             timeout,
             should_raise=True,
+            name="assert_reaches_phase",
         )
 
         end_time = time.time()
@@ -123,18 +128,25 @@ class MongoDB(CustomObject, MongoDBCommon):
             f"Reaching phase {phase.name} for resource {self.__class__.__name__} took {end_time - start_time}s"
         )
 
+    @TRACER.start_as_current_span("assert_abandons_phase")
     def assert_abandons_phase(self, phase: Phase, timeout=None):
         """This method can be racy by nature, it assumes that the operator is slow enough that its phase transition
         happens during the time we call this method. If there is not a lot of work, then the phase can already finished
         transitioning during the modification call before calling this method.
         """
         start_time = time.time()
-        self.wait_for(lambda s: s.get_status_phase() != phase, timeout, should_raise=True)
+        self.wait_for(lambda s: s.get_status_phase() != phase, timeout, should_raise=True, name="assert_abandons_phase")
         end_time = time.time()
+        span = trace.get_current_span()
+        span.set_attribute("mck.resource", self.__class__.__name__)
+        span.set_attribute("mck.action", "assert_abandons_phase")
+        span.set_attribute("mck.abandoned_phase", phase.name)
+        span.set_attribute("mck.time_needed", end_time - start_time)
         logger.debug(
             f"Abandonning phase {phase.name} for resource {self.__class__.__name__} took {end_time - start_time}s"
         )
 
+    @TRACER.start_as_current_span("assert_backup_reaches_status")
     def assert_backup_reaches_status(self, expected_status: str, timeout: int = 600):
         def reaches_backup_status(mdb: MongoDB) -> bool:
             try:
@@ -142,13 +154,14 @@ class MongoDB(CustomObject, MongoDBCommon):
             except KeyError:
                 return False
 
+        start_time = time.time()
         self.wait_for(reaches_backup_status, timeout=timeout, should_raise=True)
-
-    def assert_status_resource_not_ready(self, name: str, kind: str = "StatefulSet", msg_regexp=None, idx=0):
-        """Checks the element in 'resources_not_ready' field by index 'idx'"""
-        assert self.get_status_resources_not_ready()[idx]["kind"] == kind
-        assert self.get_status_resources_not_ready()[idx]["name"] == name
-        assert re.search(msg_regexp, self.get_status_resources_not_ready()[idx]["message"]) is not None
+        end_time = time.time()
+        span = trace.get_current_span()
+        span.set_attribute("mck.resource", self.__class__.__name__)
+        span.set_attribute("mck.action", "assert_backup_reaches_status")
+        span.set_attribute("mck.expected_status", expected_status)
+        span.set_attribute("mck.time_needed", end_time - start_time)
 
     @property
     def type(self) -> str:
@@ -159,7 +172,7 @@ class MongoDB(CustomObject, MongoDBCommon):
         ca_path: Optional[str] = None,
         srv: bool = False,
         use_ssl: Optional[bool] = None,
-        service_names: list[str] = None,
+        service_names: Optional[list[str]] = None,
     ):
         """Returns a Tester instance for this type of deployment."""
         if self.type == "ReplicaSet" and "clusterSpecList" in self["spec"]:
@@ -238,7 +251,7 @@ class MongoDB(CustomObject, MongoDBCommon):
         om: Optional[MongoDBOpsManager],
         project_name: str,
         api_client: Optional[client.ApiClient] = None,
-    ) -> MongoDB:
+    ) -> Self:
         if om is not None:
             return self.configure_ops_manager(om, project_name, api_client=api_client)
         else:
@@ -246,10 +259,10 @@ class MongoDB(CustomObject, MongoDBCommon):
 
     def configure_ops_manager(
         self,
-        om: Optional[MongoDBOpsManager],
+        om: MongoDBOpsManager,
         project_name: str,
         api_client: Optional[client.ApiClient] = None,
-    ) -> MongoDB:
+    ) -> Self:
         if "project" in self["spec"]:
             del self["spec"]["project"]
 
@@ -267,7 +280,7 @@ class MongoDB(CustomObject, MongoDBCommon):
         self,
         project_name,
         api_client: Optional[client.ApiClient] = None,
-    ) -> MongoDB:
+    ) -> Self:
         if "opsManager" in self["spec"]:
             del self["spec"]["opsManager"]
 
@@ -286,7 +299,7 @@ class MongoDB(CustomObject, MongoDBCommon):
 
         return self
 
-    def configure_backup(self, mode: str = "enabled") -> MongoDB:
+    def configure_backup(self, mode: str = "enabled") -> Self:
         ensure_nested_objects(self, ["spec", "backup"])
         self["spec"]["backup"]["mode"] = mode
         return self
@@ -325,6 +338,7 @@ class MongoDB(CustomObject, MongoDBCommon):
         auth = ""
         params = {"connectTimeoutMS": "20000", "serverSelectionTimeoutMS": "20000"}
         if "SCRAM" in self.get_authentication_modes():
+            assert user_name is not None and password is not None, "user_name and password are required for SCRAM"
             auth = "{}:{}@".format(
                 urllib.parse.quote(user_name, safe=""),
                 urllib.parse.quote(password, safe=""),
@@ -342,6 +356,8 @@ class MongoDB(CustomObject, MongoDBCommon):
 
         if self.is_tls_enabled():
             params["ssl"] = "true"
+        else:
+            params["ssl"] = "false"
 
         query_params = ["{}={}".format(key, params[key]) for key in sorted(params.keys())]
         joined_params = "&".join(query_params)
@@ -363,7 +379,7 @@ class MongoDB(CustomObject, MongoDBCommon):
         except KeyError:
             return "{}-svc".format(self.name)
 
-    def get_cluster_domain(self) -> Optional[str]:
+    def get_cluster_domain(self) -> str:
         try:
             return self["spec"]["clusterDomain"]
         except KeyError:
@@ -383,7 +399,7 @@ class MongoDB(CustomObject, MongoDBCommon):
         self["spec"]["version"] = version
         return self
 
-    def get_authentication(self) -> Optional[Dict]:
+    def get_authentication(self) -> Dict:
         try:
             return self["spec"]["security"]["authentication"]
         except KeyError:
@@ -419,7 +435,7 @@ class MongoDB(CustomObject, MongoDBCommon):
 
         return self
 
-    def get_authentication_modes(self) -> Optional[Dict]:
+    def get_authentication_modes(self) -> Dict:
         try:
             return self.get_authentication()["modes"]
         except KeyError:
@@ -455,12 +471,6 @@ class MongoDB(CustomObject, MongoDBCommon):
     def get_status_members(self) -> Optional[str]:
         try:
             return self["status"]["members"]
-        except KeyError:
-            return None
-
-    def get_status_resources_not_ready(self) -> Optional[List[Dict]]:
-        try:
-            return self["status"]["resourcesNotReady"]
         except KeyError:
             return None
 
@@ -566,7 +576,7 @@ class MongoDB(CustomObject, MongoDBCommon):
             return f"{self.name}-mongos-{cluster_idx}"
         return f"{self.name}-mongos"
 
-    def mongos_pod_name(self, member_idx: int, cluster_idx: Optional[int] = None) -> str:
+    def mongos_pod_name(self, member_idx: Optional[int] = None, cluster_idx: Optional[int] = None) -> str:
         if self.is_multicluster():
             return f"{self.name}-mongos-{cluster_idx}-{member_idx}"
         return f"{self.name}-mongos-{member_idx}"

@@ -2,6 +2,7 @@ package agents
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -12,12 +13,12 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 
-	mdbv1 "github.com/mongodb/mongodb-kubernetes/api/v1/mdb"
+	mdbv1 "github.com/mongodb/mongodb-kubernetes/api/mongodb/v1/mdb"
 	"github.com/mongodb/mongodb-kubernetes/controllers/om"
 	"github.com/mongodb/mongodb-kubernetes/controllers/operator/secrets"
-	"github.com/mongodb/mongodb-kubernetes/mongodb-community-operator/pkg/kube/secret"
 	"github.com/mongodb/mongodb-kubernetes/pkg/dns"
 	"github.com/mongodb/mongodb-kubernetes/pkg/kube"
+	"github.com/mongodb/mongodb-kubernetes/pkg/kube/secret"
 	"github.com/mongodb/mongodb-kubernetes/pkg/util"
 	"github.com/mongodb/mongodb-kubernetes/pkg/util/env"
 )
@@ -42,18 +43,18 @@ const RollingChangeArgs = "RollingChangeArgs"
 // We need to return the key, because in case it was generated here it has to be passed back on an agentKey argument when we're executing the
 // function over multiple clusters.
 func EnsureAgentKeySecretExists(ctx context.Context, secretClient secrets.SecretClient, agentKeyGenerator om.AgentKeyGenerator, namespace, agentKey, projectId, basePath string, log *zap.SugaredLogger) (string, error) {
-	secretName := ApiKeySecretName(projectId)
+	secretName := mdbv1.AgentAPIKeySecretName(projectId)
 	log = log.With("secret", secretName)
 	agentKeySecret, err := secretClient.ReadSecret(ctx, kube.ObjectKey(namespace, secretName), basePath)
 	if err != nil {
-		if !secrets.SecretNotExist(err) {
+		if !secret.SecretNotExist(err) {
 			return "", xerrors.Errorf("error reading agent key secret: %w", err)
 		}
 
 		if agentKey == "" {
 			log.Info("Generating agent key as current project doesn't have it")
 
-			agentKey, err = agentKeyGenerator.GenerateAgentKey()
+			agentKey, err = agentKeyGenerator.GenerateAgentKey(ctx)
 			if err != nil {
 				return "", xerrors.Errorf("failed to generate agent key in OM: %w", err)
 			}
@@ -77,19 +78,13 @@ func EnsureAgentKeySecretExists(ctx context.Context, secretClient secrets.Secret
 	return agentKeySecret[util.OmAgentApiKey], nil
 }
 
-// ApiKeySecretName for a given ProjectID (`project`) returns the name of
-// the secret associated with it.
-func ApiKeySecretName(project string) string {
-	return fmt.Sprintf("%s-group-secret", project)
-}
-
 // WaitForRsAgentsToRegister waits until all the agents associated with the given StatefulSet have registered with Ops Manager.
-func WaitForRsAgentsToRegister(set appsv1.StatefulSet, members int, clusterName string, omConnection om.Connection, log *zap.SugaredLogger, rs *mdbv1.MongoDB) error {
+func WaitForRsAgentsToRegister(ctx context.Context, set appsv1.StatefulSet, members int, clusterName string, omConnection om.Connection, log *zap.SugaredLogger, rs *mdbv1.MongoDB) error {
 	hostnames, _ := dns.GetDnsForStatefulSetReplicasSpecified(set, clusterName, members, rs.Spec.DbCommonSpec.GetExternalDomain())
 
 	log = log.With("statefulset", set.Name)
 
-	ok, msg := waitUntilRegistered(omConnection, log, retryParams{retrials: 5, waitSeconds: 3}, hostnames...)
+	ok, msg := waitUntilRegistered(ctx, omConnection, log, retryParams{retrials: 5, waitSeconds: 3}, hostnames...)
 	if !ok {
 		return getAgentRegisterError(msg)
 	}
@@ -97,12 +92,12 @@ func WaitForRsAgentsToRegister(set appsv1.StatefulSet, members int, clusterName 
 }
 
 // WaitForRsAgentsToRegisterByResource waits for RS agents to register using MongoDB resource directly without StatefulSet
-func WaitForRsAgentsToRegisterByResource(rs *mdbv1.MongoDB, members int, omConnection om.Connection, log *zap.SugaredLogger) error {
+func WaitForRsAgentsToRegisterByResource(ctx context.Context, rs *mdbv1.MongoDB, members int, omConnection om.Connection, log *zap.SugaredLogger) error {
 	hostnames, _ := dns.GetDNSNames(rs.Name, rs.ServiceName(), rs.Namespace, rs.Spec.GetClusterDomain(), members, rs.Spec.DbCommonSpec.GetExternalDomain())
 
 	log = log.With("mongodb", rs.Name)
 
-	ok, msg := waitUntilRegistered(omConnection, log, retryParams{retrials: 5, waitSeconds: 3}, hostnames...)
+	ok, msg := waitUntilRegistered(ctx, omConnection, log, retryParams{retrials: 5, waitSeconds: 3}, hostnames...)
 	if !ok {
 		return getAgentRegisterError(msg)
 	}
@@ -110,8 +105,8 @@ func WaitForRsAgentsToRegisterByResource(rs *mdbv1.MongoDB, members int, omConne
 }
 
 // WaitForRsAgentsToRegisterSpecifiedHostnames waits for the specified agents to registry with Ops Manager.
-func WaitForRsAgentsToRegisterSpecifiedHostnames(omConnection om.Connection, hostnames []string, log *zap.SugaredLogger) error {
-	ok, msg := waitUntilRegistered(omConnection, log, retryParams{retrials: 10, waitSeconds: 9}, hostnames...)
+func WaitForRsAgentsToRegisterSpecifiedHostnames(ctx context.Context, omConnection om.Connection, hostnames []string, log *zap.SugaredLogger) error {
+	ok, msg := waitUntilRegistered(ctx, omConnection, log, retryParams{retrials: 10, waitSeconds: 9}, hostnames...)
 	if !ok {
 		return getAgentRegisterError(msg)
 	}
@@ -125,6 +120,9 @@ func getAgentRegisterError(errorMsg string) error {
 }
 
 const StaleProcessDuration = time.Minute * 2
+
+// agentRegistrationTimeout bounds one wait for agents to register, including all retries. Overridden in tests.
+var agentRegistrationTimeout = 3 * time.Minute
 
 // ProcessState represents the state of the mongodb process.
 // Most importantly it contains the information whether the node is down (precisely whether the agent running next to mongod is actively reporting pings to OM),
@@ -167,11 +165,12 @@ type MongoDBClusterStateInOM struct {
 
 // GetMongoDBClusterState executes requests to OM from the given omConnection to gather the current deployment state.
 // It combines the data from the automation status and the list of automation agents.
-func GetMongoDBClusterState(omConnection om.Connection) (MongoDBClusterStateInOM, error) {
+func GetMongoDBClusterState(ctx context.Context, omConnection om.Connection) (MongoDBClusterStateInOM, error) {
 	var agentStatuses []om.AgentStatus
 	_, err := om.TraversePages(
+		ctx,
 		omConnection.ReadAutomationAgents,
-		func(aa interface{}) bool {
+		func(aa any) bool {
 			agentStatuses = append(agentStatuses, aa.(om.AgentStatus))
 			return false
 		},
@@ -180,7 +179,7 @@ func GetMongoDBClusterState(omConnection om.Connection) (MongoDBClusterStateInOM
 		return MongoDBClusterStateInOM{}, xerrors.Errorf("error when reading automation agent pages: %v", err)
 	}
 
-	automationStatus, err := omConnection.ReadAutomationStatus()
+	automationStatus, err := omConnection.ReadAutomationStatus(ctx)
 	if err != nil {
 		return MongoDBClusterStateInOM{}, xerrors.Errorf("error reading automation status: %v", err)
 	}
@@ -194,14 +193,6 @@ func GetMongoDBClusterState(omConnection om.Connection) (MongoDBClusterStateInOM
 		GoalVersion:     automationStatus.GoalVersion,
 		ProcessStateMap: processStateMap,
 	}, nil
-}
-
-func (c *MongoDBClusterStateInOM) GetProcessState(hostname string) ProcessState {
-	if processState, ok := c.ProcessStateMap[hostname]; ok {
-		return processState
-	}
-
-	return NewProcessState(hostname)
 }
 
 func (c *MongoDBClusterStateInOM) GetProcesses() []ProcessState {
@@ -256,9 +247,9 @@ func calculateProcessStateMap(processStatuses []om.ProcessStatus, agentStatuses 
 	return processStates, nil
 }
 
-func agentCheck(omConnection om.Connection, agentHostnames []string, log *zap.SugaredLogger) (string, bool) {
+func agentCheck(ctx context.Context, omConnection om.Connection, agentHostnames []string, log *zap.SugaredLogger) (string, bool) {
 	registeredHostnamesSet := map[string]struct{}{}
-	predicateFunc := func(aa interface{}) bool {
+	predicateFunc := func(aa any) bool {
 		automationAgent := aa.(om.Status)
 		for _, hostname := range agentHostnames {
 			if automationAgent.IsRegistered(hostname, log) {
@@ -272,6 +263,7 @@ func agentCheck(omConnection om.Connection, agentHostnames []string, log *zap.Su
 	}
 
 	_, err := om.TraversePages(
+		ctx,
 		omConnection.ReadAutomationAgents,
 		predicateFunc,
 	)
@@ -304,7 +296,7 @@ func agentCheck(omConnection om.Connection, agentHostnames []string, log *zap.Su
 
 // waitUntilRegistered waits until all agents with 'agentHostnames' are registered in OM. Note, that wait
 // happens after retrial - this allows to skip waiting in case agents are already registered
-func waitUntilRegistered(omConnection om.Connection, log *zap.SugaredLogger, r retryParams, agentHostnames ...string) (bool, string) {
+func waitUntilRegistered(ctx context.Context, omConnection om.Connection, log *zap.SugaredLogger, r retryParams, agentHostnames ...string) (bool, string) {
 	if len(agentHostnames) == 0 {
 		log.Debugf("Not waiting for agents as the agentHostnames list is empty")
 		return true, "Not waiting for agents as the agentHostnames list is empty"
@@ -314,9 +306,18 @@ func waitUntilRegistered(omConnection om.Connection, log *zap.SugaredLogger, r r
 	waitSeconds := env.ReadIntOrDefault(util.PodWaitSecondsEnv, r.waitSeconds) // nolint:forbidigo
 	retrials := env.ReadIntOrDefault(util.PodWaitRetriesEnv, r.retrials)       // nolint:forbidigo
 
+	parentCtx := ctx
+	ctx, cancel := context.WithTimeout(ctx, agentRegistrationTimeout)
+	defer cancel()
+
 	agentsCheckFunc := func() (string, bool) {
-		return agentCheck(omConnection, agentHostnames, log)
+		return agentCheck(ctx, omConnection, agentHostnames, log)
 	}
 
-	return util.DoAndRetry(agentsCheckFunc, log, retrials, waitSeconds)
+	ok, msg := util.DoAndRetry(ctx, agentsCheckFunc, log, retrials, waitSeconds)
+	// a caller's own expired deadline is not the registration timeout
+	if !ok && errors.Is(ctx.Err(), context.DeadlineExceeded) && parentCtx.Err() == nil {
+		msg = fmt.Sprintf("%s (timed out after %s waiting for agents to register)", msg, agentRegistrationTimeout)
+	}
+	return ok, msg
 }

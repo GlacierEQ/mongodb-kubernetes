@@ -3,7 +3,7 @@ package om
 import (
 	"encoding/json"
 
-	mdbv1 "github.com/mongodb/mongodb-kubernetes/api/v1/mdb"
+	mdbv1 "github.com/mongodb/mongodb-kubernetes/api/mongodb/v1/mdb"
 	"github.com/mongodb/mongodb-kubernetes/pkg/util"
 )
 
@@ -12,12 +12,12 @@ type BackupAgentTemplate struct {
 	Password      string                                `json:"password,omitempty"`
 	SSLPemKeyFile string                                `json:"sslPEMKeyFile,omitempty"`
 	LdapGroupDN   string                                `json:"ldapGroupDN,omitempty"`
-	LogRotate     mdbv1.LogRotateForBackupAndMonitoring `json:"logRotate,omitempty"`
+	LogRotate     mdbv1.LogRotateForBackupAndMonitoring `json:"logRotate"`
 }
 
 type BackupAgentConfig struct {
 	BackupAgentTemplate *BackupAgentTemplate
-	BackingMap          map[string]interface{}
+	BackingMap          map[string]any
 }
 
 func (bac *BackupAgentConfig) Apply() error {
@@ -57,6 +57,7 @@ func (bac *BackupAgentConfig) EnableX509Authentication(backupAgentSubject, autom
 func (bac *BackupAgentConfig) DisableX509Authentication() {
 	bac.BackupAgentTemplate.SSLPemKeyFile = util.MergoDelete
 	bac.UnsetAgentUsername()
+	bac.UnsetAgentPassword()
 }
 
 func (bac *BackupAgentConfig) EnableLdapAuthentication(backupAgentSubject string, backupAgentPwd string) {
@@ -78,8 +79,14 @@ func (bac *BackupAgentConfig) UnsetLdapGroupDN() {
 	bac.BackupAgentTemplate.LdapGroupDN = util.MergoDelete
 }
 
+// LogPath returns the logPath from the BackingMap, or empty if absent.
+func (bac *BackupAgentConfig) LogPath() string {
+	logPath, _ := bac.BackingMap["logPath"].(string)
+	return logPath
+}
+
 func BuildBackupAgentConfigFromBytes(jsonBytes []byte) (*BackupAgentConfig, error) {
-	fullMap := make(map[string]interface{})
+	fullMap := make(map[string]any)
 	if err := json.Unmarshal(jsonBytes, &fullMap); err != nil {
 		return nil, err
 	}

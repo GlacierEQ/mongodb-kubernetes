@@ -6,7 +6,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 
-	mdbv1 "github.com/mongodb/mongodb-kubernetes/api/v1/mdb"
+	mdbv1 "github.com/mongodb/mongodb-kubernetes/api/mongodb/v1/mdb"
 	"github.com/mongodb/mongodb-kubernetes/pkg/tls"
 	"github.com/mongodb/mongodb-kubernetes/pkg/util"
 	"github.com/mongodb/mongodb-kubernetes/pkg/util/architectures"
@@ -17,7 +17,7 @@ func TestCreateMongodProcess(t *testing.T) {
 	mongoDBImage := "mongodb/mongodb-enterprise-server"
 	t.Run("Create AgentLoggingMongodConfig", func(t *testing.T) {
 		spec := defaultMongoDBVersioned("4.0.5")
-		process := NewMongodProcess("trinity", "trinity-0.trinity-svc.svc.cluster.local", mongoDBImage, false, spec.GetAdditionalMongodConfig(), spec, "", nil, "4.0")
+		process := NewMongodProcess("trinity", "trinity-0.trinity-svc.svc.cluster.local", mongoDBImage, false, spec.GetAdditionalMongodConfig(), spec, "", nil, "4.0", architectures.NonStatic)
 
 		assert.Equal(t, "trinity", process.Name())
 		assert.Equal(t, "trinity-0.trinity-svc.svc.cluster.local", process.HostName())
@@ -25,11 +25,11 @@ func TestCreateMongodProcess(t *testing.T) {
 		assert.Equal(t, "4.0", process.FeatureCompatibilityVersion())
 		assert.Equal(t, "/data", process.DbPath())
 		assert.Equal(t, "/var/log/mongodb-mms-automation/mongodb.log", process.LogPath())
-		assert.Equal(t, 5, process.authSchemaVersion())
-		assert.Equal(t, "", process.replicaSetName())
+		assert.Equal(t, 5, process.AuthSchemaVersion())
+		assert.Equal(t, "", process.ReplicaSetName())
 		assert.Equal(t, nil, process.LogRotateSizeThresholdMB())
 
-		expectedMap := map[string]interface{}{"port": int32(util.MongoDbDefaultPort), "tls": map[string]interface{}{
+		expectedMap := map[string]any{"port": int32(util.MongoDbDefaultPort), "tls": map[string]any{
 			"mode": "disabled",
 		}}
 		assert.Equal(t, expectedMap, process.EnsureNetConfig())
@@ -40,7 +40,7 @@ func TestCreateMongodProcess(t *testing.T) {
 			AddOption("storage.dbPath", "/some/other/data") // this will be overridden
 		rs := mdbv1.NewReplicaSetBuilder().SetAdditionalConfig(config).Build()
 
-		process := NewMongodProcess("trinity", "trinity-0.trinity-svc.svc.cluster.local", mongoDBImage, false, rs.Spec.AdditionalMongodConfig, rs.GetSpec(), "", nil, "")
+		process := NewMongodProcess("trinity", "trinity-0.trinity-svc.svc.cluster.local", mongoDBImage, false, rs.Spec.AdditionalMongodConfig, rs.GetSpec(), "", nil, "", architectures.NonStatic)
 
 		assert.Equal(t, "inMemory", maputil.ReadMapValueAsInterface(process.Args(), "storage", "engine"))
 		assert.Equal(t, 500, maputil.ReadMapValueAsInterface(process.Args(), "setParameter", "connPoolMaxConnsPerHost"))
@@ -49,11 +49,10 @@ func TestCreateMongodProcess(t *testing.T) {
 }
 
 func TestCreateMongodProcessStatic(t *testing.T) {
-	t.Setenv(architectures.DefaultEnvArchitecture, string(architectures.Static))
 	mongoDBImage := "mongodb/mongodb-enterprise-server"
 	t.Run("Create AgentLoggingMongodConfig", func(t *testing.T) {
 		spec := defaultMongoDBVersioned("4.0.5")
-		process := NewMongodProcess("trinity", "trinity-0.trinity-svc.svc.cluster.local", mongoDBImage, false, spec.GetAdditionalMongodConfig(), spec, "", map[string]string{}, "4.0")
+		process := NewMongodProcess("trinity", "trinity-0.trinity-svc.svc.cluster.local", mongoDBImage, false, spec.GetAdditionalMongodConfig(), spec, "", map[string]string{}, "4.0", architectures.Static)
 
 		assert.Equal(t, "trinity", process.Name())
 		assert.Equal(t, "trinity-0.trinity-svc.svc.cluster.local", process.HostName())
@@ -61,10 +60,10 @@ func TestCreateMongodProcessStatic(t *testing.T) {
 		assert.Equal(t, "4.0", process.FeatureCompatibilityVersion())
 		assert.Equal(t, "/data", process.DbPath())
 		assert.Equal(t, "/var/log/mongodb-mms-automation/mongodb.log", process.LogPath())
-		assert.Equal(t, 5, process.authSchemaVersion())
-		assert.Equal(t, "", process.replicaSetName())
+		assert.Equal(t, 5, process.AuthSchemaVersion())
+		assert.Equal(t, "", process.ReplicaSetName())
 
-		expectedMap := map[string]interface{}{"port": int32(util.MongoDbDefaultPort), "tls": map[string]interface{}{
+		expectedMap := map[string]any{"port": int32(util.MongoDbDefaultPort), "tls": map[string]any{
 			"mode": "disabled",
 		}}
 		assert.Equal(t, expectedMap, process.EnsureNetConfig())
@@ -75,7 +74,7 @@ func TestCreateMongodProcessStatic(t *testing.T) {
 			AddOption("storage.dbPath", "/some/other/data") // this will be overridden
 		rs := mdbv1.NewReplicaSetBuilder().SetAdditionalConfig(config).Build()
 
-		process := NewMongodProcess("trinity", "trinity-0.trinity-svc.svc.cluster.local", mongoDBImage, false, rs.Spec.AdditionalMongodConfig, rs.GetSpec(), "", nil, "")
+		process := NewMongodProcess("trinity", "trinity-0.trinity-svc.svc.cluster.local", mongoDBImage, false, rs.Spec.AdditionalMongodConfig, rs.GetSpec(), "", nil, "", architectures.Static)
 
 		assert.Equal(t, "inMemory", maputil.ReadMapValueAsInterface(process.Args(), "storage", "engine"))
 		assert.Equal(t, 500, maputil.ReadMapValueAsInterface(process.Args(), "setParameter", "connPoolMaxConnsPerHost"))
@@ -87,15 +86,15 @@ func TestConfigureSSL_Process(t *testing.T) {
 	process := Process{}
 
 	process.ConfigureTLS(tls.Require, "pem-file0")
-	assert.Equal(t, map[string]interface{}{"mode": string(tls.Require), "certificateKeyFile": "pem-file0"}, process.TLSConfig())
+	assert.Equal(t, map[string]any{"mode": string(tls.Require), "certificateKeyFile": "pem-file0"}, process.TLSConfig())
 
 	process = Process{}
 	process.ConfigureTLS("", "pem-file1")
-	assert.Equal(t, map[string]interface{}{"mode": "", "certificateKeyFile": "pem-file1"}, process.TLSConfig())
+	assert.Equal(t, map[string]any{"mode": "", "certificateKeyFile": "pem-file1"}, process.TLSConfig())
 
 	process = Process{}
 	process.ConfigureTLS(tls.Disabled, "pem-file2")
-	assert.Equal(t, map[string]interface{}{"mode": string(tls.Disabled)}, process.TLSConfig())
+	assert.Equal(t, map[string]any{"mode": string(tls.Disabled)}, process.TLSConfig())
 }
 
 func TestConfigureSSL_Process_CertificateKeyFile(t *testing.T) {
@@ -104,7 +103,7 @@ func TestConfigureSSL_Process_CertificateKeyFile(t *testing.T) {
 		tlsConfig := process.EnsureTLSConfig()
 		tlsConfig["certificateKeyFile"] = "xxx"
 		process.ConfigureTLS(tls.Require, "pem-file0")
-		assert.Equal(t, map[string]interface{}{"mode": string(tls.Require), "certificateKeyFile": "pem-file0"}, process.TLSConfig())
+		assert.Equal(t, map[string]any{"mode": string(tls.Require), "certificateKeyFile": "pem-file0"}, process.TLSConfig())
 	})
 
 	t.Run("A non-defined mode keeps the certificateKeyFile attribute name", func(t *testing.T) {
@@ -112,7 +111,7 @@ func TestConfigureSSL_Process_CertificateKeyFile(t *testing.T) {
 		tlsConfig := process.EnsureTLSConfig()
 		tlsConfig["certificateKeyFile"] = "xxx"
 		process.ConfigureTLS("", "pem-file1")
-		assert.Equal(t, map[string]interface{}{"mode": "", "certificateKeyFile": "pem-file1"}, process.TLSConfig())
+		assert.Equal(t, map[string]any{"mode": "", "certificateKeyFile": "pem-file1"}, process.TLSConfig())
 	})
 
 	t.Run("If TLS is disabled, the certificateKeyFile attribute is deleted", func(t *testing.T) {
@@ -120,14 +119,14 @@ func TestConfigureSSL_Process_CertificateKeyFile(t *testing.T) {
 		tlsConfig := process.EnsureTLSConfig()
 		tlsConfig["certificateKeyFile"] = "xxx"
 		process.ConfigureTLS(tls.Disabled, "pem-file2")
-		assert.Equal(t, map[string]interface{}{"mode": string(tls.Disabled)}, process.TLSConfig())
+		assert.Equal(t, map[string]any{"mode": string(tls.Disabled)}, process.TLSConfig())
 	})
 }
 
 func TestTlsConfig(t *testing.T) {
 	process := Process{}
 	process.ConfigureTLS(tls.Require, "another-pem-file")
-	process.Args()["tls"] = map[string]interface{}{
+	process.Args()["tls"] = map[string]any{
 		"mode":       "requireTLS",
 		"PEMKeyFile": "another-pem-file",
 	}
@@ -151,7 +150,7 @@ func TestConfigureX509_Process(t *testing.T) {
 			},
 		},
 	}
-	process := NewMongodProcess("trinity", "trinity-0.trinity-svc.svc.cluster.local", "fake-mongoDBImage", false, &mdbv1.AdditionalMongodConfig{}, mdb.GetSpec(), "", nil, "")
+	process := NewMongodProcess("trinity", "trinity-0.trinity-svc.svc.cluster.local", "fake-mongoDBImage", false, &mdbv1.AdditionalMongodConfig{}, mdb.GetSpec(), "", nil, "", architectures.NonStatic)
 
 	process.ConfigureClusterAuthMode("", "") // should not update fields
 	assert.NotContains(t, process.security(), "clusterAuthMode")
@@ -166,15 +165,15 @@ func TestCreateMongodProcess_SSL(t *testing.T) {
 	additionalConfig := mdbv1.NewAdditionalMongodConfig("net.ssl.mode", string(tls.Prefer))
 
 	mdb := mdbv1.NewStandaloneBuilder().SetVersion("3.6.4").SetFCVersion("3.6").SetAdditionalConfig(additionalConfig).Build()
-	process := NewMongodProcess("trinity", "trinity-0.trinity-svc.svc.cluster.local", "fake-mongoDBImage", false, additionalConfig, mdb.GetSpec(), "", nil, "")
-	assert.Equal(t, map[string]interface{}{"mode": string(tls.Disabled)}, process.TLSConfig())
+	process := NewMongodProcess("trinity", "trinity-0.trinity-svc.svc.cluster.local", "fake-mongoDBImage", false, additionalConfig, mdb.GetSpec(), "", nil, "", architectures.NonStatic)
+	assert.Equal(t, map[string]any{"mode": string(tls.Disabled)}, process.TLSConfig())
 
 	mdb = mdbv1.NewStandaloneBuilder().SetVersion("3.6.4").SetFCVersion("3.6").SetAdditionalConfig(additionalConfig).
 		SetSecurityTLSEnabled().Build()
 
-	process = NewMongodProcess("trinity", "trinity-0.trinity-svc.svc.cluster.local", "fake-mongoDBImage", false, additionalConfig, mdb.GetSpec(), "", nil, "")
+	process = NewMongodProcess("trinity", "trinity-0.trinity-svc.svc.cluster.local", "fake-mongoDBImage", false, additionalConfig, mdb.GetSpec(), "", nil, "", architectures.NonStatic)
 
-	assert.Equal(t, map[string]interface{}{
+	assert.Equal(t, map[string]any{
 		"mode":               string(tls.Prefer),
 		"certificateKeyFile": "/mongodb-automation/server.pem",
 	}, process.TLSConfig())
@@ -184,14 +183,14 @@ func TestCreateMongosProcess_SSL(t *testing.T) {
 	additionalConfig := mdbv1.NewAdditionalMongodConfig("net.ssl.mode", string(tls.Allow))
 	mdb := mdbv1.NewStandaloneBuilder().SetVersion("3.6.4").SetFCVersion("3.6").SetAdditionalConfig(additionalConfig).
 		SetSecurityTLSEnabled().Build()
-	process := NewMongosProcess("trinity", "trinity-0.trinity-svc.svc.cluster.local", "fake-mongoDBImage", false, additionalConfig, mdb.GetSpec(), "", nil, "")
+	process := NewMongosProcess("trinity", "trinity-0.trinity-svc.svc.cluster.local", "fake-mongoDBImage", false, additionalConfig, mdb.GetSpec(), "", nil, "", architectures.NonStatic)
 
-	assert.Equal(t, map[string]interface{}{"mode": string(tls.Allow), "certificateKeyFile": "/mongodb-automation/server.pem"}, process.TLSConfig())
+	assert.Equal(t, map[string]any{"mode": string(tls.Allow), "certificateKeyFile": "/mongodb-automation/server.pem"}, process.TLSConfig())
 }
 
 func TestCreateMongodMongosProcess_TLSModeForDifferentSpecs(t *testing.T) {
 	assertTLSConfig := func(p Process) {
-		expectedMap := map[string]interface{}{
+		expectedMap := map[string]any{
 			"mode":               string(tls.Allow),
 			"certificateKeyFile": "/mongodb-automation/server.pem",
 		}
@@ -207,14 +206,14 @@ func TestCreateMongodMongosProcess_TLSModeForDifferentSpecs(t *testing.T) {
 	additionalConfig := mdbv1.NewAdditionalMongodConfig("net.tls.mode", string(tls.Allow))
 
 	// standalone spec
-	assertTLSConfig(NewMongodProcess(name, host, "fake-mongoDBImage", false, additionalConfig, getSpec(mdbv1.NewStandaloneBuilder()), "", nil, ""))
+	assertTLSConfig(NewMongodProcess(name, host, "fake-mongoDBImage", false, additionalConfig, getSpec(mdbv1.NewStandaloneBuilder()), "", nil, "", architectures.NonStatic))
 
 	// replica set spec
-	assertTLSConfig(NewMongodProcess(name, host, "fake-mongoDBImage", false, additionalConfig, getSpec(mdbv1.NewReplicaSetBuilder()), "", nil, ""))
+	assertTLSConfig(NewMongodProcess(name, host, "fake-mongoDBImage", false, additionalConfig, getSpec(mdbv1.NewReplicaSetBuilder()), "", nil, "", architectures.NonStatic))
 
 	// sharded cluster spec
-	assertTLSConfig(NewMongosProcess(name, host, "fake-mongoDBImage", false, additionalConfig, getSpec(mdbv1.NewClusterBuilder()), "", nil, ""))
-	assertTLSConfig(NewMongodProcess(name, host, "fake-mongoDBImage", false, additionalConfig, getSpec(mdbv1.NewClusterBuilder()), "", nil, ""))
+	assertTLSConfig(NewMongosProcess(name, host, "fake-mongoDBImage", false, additionalConfig, getSpec(mdbv1.NewClusterBuilder()), "", nil, "", architectures.NonStatic))
+	assertTLSConfig(NewMongodProcess(name, host, "fake-mongoDBImage", false, additionalConfig, getSpec(mdbv1.NewClusterBuilder()), "", nil, "", architectures.NonStatic))
 }
 
 // TestMergeMongodProcess_SSL verifies that merging for the process SSL settings keeps the Operator "owned" properties
@@ -227,8 +226,8 @@ func TestMergeMongodProcess_SSL(t *testing.T) {
 	omMdb := mdbv1.NewStandaloneBuilder().SetVersion("3.6.4").SetFCVersion("3.6").
 		SetAdditionalConfig(mdbv1.NewEmptyAdditionalMongodConfig()).Build()
 
-	operatorProcess := NewMongodProcess("trinity", "trinity-0.trinity-svc.svc.cluster.local", "fake-mongoDBImage", false, &mdbv1.AdditionalMongodConfig{}, operatorMdb.GetSpec(), "", nil, "")
-	omProcess := NewMongodProcess("trinity", "trinity-0.trinity-svc.svc.cluster.local", "fake-mongoDBImage", false, &mdbv1.AdditionalMongodConfig{}, omMdb.GetSpec(), "", nil, "")
+	operatorProcess := NewMongodProcess("trinity", "trinity-0.trinity-svc.svc.cluster.local", "fake-mongoDBImage", false, &mdbv1.AdditionalMongodConfig{}, operatorMdb.GetSpec(), "", nil, "", architectures.NonStatic)
+	omProcess := NewMongodProcess("trinity", "trinity-0.trinity-svc.svc.cluster.local", "fake-mongoDBImage", false, &mdbv1.AdditionalMongodConfig{}, omMdb.GetSpec(), "", nil, "", architectures.NonStatic)
 	omProcess.EnsureTLSConfig()["mode"] = "allowTLS"                      // this will be overridden
 	omProcess.EnsureTLSConfig()["PEMKeyFile"] = "/var/mongodb/server.pem" // this will be overridden
 	omProcess.EnsureTLSConfig()["sslOnNormalPorts"] = "true"              // this will be left as-is
@@ -236,7 +235,7 @@ func TestMergeMongodProcess_SSL(t *testing.T) {
 
 	omProcess.mergeFrom(operatorProcess, nil, nil)
 
-	expectedSSLConfig := map[string]interface{}{
+	expectedSSLConfig := map[string]any{
 		"mode":               string(tls.Require),
 		"certificateKeyFile": "/mongodb-automation/server.pem",
 		"sslOnNormalPorts":   "true",
@@ -248,31 +247,31 @@ func TestMergeMongodProcess_SSL(t *testing.T) {
 func TestMergeMongodProcess_MongodbOptions(t *testing.T) {
 	omMdb := mdbv1.NewStandaloneBuilder().SetAdditionalConfig(
 		mdbv1.NewAdditionalMongodConfig("storage.wiredTiger.engineConfig.cacheSizeGB", 3)).Build()
-	omProcess := NewMongodProcess("trinity", "trinity-0.trinity-svc.svc.cluster.local", "fake-mongoDBImage", false, omMdb.Spec.AdditionalMongodConfig, omMdb.GetSpec(), "", nil, "")
+	omProcess := NewMongodProcess("trinity", "trinity-0.trinity-svc.svc.cluster.local", "fake-mongoDBImage", false, omMdb.Spec.AdditionalMongodConfig, omMdb.GetSpec(), "", nil, "", architectures.NonStatic)
 
 	operatorMdb := mdbv1.NewStandaloneBuilder().SetAdditionalConfig(
 		mdbv1.NewAdditionalMongodConfig("storage.wiredTiger.engineConfig.directoryForIndexes", "/some/dir")).Build()
-	operatorProcess := NewMongodProcess("trinity", "trinity-0.trinity-svc.svc.cluster.local", "fake-mongoDBImage", false, operatorMdb.Spec.AdditionalMongodConfig, operatorMdb.GetSpec(), "", nil, "")
+	operatorProcess := NewMongodProcess("trinity", "trinity-0.trinity-svc.svc.cluster.local", "fake-mongoDBImage", false, operatorMdb.Spec.AdditionalMongodConfig, operatorMdb.GetSpec(), "", nil, "", architectures.NonStatic)
 
 	omProcess.mergeFrom(operatorProcess, nil, nil)
 
-	expectedArgs := map[string]interface{}{
-		"net": map[string]interface{}{
+	expectedArgs := map[string]any{
+		"net": map[string]any{
 			"port": int32(27017),
-			"tls": map[string]interface{}{
+			"tls": map[string]any{
 				"mode": "disabled",
 			},
 		},
-		"storage": map[string]interface{}{
+		"storage": map[string]any{
 			"dbPath": "/data",
-			"wiredTiger": map[string]interface{}{
-				"engineConfig": map[string]interface{}{
+			"wiredTiger": map[string]any{
+				"engineConfig": map[string]any{
 					"cacheSizeGB":         3,           // This is the native OM configuration
 					"directoryForIndexes": "/some/dir", // This is the configuration set by MongoDB spec
 				},
 			},
 		},
-		"systemLog": map[string]interface{}{
+		"systemLog": map[string]any{
 			"destination": "file",
 			"path":        "/var/log/mongodb-mms-automation/mongodb.log",
 		},
@@ -288,7 +287,7 @@ func TestMergeMongodProcess_AdditionalMongodConfig_CanBeRemoved(t *testing.T) {
 	prevAdditionalConfig.AddOption("some.other.option2", "value2")
 
 	omMdb := mdbv1.NewStandaloneBuilder().SetAdditionalConfig(prevAdditionalConfig).Build()
-	omProcess := NewMongodProcess("trinity", "trinity-0.trinity-svc.svc.cluster.local", "fake-mongoDBImage", false, omMdb.Spec.AdditionalMongodConfig, omMdb.GetSpec(), "", nil, "")
+	omProcess := NewMongodProcess("trinity", "trinity-0.trinity-svc.svc.cluster.local", "fake-mongoDBImage", false, omMdb.Spec.AdditionalMongodConfig, omMdb.GetSpec(), "", nil, "", architectures.NonStatic)
 
 	specAdditionalConfig := mdbv1.NewEmptyAdditionalMongodConfig()
 	// we are changing the cacheSize to 4
@@ -297,37 +296,57 @@ func TestMergeMongodProcess_AdditionalMongodConfig_CanBeRemoved(t *testing.T) {
 	specAdditionalConfig.AddOption("some.other.option", "value")
 
 	operatorMdb := mdbv1.NewStandaloneBuilder().SetAdditionalConfig(specAdditionalConfig).Build()
-	operatorProcess := NewMongodProcess("trinity", "trinity-0.trinity-svc.svc.cluster.local", "fake-mongoDBImage", false, operatorMdb.Spec.AdditionalMongodConfig, operatorMdb.GetSpec(), "", nil, "")
+	operatorProcess := NewMongodProcess("trinity", "trinity-0.trinity-svc.svc.cluster.local", "fake-mongoDBImage", false, operatorMdb.Spec.AdditionalMongodConfig, operatorMdb.GetSpec(), "", nil, "", architectures.NonStatic)
 
 	omProcess.mergeFrom(operatorProcess, specAdditionalConfig.ToMap(), prevAdditionalConfig.ToMap())
 
 	args := omProcess.Args()
 
-	expectedArgs := map[string]interface{}{
-		"net": map[string]interface{}{
+	expectedArgs := map[string]any{
+		"net": map[string]any{
 			"port": int32(27017),
-			"tls": map[string]interface{}{
+			"tls": map[string]any{
 				"mode": "disabled",
 			},
 		},
-		"storage": map[string]interface{}{
+		"storage": map[string]any{
 			"dbPath": "/data",
-			"wiredTiger": map[string]interface{}{
-				"engineConfig": map[string]interface{}{
+			"wiredTiger": map[string]any{
+				"engineConfig": map[string]any{
 					"cacheSizeGB": 4,
 				},
 			},
 		},
-		"systemLog": map[string]interface{}{
+		"systemLog": map[string]any{
 			"destination": "file",
 			"path":        "/var/log/mongodb-mms-automation/mongodb.log",
 		},
-		"some": map[string]interface{}{
-			"other": map[string]interface{}{
+		"some": map[string]any{
+			"other": map[string]any{
 				"option": "value",
 			},
 		},
 	}
 
 	assert.Equal(t, expectedArgs, args, "option2 should have been removed as it was not specified")
+}
+
+func TestPort_ReturnsPortWhenSet(t *testing.T) {
+	spec := defaultMongoDBVersioned("7.0.0")
+	p := NewMongodProcess(
+		"rs-0", "rs-0.svc.cluster.local",
+		"mongodb/mongodb-enterprise-server:7.0.0",
+		false, &mdbv1.AdditionalMongodConfig{},
+		spec, "", nil, "7.0", architectures.NonStatic,
+	)
+	assert.Equal(t, "27017", p.Port())
+}
+
+func TestPort_ReturnsEmptyWhenNotSet(t *testing.T) {
+	p := Process{
+		"hostname":    "foo",
+		"processType": ProcessTypeMongod,
+		"args2_6":     map[string]any{"net": map[string]any{}},
+	}
+	assert.Equal(t, "", p.Port())
 }

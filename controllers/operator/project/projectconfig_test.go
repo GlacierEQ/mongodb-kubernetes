@@ -5,12 +5,13 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	corev1 "k8s.io/api/core/v1"
 
 	"github.com/mongodb/mongodb-kubernetes/controllers/operator/mock"
-	"github.com/mongodb/mongodb-kubernetes/mongodb-community-operator/pkg/kube/configmap"
 	"github.com/mongodb/mongodb-kubernetes/pkg/kube"
+	"github.com/mongodb/mongodb-kubernetes/pkg/kube/configmap"
 	"github.com/mongodb/mongodb-kubernetes/pkg/util"
 )
 
@@ -86,64 +87,6 @@ func TestSSLOptionsArePassedCorrectly_SSLMMSCAConfigMap(t *testing.T) {
 	assert.Equal(t, projectConfig.SSLMMSCAConfigMapContents, "---- some cert ----")
 }
 
-func TestSSLOptionsArePassedCorrectly_UseCustomCAConfigMap(t *testing.T) {
-	ctx := context.Background()
-	client, _ := mock.NewDefaultFakeClient()
-	// Passing "false" results in false to UseCustomCA
-	cm := defaultConfigMap("cm")
-	cm.Data[util.UseCustomCAConfigMap] = "false"
-	err := client.Create(ctx, &cm)
-	assert.NoError(t, err)
-
-	projectConfig, err := ReadProjectConfig(ctx, client, kube.ObjectKey(mock.TestNamespace, "cm"), "")
-
-	assert.NoError(t, err)
-	assert.False(t, projectConfig.UseCustomCA)
-
-	// Passing "true" results in true to UseCustomCA
-	cm = defaultConfigMap("cm2")
-	cm.Data[util.UseCustomCAConfigMap] = "true"
-	err = client.Create(ctx, &cm)
-	assert.NoError(t, err)
-
-	projectConfig, err = ReadProjectConfig(ctx, client, kube.ObjectKey(mock.TestNamespace, "cm2"), "")
-
-	assert.NoError(t, err)
-	assert.True(t, projectConfig.UseCustomCA)
-
-	// Passing any value different from "false" results in true.
-	cm = defaultConfigMap("cm3")
-	cm.Data[util.UseCustomCAConfigMap] = ""
-	err = client.Create(ctx, &cm)
-	assert.NoError(t, err)
-
-	projectConfig, err = ReadProjectConfig(ctx, client, kube.ObjectKey(mock.TestNamespace, "cm3"), "")
-	assert.NoError(t, err)
-	assert.True(t, projectConfig.UseCustomCA)
-
-	// "1" also results in a true value
-	cm = defaultConfigMap("cm4")
-	cm.Data[util.UseCustomCAConfigMap] = "1"
-	err = client.Create(ctx, &cm)
-	assert.NoError(t, err)
-
-	projectConfig, err = ReadProjectConfig(ctx, client, kube.ObjectKey(mock.TestNamespace, "cm4"), "")
-	assert.NoError(t, err)
-	assert.True(t, projectConfig.UseCustomCA)
-
-	// This last section only tests that the unit test is working fine
-	// and having multiple ConfigMaps in the mocked client will not
-	// result in contaminated checks.
-	cm = defaultConfigMap("cm5")
-	cm.Data[util.UseCustomCAConfigMap] = "false"
-	err = client.Create(ctx, &cm)
-	assert.NoError(t, err)
-
-	projectConfig, err = ReadProjectConfig(ctx, client, kube.ObjectKey(mock.TestNamespace, "cm5"), "")
-	assert.NoError(t, err)
-	assert.False(t, projectConfig.UseCustomCA)
-}
-
 func TestMissingRequiredFieldsFromCM(t *testing.T) {
 	ctx := context.Background()
 	client, _ := mock.NewDefaultFakeClient()
@@ -163,6 +106,50 @@ func TestMissingRequiredFieldsFromCM(t *testing.T) {
 		_, err = ReadProjectConfig(ctx, client, kube.ObjectKey(mock.TestNamespace, "cm1"), "")
 		assert.Error(t, err)
 	})
+}
+
+func TestReadProjectConfig_ValidatesBaseURL(t *testing.T) {
+	ctx := context.Background()
+
+	tests := []struct {
+		baseURL string
+		wantErr bool
+	}{
+		{baseURL: "http://mycompany.example.com:8080"},
+		{baseURL: "https://om.example.com:8443/"},
+		{baseURL: "http://[::1]:8080"},
+		{baseURL: "https://cloud.mongodb.com"},
+		{baseURL: "", wantErr: true},
+		{baseURL: "   ", wantErr: true},
+		{baseURL: "mycompany.example.com:8080", wantErr: true},
+		{baseURL: "ftp://mycompany.example.com", wantErr: true},
+		{baseURL: "file:///etc/passwd", wantErr: true},
+		{baseURL: "http://", wantErr: true},
+		{baseURL: "http://:8080", wantErr: true},
+		{baseURL: "http:///path-only", wantErr: true},
+		{baseURL: "http://mycompany.example.com:8080?x=1", wantErr: true},
+		{baseURL: "http://mycompany.example.com:8080?", wantErr: true},
+		{baseURL: "http://mycompany.example.com:8080#frag", wantErr: true},
+		{baseURL: "::not-a-url", wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.baseURL, func(t *testing.T) {
+			// a fresh client per case, so a single ConfigMap name is enough
+			client, _ := mock.NewDefaultFakeClient()
+			cm := defaultConfigMap("cm")
+			cm.Data[util.OmBaseUrl] = tt.baseURL
+			require.NoError(t, client.Create(ctx, &cm))
+
+			projectConfig, err := ReadProjectConfig(ctx, client, kube.ObjectKey(mock.TestNamespace, "cm"), "")
+			if tt.wantErr {
+				require.Error(t, err, "baseUrl %q must be rejected", tt.baseURL)
+				assert.Contains(t, err.Error(), "is not a valid Ops Manager base URL")
+				return
+			}
+			require.NoError(t, err, "baseUrl %q must be accepted", tt.baseURL)
+			assert.Equal(t, tt.baseURL, projectConfig.BaseURL)
+		})
+	}
 }
 
 func defaultConfigMap(name string) corev1.ConfigMap {

@@ -7,20 +7,19 @@
 .generated/
 vendor/
 pkg/client/
-docker/mongodb-kubernetes-tests
 scripts/
 samples/
 .multi_cluster_local_test_files/
 
 # Python-related ignore patterns
-__pycache__/
-*.pyc
+__pycache__/*
+**/*.pyc
 *.pyo
 *.pyd
 *.toml
 
 # Virtual environment and dependency files
-venv/
+venv/*
 .env
 
 # Ignore temporary and system files
@@ -49,11 +48,12 @@ logs/
 # Tools and binaries
 bin/
 tools.go
+# The tests image does not install this binary, and it is 65 MB per architecture.
+docker/mongodb-kubernetes-tests/multi-cluster-kube-config-creator_*
 
 # Kubernetes and operator-related artifacts
 deploy/
 config/manifests/
-public/
 
 # Documentation files
 docs/
