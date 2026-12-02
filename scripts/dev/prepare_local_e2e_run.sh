@@ -11,8 +11,8 @@ source scripts/funcs/multicluster
 source scripts/funcs/kubernetes
 
 if [[ "$(uname)" == "Linux" ]]; then
-  export PATH=/opt/golang/go1.26/bin:${PATH}
-  export GOROOT=/opt/golang/go1.26
+  export PATH=/opt/golang/go1.27/bin:${PATH}
+  export GOROOT=/opt/golang/go1.27
 fi
 
 on_exit() {
